@@ -54,6 +54,28 @@ class SkillCriteria:
     jump_min_airborne_control_windows: int = 1
 
 
+# Tracker DR added switches for feedback noise and delay. The default draws,
+# history layout, action scaling and control law are unchanged. This is a
+# directional compatibility rule for frozen native skills only. The trainer
+# and all checkpoint-to-manifest comparisons retain exact identity checks.
+_PRE_TRACKER = "b54304183b15b3ff074c13905535a35a87c2707153c87b6ae15fad3f3d89100c"
+_TRACKER = "9173a506ee2adb9524810eafb677c845e8256419de377ecc32657d9c16741bef"
+
+
+def _frozen_identity(metadata, checkpoint):
+    expected = imitation_identity(imitation_mode_from(metadata))
+    if (
+        metadata.get("trainer") == "rsl_rl"
+        and metadata.get("reward_profile") in GRIP_PROFILES
+        and metadata.get("imitation_controller_sha256") == _PRE_TRACKER
+        and expected.get("imitation_controller_sha256") == _TRACKER
+    ):
+        # Do not modify the cached runtime identity or the original checkpoint.
+        expected = {**expected, "imitation_controller_sha256": _PRE_TRACKER}
+    verify_imitation_identity(metadata, expected, checkpoint)
+    return expected
+
+
 def load_policy(checkpoint, skill):
     payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
     infos = payload.get("infos")
@@ -67,8 +89,7 @@ def load_policy(checkpoint, skill):
     if int(metadata["skill_id"]) != skill:
         raise ValueError(f"{checkpoint} declares skill {metadata['skill_id']}, expected {skill}")
     meta = {key: int(metadata[key]) for key in fields}
-    identity = imitation_identity(imitation_mode_from(metadata))
-    verify_imitation_identity(metadata, identity, checkpoint)
+    identity = _frozen_identity(metadata, checkpoint)
     meta.update(identity)
     meta.update(saved_reward_identity(metadata))
     if reward_profile_from(meta) in GRIP_PROFILES:

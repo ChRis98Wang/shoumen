@@ -1,0 +1,94 @@
+--- a/src/shoumen/learning/grip_v2.py
++++ b/src/shoumen/learning/grip_v2.py
+@@ -33,9 +33,12 @@
+     steady_steps: int = 60
+     steady_gain: float = 0.04
+     heading_tolerance_rad: float = radians(30)
+     stable_tail_steps: int = 30
+-    stable_tail_bonus: float = 1.25
++    stable_tail_bonus: float = 1.00
++    heading_tail_bonus: float = 0.25
++    late_joint_gain: float = 0.008
++    late_hold_gain: float = 0.012
+     fall_cost: float = 2.5
+     self_contact_cost: float = 1.5
+     lost_track_cost: float = 1.0
+
+@@ -83,8 +86,9 @@
+     return {
+         "grip_air": in_flight,
+         "grip_landing": landing,
+         "grip_stance": steady,
++        "grip_joint_return": knee,
+         "grip_facing": yaw.abs() <= GRIP.heading_tolerance_rad,
+     }
+
+
+@@ -142,10 +146,14 @@
+             skill == JUMP,
+             cfg.landing_gain_jump,
+             torch.where(skill == DIVE, cfg.landing_gain_dive, cfg.landing_gain_side),
+         )
+-        stable = info["recovered"] & info["grip_facing"]
+-        self._facing_streak.add_(1).masked_fill_(~(stable & recovery & complete), 0)
++        stable = info["recovered"]
++        after = recovery & (t > cfg.landing_steps + cfg.steady_steps)
++        # Separate the 30-frame stand from the smaller incremental facing premium.
++        stand_held = truncated & stable & recovery & complete & (self._recovery_streak >= cfg.stable_tail_steps - 1)
++        hold = stable & (self._recovery_streak >= BASE.stable_recovery_steps - 1)
++        self._facing_streak.add_(1).masked_fill_(~(stable & info["grip_facing"] & recovery & complete), 0)
+         held = truncated & (self._facing_streak >= cfg.stable_tail_steps)
+         # Physical failure IDs are the native fall, self-contact, tracking
+         # error. A numeric fault is rejected and never receives a penalty.
+         failure = info["failure"]
+@@ -162,9 +170,12 @@
+             * info["grip_air"]
+             * descending,
+             "grip_landing_bonus": quality * gain * info["grip_landing"] * early,
+             "grip_stance_bonus": quality * cfg.steady_gain * info["grip_stance"] * late,
+-            "grip_tail_bonus": quality * cfg.stable_tail_bonus * held,
++            "grip_tail_bonus": quality * cfg.stable_tail_bonus * stand_held,
++            "grip_heading_bonus": quality * cfg.heading_tail_bonus * held,
++            "grip_return_bonus": quality * cfg.late_joint_gain * info["grip_joint_return"] * after,
++            "grip_hold_bonus": quality * cfg.late_hold_gain * hold * after,
+             "grip_failure_penalty": -cost * terminated,
+         }
+         base = super().step(
+             stage=stage,
+--- a/tests/test_grip_v2.py
++++ b/tests/test_grip_v2.py
+@@ -35,8 +35,9 @@
+             "pair_gap_signed_lateral_m": self.o,
+             "grip_air": self.o,
+             "grip_landing": self.o,
+             "grip_stance": self.o,
++            "grip_joint_return": self.o,
+             "grip_facing": self.on,
+             "imitation": self.o,
+             "smoothing": self.o,
+             "tracking": self.o,
+@@ -72,10 +73,23 @@
+         )
+         for age in range(17, 46):
+             self.step(age, grip_facing=torch.tensor([True, True, False]))
+         _, terms = self.step(46, timeout=self.on)
+-        self.assertEqual(terms["grip_tail_bonus"].gt(0).tolist(), [True, True, False])
++        self.assertEqual(terms["grip_tail_bonus"].gt(0).tolist(), [True, True, True])
++        self.assertEqual(terms["grip_heading_bonus"].gt(0).tolist(), [True, True, False])
+         self.assertTrue(self.step(16)[0].eq(0).all())
++
++    def test_late_joint_and_hold(self):
++        for age in range(1,91):
++            _, terms = self.step(age,grip_facing=self.off)
++        self.assertTrue(terms["grip_return_bonus"].eq(0).all())
++        self.assertTrue(terms["grip_hold_bonus"].eq(0).all())
++        _, terms = self.step(91,grip_facing=self.off, recovered=torch.tensor([True,False,True]),grip_joint_return=torch.tensor([1.,.2,.8]))
++        torch.testing.assert_close(terms["grip_return_bonus"],.008*torch.tensor([1.,.2,.8]))
++        torch.testing.assert_close(terms["grip_hold_bonus"],torch.tensor([.012,0.,.012]))
++        _, terms = self.step(92,timeout=self.on,grip_facing=self.off)
++        self.assertEqual(terms["grip_tail_bonus"].gt(0).tolist(),[True,False,True])
++        self.assertTrue(terms["grip_heading_bonus"].eq(0).all())
+
+     def test_missed_key_invalid_and_partial_reset(self):
+         for age in range(1, 16):
+             self.step(

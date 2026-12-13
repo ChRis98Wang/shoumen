@@ -1,0 +1,86 @@
+--- a/src/shoumen/sim/grip_v2.py
++++ b/src/shoumen/sim/grip_v2.py
+@@ -6,13 +6,58 @@
+ from shoumen.sim.grip_task import T1GripGPUEnv
+ from shoumen.sim.low_level import ACTIVE_STEPS
+
+
++JOINTS = (3,4,5,0,1,2,9,10,11,6,7,8)
++JOINT_SIGN = (-1,1,1)*4
++RPY_SIGN = (-1,1,-1)
++
++class Lateral:
++    def __init__(self, device):
++        indices = list(range(16))
++        signs = list((1,-1,1)*5) + [1]
++        for i in range(16):
++            offset = 16+i*15
++            indices.extend(offset+j for j in JOINTS+(12,13,14))
++            signs.extend(JOINT_SIGN+RPY_SIGN)
++        for i in range(15):
++            indices.extend(256+i*12+j for j in JOINTS)
++            signs.extend(JOINT_SIGN)
++        indices += [436,437]
++        signs += [1,1]
++        assert sorted(indices)==list(range(438)) and len(signs)==438
++        self.oi = torch.tensor(indices, device=device)
++        self.os = torch.tensor(signs, device=device, dtype=torch.float32)
++        self.ai = torch.tensor(JOINTS, device=device)
++        self.ass = torch.tensor(JOINT_SIGN, device=device, dtype=torch.float32)
++
++    def observe(self, x, reflect):
++        return torch.where(reflect[:,None], x.index_select(1,self.oi)*self.os, x)
++    def action(self, a, reflect):
++        return torch.where(reflect[:,None], a.index_select(1,self.ai)*self.ass, a)
++
++POLICY_SIDES = (0, -1, -1, 1)  # idle, sidestep, dive, jump
++
++
+ class PreparedGripEnv(T1GripGPUEnv):
+     """Execute the same final K preparation controls in low training and Planner."""
+
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self._lr = Lateral(self.device)
++        self._policy_sides = torch.tensor(POLICY_SIDES, device=self.device)
++
++    def _mirrored_rows(self):
++        committed = self._frame >= self._start - GRIP.preparation_steps
++        return committed & (self._side * self._policy_sides[self.skill_ids] < 0)
++
++    @torch.no_grad()
++    def _observation(self):
++        return self._lr.observe(super()._observation(), self._mirrored_rows())
++
+     @torch.no_grad()
+     def begin_control(self, actions):
++        actions = self._lr.action(actions, self._mirrored_rows())
+         idle = self._frame < self._start - GRIP.preparation_steps
+         return super().begin_control(actions.masked_fill(idle[:, None], 0.0))
+
+     @torch.no_grad()
+--- a/tests/test_grip_v2.py
++++ b/tests/test_grip_v2.py
+@@ -13,9 +13,9 @@
+     policy_observation_dim,
+     reward_identity,
+     verify_reward_identity,
+ )
+-from shoumen.sim.grip_v2 import PreparedGripEnv
++from shoumen.sim.grip_v2 import PreparedGripEnv, POLICY_SIDES, Lateral
+
+
+ class GripTests(unittest.TestCase):
+     def setUp(self):
+@@ -133,8 +133,11 @@
+         start = torch.tensor([12, 12, 12])
+         frame = start - GRIP.preparation_steps + torch.tensor([-1, 0, 1])
+         task = PreparedGripEnv.__new__(PreparedGripEnv)
+         task._start, task._frame = start, frame
++        task._lr, task._policy_sides = Lateral("cpu"), torch.tensor(POLICY_SIDES)
++        task.skill_ids = self.skill
++        task._side = task._policy_sides[self.skill]
+         with patch(
+             "shoumen.sim.grip_task.T1GripGPUEnv.begin_control", side_effect=lambda a: a
+         ):
+             a = torch.ones(3, 12)
