@@ -1,0 +1,128 @@
+"""Causal camera slots and a frozen relative forecast for catch_v2."""
+
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+
+import torch
+
+from shoumen.perception.depth_cnn import CHANNELS, CNN_PROTOCOL, POOL32_PROTOCOL, load_detector
+from shoumen.perception.ego_fusion import (
+    FORECAST_STEPS, FUSED_DIM, FUSED_PROTOCOL, RAW_DIM, ProprioGRU, fused_history, fusion_layout,
+)
+from shoumen.perception.relative_memory import RelativePredictor, front_toes, history, latest_pair
+
+
+PROTOCOL = "relative-grip-preview-v2"
+
+
+class RelativeTrack:
+    """Store six captures, allowing two pending exposures and four delivered slots."""
+
+    def __init__(self, count, device, predictor_path):
+        raw = Path(predictor_path).read_bytes()
+        self.sha256 = sha256(raw).hexdigest()
+        pt = torch.load(BytesIO(raw), map_location="cpu", weights_only=True)
+        self.protocol = pt.get("protocol")
+        self.cnn = self.protocol == CNN_PROTOCOL
+        self.fused = self.cnn or self.protocol == FUSED_PROTOCOL
+        if (pt.get("variant") != "gru" or tuple(pt.get("forecast_steps", ())) != FORECAST_STEPS
+                or self.protocol not in (PROTOCOL, FUSED_PROTOCOL, CNN_PROTOCOL)):
+            raise ValueError("Use a versioned relative GRU trained for 13/14/15 controls")
+        self.pooled = self.cnn and (pt.get("detector") or {}).get("protocol") == POOL32_PROTOCOL
+        if self.fused and pt.get("layout") != fusion_layout(cnn=self.cnn, pooled=self.pooled):
+            raise ValueError("Unexpected synchronized GRU feature layout")
+        self.input_dim = (FUSED_DIM if self.fused else 8) + (CHANNELS if self.cnn else 0)
+        self.calibration_sha256 = pt.get("calibration_sha256") if self.fused else None
+        if self.fused and not self.calibration_sha256:
+            raise ValueError("A fused GRU must identify its training calibration")
+        with torch.random.fork_rng(devices=[]):
+            model = ProprioGRU(cnn=self.cnn) if self.fused else RelativePredictor("gru", forecast_steps=FORECAST_STEPS)
+        model.load_state_dict(pt["model"], strict=True)
+        if not all(torch.isfinite(v).all() for v in model.parameters()):
+            raise ValueError("Nonfinite relative GRU weights")
+        self.predictor = model.eval().requires_grad_(False).to(device)
+        if self.cnn:
+            self.detector = load_detector(pt.get("detector", {}), device, self.calibration_sha256)
+            # Include the actual image encoder in the frozen-parameter and buffer checks.
+            self.predictor.add_module("image_encoder", self.detector.model)
+        raw_dim = (RAW_DIM if self.fused else 6) + (CHANNELS if self.cnn else 0)
+        self.samples = torch.zeros(count, 6, raw_dim, device=device)
+        self.visible = torch.zeros(count, 6, device=device, dtype=torch.bool)
+        self.stamp = torch.full((count, 6), -torch.inf, dtype=torch.float64, device=device)
+        self.ready = torch.full_like(self.stamp, torch.inf)
+        self.last_read = self.stamp[:, 0].clone()
+        self._slots = torch.arange(-3, 1, device=device)
+        self._cache = None
+
+    def reset(self, ids):
+        self.samples[ids] = 0
+        self.visible[ids] = False
+        self.stamp[ids] = -torch.inf
+        self.ready[ids] = torch.inf
+        self.last_read[ids] = -torch.inf
+        self._cache = None
+
+    @torch.no_grad()
+    def capture(self, samples, valid, now, delay_s, ids=None):
+        rows = slice(None) if ids is None else ids
+        stamp = self.stamp[rows]
+        newer = now > stamp[:, -1] + 1e-7
+        for buffer, value in (
+            (self.stamp, torch.full_like(stamp[:, -1], now)),
+            (self.ready, delay_s[rows] + now),
+            (self.visible, valid & samples.isfinite().all(-1)),
+            (self.samples, samples),
+        ):
+            block = buffer[rows]
+            shifted = torch.cat((block[:, 1:], value[:, None]), 1)
+            mask = newer.reshape((-1,) + (1,) * (block.ndim - 1))
+            buffer[rows] = torch.where(mask, shifted, block)
+        self._cache = None
+
+    @torch.no_grad()
+    def read(self, now, ids=None):
+        rows = slice(None) if ids is None else ids
+        stamp, index = self.stamp[rows].masked_fill(self.ready[rows] > now + 1e-8, -torch.inf).max(1)
+        fresh = (stamp > self.last_read[rows]) & self.visible[rows].gather(1, index[:, None]).squeeze(1)
+        self.last_read[rows] = torch.maximum(self.last_read[rows], stamp)
+        point = self.samples[rows, :, :3].gather(1, index[:, None, None].expand(-1, 1, 3)).squeeze(1)
+        return torch.where(fresh[:, None], point, 0.), fresh
+
+    def slots(self, now):
+        # At most two pending frames with the configured 80–105 ms delay.
+        _, index = self.stamp.masked_fill(self.ready > now + 1e-8, -torch.inf).max(1)
+        ids = (index[:, None] + self._slots).clamp_min(0)
+        stamps = self.stamp.gather(1, ids)
+        samples = self.samples.gather(1, ids[..., None].expand(-1, -1, self.samples.shape[-1]))
+        delivered = self.ready.gather(1, ids) <= now + 1e-8
+        valid = self.visible.gather(1, ids) & delivered
+        ages = (now - stamps).float()
+        if self.fused:
+            return fused_history(samples, ages.masked_fill(~delivered, -1.), valid)
+        return history(samples, ages, valid)
+
+    @torch.no_grad()
+    def features(self, now):
+        if self._cache is not None and self._cache[0] == now:
+            return self._cache[1:]
+        x = self.slots(now)
+        prior, last = latest_pair(x[..., :8]).unbind(1)
+        forecast, ok = self.predictor(x)
+        timing = torch.stack((prior[:, 6], last[:, 6], last[:, 5]), -1)
+        observed = torch.stack((prior[:, :3], last[:, :3], timing), 1)
+        seen = (last[:, 7] > 0) & (last[:, 6] <= .200001)
+        masks = torch.stack(((prior[:, 7] > 0) & seen, seen, seen, ok, ok, ok), 1)
+        features = torch.cat((observed, forecast), 1)
+        features = torch.where(masks[..., None], features, 0.)
+        self._cache = (now, features, masks)
+        return features, masks
+
+
+def proprioception(sensors):
+    """Remove absolute yaw and use encoders for the current toe gap."""
+    q = sensors[:, -6:, :12]
+    tilt = sensors[:, -6:, 12:14]
+    attitude = torch.cat((tilt, torch.zeros_like(tilt[..., :1])), -1)
+    toes = front_toes(q[:, -1])
+    return q, attitude, (toes[:, 0] - toes[:, 1]).norm(dim=-1)

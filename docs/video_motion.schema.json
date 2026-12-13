@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shoumen T1 reference clip",
+  "type": "object",
+  "required": ["schema_version", "reference_fingerprint", "skill", "side", "side_sign", "sample_hz", "duration_s", "joint_names", "front_toes", "rear_wheels", "samples"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "reference_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "skill": {"enum": ["sidestep", "dive", "jump"]},
+    "side": {"enum": ["left", "right"]},
+    "side_sign": {"enum": [-1, 1]},
+    "sample_hz": {"enum": [30, 120]},
+    "duration_s": {"const": 0.5},
+    "joint_names": {"type": "array", "minItems": 12, "maxItems": 12, "items": {"type": "string"}},
+    "front_toes": {"const": ["FL", "FR"]},
+    "rear_wheels": {"const": ["RL", "RR"]},
+    "samples": {"type": "array", "items": {"$ref": "#/$defs/sample"}}
+  },
+  "allOf": [
+    {"if": {"properties": {"sample_hz": {"const": 30}}}, "then": {"properties": {"samples": {"minItems": 16, "maxItems": 16}}}},
+    {"if": {"properties": {"sample_hz": {"const": 120}}}, "then": {"properties": {"samples": {"minItems": 61, "maxItems": 61}}}},
+    {"if": {"properties": {"side": {"const": "left"}}}, "then": {"properties": {"side_sign": {"const": 1}}}},
+    {"if": {"properties": {"side": {"const": "right"}}}, "then": {"properties": {"side_sign": {"const": -1}}}}
+  ],
+  "$defs": {
+    "vec3": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "quaternion": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+    "joints": {"type": "array", "minItems": 12, "maxItems": 12, "items": {"type": "number"}},
+    "legPolyline": {"type": "array", "minItems": 9, "maxItems": 9, "items": {"type": "number"}},
+    "twoFeet": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/vec3"}},
+    "sample": {
+      "type": "object",
+      "required": ["index", "phase", "time_s", "joint_position_rad", "joint_velocity_rad_s", "base_position_m", "base_rpy_rad", "base_quat_xyzw", "base_linear_velocity_m_s", "front_toe_position_m", "front_toe_velocity_m_s", "rear_wheel_center_m", "visual_legs_m"],
+      "additionalProperties": false,
+      "properties": {
+        "index": {"type": "integer", "minimum": 0},
+        "phase": {"type": "number", "minimum": 0, "maximum": 1},
+        "time_s": {"type": "number", "minimum": 0, "maximum": 0.5},
+        "joint_position_rad": {"$ref": "#/$defs/joints"},
+        "joint_velocity_rad_s": {"$ref": "#/$defs/joints"},
+        "base_position_m": {"$ref": "#/$defs/vec3"},
+        "base_rpy_rad": {"$ref": "#/$defs/vec3"},
+        "base_quat_xyzw": {"$ref": "#/$defs/quaternion"},
+        "base_linear_velocity_m_s": {"$ref": "#/$defs/vec3"},
+        "front_toe_position_m": {"$ref": "#/$defs/twoFeet"},
+        "front_toe_velocity_m_s": {"$ref": "#/$defs/twoFeet"},
+        "rear_wheel_center_m": {"$ref": "#/$defs/twoFeet"},
+        "visual_legs_m": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"$ref": "#/$defs/legPolyline"}}
+      }
+    }
+  }
+}

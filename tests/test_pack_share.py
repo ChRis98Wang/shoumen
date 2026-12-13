@@ -1,0 +1,47 @@
+"""Verify the public export boundary without a simulator or training data."""
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from zipfile import ZipFile
+
+from scripts import pack_share
+
+
+class ShareTest(unittest.TestCase):
+    def test_source_only_archive(self):
+        with TemporaryDirectory() as root:
+            out = Path(root) / "public.zip"
+            pack_share.pack(out)
+            with ZipFile(out) as z:
+                names = z.namelist()
+                self.assertEqual(len(names), len(set(names)))
+                self.assertTrue(all(name.startswith("shoumen/") for name in names))
+                self.assertIn("shoumen/docs/video_motion.schema.json", names)
+                self.assertIn("shoumen/SHARE.md", names)
+                self.assertIn("shoumen/LICENSE", names)
+                self.assertIn("shoumen/scripts/restore_share.py", names)
+                self.assertNotIn("shoumen/AGENTS.md", names)
+                self.assertFalse(any(n.endswith(".pt") for n in names))
+                for n in names:
+                    self.assertFalse({".git", ".scratch", ".runtime", ".agents", "runs", ".cache", "deliveries"}
+                                     .intersection(Path(n).parts))
+                rows = z.read("shoumen/incoming/SHA256SUMS").decode().splitlines()
+                self.assertEqual(len(rows) + 1, len(names))
+                for row in rows:
+                    expected, path = row.split("  ", 1)
+                    self.assertEqual(sha256(z.read("shoumen/" + path)).hexdigest(), expected)
+            self.assertEqual(sha256(out.read_bytes()).hexdigest(), Path(str(out)+".sha256").read_text().split()[0])
+
+    def test_incomplete_snapshot_rejected(self):
+        with TemporaryDirectory() as root:
+            out = Path(root) / "public.zip"
+            with self.assertRaises(ValueError):
+                pack_share.pack(out, low=Path(root))
+            self.assertFalse(out.exists())
+
+    def test_unsafe_paths_rejected(self):
+        with TemporaryDirectory() as root:
+            for name in ("../secret", "/tmp/file", "bad\nname", "incoming/SHA256SUMS"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    pack_share.write_zip(Path(root) / "bad.zip", {name: b"skip"})

@@ -1,0 +1,284 @@
+"""Batched low-level evaluation without Kit. Physics is verified separately."""
+
+import json
+from unittest import TestCase
+
+import numpy as np
+
+from shoumen.eval_metrics import recovery_stats, score_batch, summarize_all, wilson
+from shoumen.eval_native import lane_map, trial_plan, trim_after_done, validate_trace
+from shoumen.eval_report import EvaluationOutput, markdown
+from shoumen.evaluate_skills import front_key_pose_hit
+from shoumen.learning.motion import DIVE, JUMP, SIDESTEP
+
+
+SLICES = {1: slice(0, 2), 2: slice(2, 4), 3: slice(4, 6)}
+
+
+def fixture():
+    n, t, start = 6, 300, 6
+    skill, side, _ = lane_map(SLICES, 1, n)
+    cfg = dict(lane=np.arange(n), skill=skill, side=side, start=np.full(n, start), points=np.zeros((n, 5, 3)),
+               gap=np.full(n, .22), delay=np.zeros(n), height=np.full(n, .36), gain=np.ones((n, 2, 12)))
+    trace = {k: np.zeros((n, t), dtype=bool) for k in
+             ("terminated", "truncated", "single_step_airborne", "simulation_invalid")}
+    trace.update({k: np.zeros((n, t)) for k in
+                  ("tracking_error_m", "pair_gap_error_m", "pair_gap_misalignment_m", "reward", "base_y_m")})
+    trace.update(stage=np.zeros((n, t), dtype=int), failure=np.zeros((n, t), dtype=int),
+                 toe_xyz_m=np.zeros((n, t, 2, 3)), base_z_m=np.full((n, t), .36),
+                 rpy_rad=np.zeros((n, t, 3)), recovered=np.ones((n, t), dtype=bool),
+                 joint_error_rad=np.zeros((n, t, 12)), foot_load=np.ones((n, t, 4), dtype=bool),
+                 pair_gap_actual_m=np.full((n, t), .22), pair_gap_target_m=np.full((n, t), .22),
+                 pair_gap_signed_lateral_m=np.full((n, t), .22))
+    trace["stage"][:, start:start+15] = 1
+    trace["stage"][:, start+15:] = 2
+    trace["toe_xyz_m"][:, :, :, 1] = [.11, -.11]
+    trace["truncated"][:, -1] = True
+    return cfg, trace
+
+
+def test_plan_handles_padding_and_seed_isolation():
+    plan = trial_plan(4096, 1400, 12753)
+    assert [p["count"] for p in plan] == [682, 682, 36]
+    assert plan == trial_plan(4096, 1400, 12753)
+    assert len({p["seed"] for p in plan}) == 3
+    slices = {1: slice(0, 1366), 2: slice(1366, 2731), 3: slice(2731, 4096)}
+    skills, sides, keep = lane_map(slices, 682, 4096)
+    for skill in SLICES:
+        for sign in (1, -1):
+            assert np.count_nonzero(keep & (skills == skill) & (sides == sign)) == 682
+    case = TestCase()
+    for args in ((5, 1, 0), (6, 0, 1), (6, 1, -1)):
+        with case.assertRaises(ValueError):
+            trial_plan(*args)
+
+
+def test_confirmed_standing_needs_consecutive_windows_and_clean_finish():
+    assert recovery_stats([], True)["first_verified_s"] is None
+    assert not recovery_stats([True, True, False, True, True], True)["verified_once"]
+    once = recovery_stats([False, True, True, True, False], True)
+    assert once["first_verified_s"] == 4 / 30
+    assert once["verified_then_lost"] and once["longest_streak"] == 3
+    assert not recovery_stats([True]*29, True)["stable_last_second"]
+    assert recovery_stats([True]*30, True)["stable_last_second"]
+    assert not recovery_stats([True]*30, False)["verified_at_end"]
+
+
+def test_early_termination_stays_in_denominator_and_autoreset_does_not_leak():
+    cfg, trace = fixture()
+    trace["terminated"][0, 8] = True
+    trace["failure"][0, 8] = 1
+    trace["recovered"][0, 8] = False
+    trace["base_z_m"][0, 8] = .12
+    trace["joint_error_rad"][1, -1, 2] = .27
+    trace["recovered"][1, -1] = False
+    trace["tracking_error_m"][0, 9:] = 100.
+    trim_after_done(trace)
+    validate_trace(cfg, trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 6000)[0])
+    summary = summarize_all(rows)
+    assert rows[0]["measured_skill_steps"] == 3 and rows[0]["failure"] == "fall"
+    assert not rows[0]["key_hit"] and not rows[0]["pair_hit"] and not rows[0]["all_steps_hit"]
+    assert rows[0]["recovery_steps"] == 0 and not rows[0]["episode_pass"]
+    assert summary["overall"]["metrics"]["step_hits"]["denominator"] == 6*15
+    assert summary["overall"]["metrics"]["step_hits"]["hits"] == 78
+    assert summary["overall"]["worst_joint_at_timeout"] == {"FL_KNEE": 1}
+    assert summary["overall"]["unrecovered_timeouts"] == 1
+    assert summary["overall"]["metrics"]["episode_pass"]["hits"] == 0  # no physical motion
+    assert len(summary["table"]) == 6
+    json.dumps(summary, allow_nan=False)
+
+
+def test_dive_jump_and_sidestep_need_real_amplitude():
+    cfg, trace = fixture()
+    for i, s in enumerate(cfg["side"]):
+        trace["toe_xyz_m"][i, 6:21, :, 1] += s*.14
+        trace["tracking_error_m"][i, 6:21] = .14
+        trace["base_y_m"][i, 6:21] = s*.075
+    trace["single_step_airborne"][4, 12] = True
+    trace["base_z_m"][4:, 12] += .07
+    trace["recovered"][4:, 12] = False
+    trim_after_done(trace)
+    validate_trace(cfg, trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 6000)[0])
+    assert [r["skill_motion_pass"] for r in rows] == [True]*5 + [False]
+    assert sum(r["episode_pass"] for r in rows) == 5
+    assert all(not r["strict_pass"] for r in rows)
+    assert all(r["pair_hit"] and not r["key_hit"] for r in rows)
+    assert [r["key_step"] for r in rows] == [8, 8, 9, 9, 7, 7]
+
+
+def test_pose_tolerances_and_wrong_order():
+    pose = dict(error_m=.035, misalignment_m=.055, signed_lateral_m=.23)
+    assert front_key_pose_hit(DIVE, pose) and front_key_pose_hit(JUMP, pose)
+    assert front_key_pose_hit(SIDESTEP, dict(pose, misalignment_m=.09))
+    assert not front_key_pose_hit(DIVE, dict(pose, misalignment_m=.09))
+    assert not front_key_pose_hit(SIDESTEP, dict(pose, signed_lateral_m=-.23))
+    assert not front_key_pose_hit(JUMP, None)
+    assert wilson(0, 6)[0] < 1.e-12 and wilson(6, 6)[1] > .999999
+
+
+def test_invalid_sample_and_missing_timeout():
+    cfg, trace = fixture()
+    trace["failure"][3, 1] = 4
+    trace["simulation_invalid"][3, 1] = trace["terminated"][3, 1] = True
+    trace["base_z_m"][3, 1] = np.nan
+    trace["reward"][3, 1] = np.nan
+    trim_after_done(trace)
+    validate_trace(cfg, trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 6000)[0])
+    assert rows[3]["failure"] == "simulation_invalid" and rows[3]["measured_skill_steps"] == 0
+    json.dumps(rows, allow_nan=False)
+    with TestCase().assertRaises(ValueError):
+        trim_after_done(dict(terminated=np.zeros((2, 3), bool), truncated=np.zeros((2, 3), bool)))
+
+
+def test_resume_checks_saved_trials_and_config(tmp_path):
+    cfg, trace = fixture()
+    trim_after_done(trace)
+    plan = trial_plan(6, 1, 701)
+    rows = score_batch(cfg, trace, plan[0])
+    protocol = dict(seed=701, trials_per_side=1, update=1, randomize=True, suppress_pulse=False)
+    output = EvaluationOutput(tmp_path, False)
+    output.configure(protocol, "test", "now")
+    output.save_batch(dict(spec=plan[0]), rows, cfg, None)
+    output.lock.close()
+    output = EvaluationOutput(tmp_path, True)
+    with TestCase().assertRaises(ValueError):
+        output.configure(dict(protocol, seed=702), "test", "later")
+    output.configure(protocol, "test", "later")
+    assert output.completed(plan)[0] == rows
+    with (tmp_path/"batch_0000.json.gz").open("ab") as handle:
+        handle.write(b"corrupt")
+    with TestCase().assertRaises(ValueError):
+        output.completed(plan)
+    output.lock.close()
+    assert "同时达标" in markdown(dict(config=protocol, **summarize_all(rows)))
+
+
+def test_inspection_masks_invalid_and_autoreset_frames():
+    from scripts.inspect_eval import analyze, motion
+
+    cfg, trace = fixture()
+    trace["rpy_rad"][0, 5, 2] = np.deg2rad(179.)
+    trace["rpy_rad"][0, 6:, 2] = np.deg2rad(-179.)
+    trace["rpy_rad"][0, 20, 1] = np.deg2rad(20.)
+    trace["base_y_m"][0, -1] = -.15
+    trace["failure"][1, 21] = 1
+    trace["terminated"][1, 21] = True
+    trace["failure"][3, 6] = 4
+    trace["simulation_invalid"][3, 6] = trace["terminated"][3, 6] = True
+    trace["base_z_m"][3, 6] = np.nan
+    trace["joint_error_rad"][3, 6, 0] = np.nan
+    trace["joint_error_rad"][0, 6, 4] = .25
+    trace["joint_error_rad"][0, -1, 11] = -.32
+    trace["recovered"][0, -1] = False
+    trim_after_done(trace)
+    series = motion(cfg, trace)
+    np.testing.assert_allclose(series["final_yaw_deg"][0], 2.)
+    np.testing.assert_allclose(series["pitch_rate"][0, 15], 200.)
+    assert series["final_lateral_cm"][0] == -15.
+    assert series["valid"][1, 16] and not series["valid"][1, 17]
+    assert np.isnan(series["final_yaw_deg"][3]) and np.isnan(series["z_cm"][3, 1])
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    stats = analyze(rows, series, 30)
+    assert stats["all"]["time"][17]["n"] == 4
+    assert stats["dive_right"]["time"][17]["pitch"] is None
+    assert stats["sidestep_right"]["time"][16]["support4"] == 1
+    assert stats["sidestep_right"]["time"][17]["support4"] == 0
+    assert stats["all"]["time"][1]["n"] == 5
+    assert stats["all"]["time"][1]["joints_ok"] == 4
+    assert stats["all"]["time"][1]["worst_joint"] == "FR_HIP_PITCH"
+    assert stats["dive_right"]["time"][1]["joint_max_rad"] is None
+    assert stats["dive_right"]["time"][1]["worst_joint"] is None
+    assert stats["all"]["terminal_joint_failures"] == {"RR_KNEE": 1}
+    assert stats["all"]["strict_facing_pass"] is None
+    json.dumps(stats, allow_nan=False)
+
+
+def test_view_separates_last_second_heading_from_terminal_yaw():
+    from scripts.inspect_eval import analyze, motion
+
+    cfg, trace = fixture()
+    cfg["initial_yaw_rad"] = np.zeros(6)
+    trace["rpy_rad"][0, -25, 2] = np.deg2rad(37.)
+    trim_after_done(trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    rows[0]["strict_pass"] = True
+    result = analyze(rows, motion(cfg, trace), 45)["sidestep_left"]
+    assert result["strict_facing"] == 1
+    assert result["strict_facing_pass"] == 0
+
+
+def test_offline_view_roundtrip_and_corruption(tmp_path, monkeypatch):
+    import sys
+    from scripts import inspect_eval
+
+    cfg, trace = fixture()
+    trim_after_done(trace)
+    spec = trial_plan(6, 1, 701)[0]
+    rows = score_batch(cfg, trace, spec)
+    out = EvaluationOutput(tmp_path, False)
+    protocol = dict(seed=701, trials_per_side=1, update=1, randomize=True, suppress_pulse=False,
+                    save_traces=True, version="native-grip-v1", control_hz=30)
+    out.configure(protocol, "test", "now")
+    meta = dict(spec=spec)
+    out.save_batch(meta, rows, cfg, trace)
+    out.lock.close()
+    report = dict(config=out.config, batches=[meta], **summarize_all(rows))
+    (tmp_path/"report.json").write_text(json.dumps(report))
+    monkeypatch.setattr(sys, "argv", ["inspect_eval.py", str(tmp_path), "--yaw-deg", "45"])
+    inspect_eval.main()
+    assert "/*EVAL_DATA*/null" not in (tmp_path/"index.html").read_text()
+    result = json.loads((tmp_path/"recovery.json").read_text())
+    assert result["threshold"] == 45 and result["groups"]["all"]["n"] == 6
+    assert len((tmp_path/"recovery.csv").read_text().splitlines()) == 7
+    (tmp_path/"batch_0000.trace.npz").write_bytes(b"bad data")
+    with TestCase().assertRaisesRegex(ValueError, "Changed evaluation"):
+        inspect_eval.main()
+
+
+def test_paired_ablation_requires_identical_command_and_direction():
+    from scripts.compare_eval import check_commands, paired_score
+
+    a, _ = fixture()
+    a["friction"] = np.arange(6)
+    b = {k: v.copy() for k, v in a.items() if k != "friction"}
+    check_commands(a, b, True)
+    with TestCase().assertRaises(ValueError):
+        check_commands(a, b, False)
+    b["points"][3, :, 0] += .0001
+    assert check_commands(a, b, True) == (.1, 0., 0.)
+    assert check_commands(a, dict(b, friction=a["friction"]), False) == (.1, 0., 0.)
+    with TestCase().assertRaisesRegex(ValueError, "friction"):
+        check_commands(a, dict(b, friction=a["friction"] + .1), False)
+    with TestCase().assertRaisesRegex(ValueError, "anchor"):
+        check_commands(a, dict(b, height=b["height"]+.001), True)
+    b["points"][3, 2, 0] += .0001
+    with TestCase().assertRaisesRegex(ValueError, "points"):
+        check_commands(a, b, True)
+    yes, no = dict(key_hit=True), dict(key_hit=False)
+    c = paired_score([(yes, yes), (no, yes), (no, no), (no, yes), (yes, no)], "key_hit")
+    assert c == dict(n=5, baseline=2, ablation=3, gained=2, lost=1, delta_pp=20.)
+
+
+def test_gap_response_distinguishes_fixed_width_from_tracking():
+    from scripts.inspect_eval import gap_response
+
+    rows = [dict(gap_command_m=g, gap_actual_m=g) for g in (.20, .21, .24, .26, .30)]
+    result = gap_response(rows)
+    assert result["mae_cm"] == 0. and result["slope"] == 1.
+    assert sum(v["n"] for v in result["bins"]) == 5
+    assert gap_response([dict(r, gap_actual_m=.25) for r in rows])["slope"] == 0.
+    assert gap_response([])["slope"] is None
+
+
+def test_high_reward_group_uses_ceiling_and_complete_returns():
+    from scripts.inspect_eval import reward_summary
+
+    rows = [dict(active_return=float(i), recovery_return=0., episode_pass=False, strict_pass=False)
+            for i in range(11)]
+    rows[0].update(recovery_return=11., episode_pass=True)
+    result = reward_summary(rows)
+    assert result["top_n"] == 2 and result["top_pass"] == 1 and result["top_strict"] == 0
+    assert result["active"] == 5 and result["fraction"] == round(11/66, 6)

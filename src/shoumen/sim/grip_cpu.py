@@ -1,0 +1,112 @@
+"""Use the midpoint task with the existing single-world CPU Newton backend."""
+
+import torch
+
+from shoumen.learning.bezier_reward import BezierReward
+from shoumen.learning.grip_v2 import GripRewardV2, score_window
+from shoumen.sim.gpu_physics import T1GPUFeedback, T1GPUStep
+from shoumen.sim.grip_task import T1GripGPUEnv
+from shoumen.sim.grip_v2 import PreparedGripEnv
+from shoumen.sim.low_level import LowLevelEnv, _ControlWindow
+
+
+def _batch(value, *, dtype=torch.float32):
+    return torch.as_tensor(value, dtype=dtype).unsqueeze(0)
+
+
+class _ScalarPhysics:
+    """Make the scalar PD loop expose the same feedback as native batched training."""
+
+    def __init__(self, world):
+        self.world = world
+        self.stance = torch.as_tensor(world.stance, dtype=torch.float32)
+        self.lower_limits = torch.as_tensor(world.robot.lower_limits, dtype=torch.float32)
+        self.upper_limits = torch.as_tensor(world.robot.upper_limits, dtype=torch.float32)
+        self.origin, self.axes = _batch(world.origin), _batch(world.axes)
+        self.initial = self._feedback(world.initial)
+        self.versions = world.versions
+
+    def _feedback(self, data):
+        velocity = self.world.robot.base_vel(self.world.manager)
+        return T1GPUFeedback(*map(_batch, (data.q, data.rpy, data.toe_positions, data.base_pose, velocity)))
+
+    def reset(self, *, seed=None):
+        self.world.reset(seed=seed)
+
+    def step(self, target, substeps):
+        world = self.world
+        world.filtered = target[0].numpy().astype(float)
+        window = _ControlWindow(world.filtered, "physics", world.rest_points, 0.0, substeps)
+        for _ in range(substeps):
+            world.apply_control(window)
+            world.sim.step(render=False)
+            world.observe_physics_tick(window)
+        feedback = self._feedback(world.robot.feedback(world.manager))
+        return T1GPUStep(feedback, _batch(window.torque), _batch(window.loaded, dtype=torch.bool),
+                         torch.tensor([window.collision]), torch.tensor([window.airborne]))
+
+
+class GripSkillEnv:
+    """Independent CPU evaluation and single-world playback of a grip checkpoint."""
+
+    def __init__(self, skill, *, seed, randomize, urdf, imitation_mode, sample_gap_commands=True, prepared=False):
+        self.prepared = prepared
+        self.core = LowLevelEnv(skill, seed, randomize, urdf, imitation_mode=imitation_mode)
+        self._sample_gap_commands = sample_gap_commands
+        self._seed = seed
+
+    def __enter__(self):
+        with self.core:
+            self.physics = _ScalarPhysics(self.core)
+            task = PreparedGripEnv if self.prepared else T1GripGPUEnv
+            self.task = task(
+                1, skills=(self.core.skill,), seed=self._seed, randomize=self.core.randomize, device="cpu",
+                physics=self.physics, imitation_mode=self.core.imitation_mode,
+                sample_gap_commands=self._sample_gap_commands,
+            )
+            self._reward = (GripRewardV2 if self.prepared else BezierReward)(1, "cpu")
+            self._stack = self.core.stack.pop_all()
+        return self
+
+    def __exit__(self, *args):
+        return self._stack.__exit__(*args)
+
+    @property
+    def versions(self):
+        return self.physics.versions
+
+    @property
+    def episode_parameters(self):
+        return {
+            **self.core.episode_parameters, "side": self.core.side,
+            "wait_control_steps": self.task._start.item(),
+            "curve_points_m": self.task._points[0].tolist(),
+            "pair_gap_command_m": self.task._gap_command.item(),
+        }
+
+    def reset(self, side=None, *, seed=None):
+        observation = self.task.reset(side=side, seed=seed)
+        self.core.side = self.task._side.item()
+        self._reward.reset()
+        self._done = False
+        return observation[0].numpy().copy()
+
+    def step(self, action):
+        if self._done:
+            raise RuntimeError("Call reset() before stepping a new episode")
+        control = self.task.begin_control(_batch(action))
+        _, terminated, truncated, data = self.task.finish_control(
+            control, self.physics.step(control.filtered, control.substeps),
+        )
+        done = terminated | truncated
+        reward, terms = score_window(self._reward, data, self.task.skill_ids, terminated, truncated,
+                                     data["simulation_invalid"])
+        data.update(terms)
+        observation = data["final_observation"][0].numpy().copy()
+        fields = {k: v.item() if v.numel() == 1 else v[0].numpy().copy()
+                  for k, v in data.items() if k != "final_observation"}
+        fields["pair_gap_command_m"] = self.task._gap_command.item()
+        fields["stage"] = ("wait", "skill", "recover")[fields["stage"]]
+        fields["failure"] = (None, "fall", "self_contact", "tracking_error", "simulation_invalid")[fields["failure"]]
+        self._done = done.item()
+        return observation, reward.item(), terminated.item(), truncated.item(), fields

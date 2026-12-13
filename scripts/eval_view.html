@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>T1 守门 · 动作与恢复</title>
+<style>
+:root{color-scheme:dark;--ink:#f2f7ff;--soft:#acc2ea;--dim:#789bce;--line:#284676;--yellow:#ffdf38;--blue:#1045ee;--cyan:#64d8fb;--navy:#0c234c}
+*{box-sizing:border-box}body{margin:0;background:#061735;color:var(--ink);font:16px/1.62 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1240px;margin:0 auto;padding:32px clamp(16px,3vw,40px) 48px}
+header,.row,.legend,nav,.axis{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+header{border-bottom:1px solid var(--line);padding-bottom:18px}.brand{font-weight:800;letter-spacing:.09em;color:var(--yellow);font-size:15px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(28px,4vw,44px);line-height:1.35;letter-spacing:-1px;margin:8px 0 4px}
+h2{font-size:22px}h3{font-size:18px}p,small,.dim,footer,summary{color:var(--soft)}small,footer{font-size:14px}
+strong,b{color:var(--yellow)}button,input{font:inherit;cursor:pointer}button{border:1px solid #4266a1;border-radius:7px;background:#132f5c;padding:6px 12px;color:var(--ink);font-weight:600}button[aria-pressed=true]{color:#071942;background:var(--yellow);border-color:var(--yellow)}
+button:hover{border-color:var(--cyan)}:focus-visible{outline:3px solid var(--cyan);outline-offset:3px}
+.overview{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);border:1px solid var(--line);margin:22px 0;border-radius:14px;overflow:hidden}
+.tile{background:#0b2755;padding:17px 21px}.tile:first-child{background:#0b39ce}.tile .value{font-size:clamp(25px,3vw,36px);font-weight:740;line-height:1.3}.tile:first-child small{color:#dfeaff}
+.panel{border:1px solid var(--line);border-radius:14px;padding:20px;background:var(--navy);margin:18px 0}
+.tablebox{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right}
+td,th{padding:10px 11px;border-bottom:1px solid var(--line);font-weight:500}th{font-size:14px;color:var(--soft)}
+th:first-child,td:first-child{text-align:left;padding-left:2px}td button{padding:3px 10px}
+td span{display:block;min-width:65px;background:linear-gradient(to right,#215aa5 var(--w),transparent var(--w)) left bottom/100% 3px no-repeat;padding-bottom:4px}
+tr.sel{background:#163b79}tr.sel td:first-child{padding-left:6px}tr:last-child td{border-bottom:0}
+nav,.legend{justify-content:flex-start;gap:8px}nav{margin-top:10px}nav button{font-size:15px}
+.split{display:grid;grid-template-columns:1.22fr 1fr;gap:16px}.split .panel{margin:0;min-width:0}
+#curve{width:100%;display:block;touch-action:pan-y}svg text{font:14px system-ui,sans-serif;fill:var(--soft)}
+.legend{font-size:14px;color:var(--soft);margin:8px 0}.legend i{width:17px;height:3px;display:inline-block;background:var(--yellow);border-radius:2px}.legend i.hi{background:var(--cyan)}
+#moment{font-size:16px;color:var(--yellow);font-weight:600}
+.axis{position:relative;color:var(--soft);font-size:14px}.axis span:nth-child(2){color:var(--yellow)}
+input[type=range]{width:100%;margin:18px 0 0;accent-color:var(--yellow);height:22px}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0}.metrics div{padding:12px;background:#123361;border-radius:7px}
+.metrics em{display:block;font-size:22px;font-style:normal;font-weight:680}.metrics span{display:block;color:var(--soft);font-size:14px}
+.bar{height:7px;border-radius:5px;background:#213c70;margin:3px 0 10px;overflow:hidden}.bar i{display:block;height:100%;background:var(--cyan)}
+.explain{border-left:3px solid #ffdf38;padding:0 14px;margin:15px 0 2px}.tip{font-size:14px;line-height:1.5;margin-top:9px}
+details{padding:14px 0}summary{cursor:pointer;font-weight:650}a{color:var(--cyan);text-underline-offset:4px}
+@media(max-width:850px){.split{grid-template-columns:1fr}.overview{grid-template-columns:repeat(2,1fr)}.panel{padding:14px}.tile{padding:12px}.row h2{font-size:20px}}
+@media(max-width:500px){main{padding:18px 12px}.tile{font-size:14px}td,th{padding:8px}.metrics div{padding:9px}.metrics em{font-size:19px}.metrics span,.tip{font-size:13px}#curve text{font-size:18px}nav button{padding:6px 10px}table td:first-child,table th:first-child{position:sticky;left:0;background:var(--navy)}}
+</style>
+</head>
+<body><main>
+<header><div><div class="brand">T1 &nbsp; / &nbsp; SHOUMEN &nbsp; · &nbsp; 低层评估</div>
+<h1>前脚到位后，能站稳吗？</h1><p id="intro"></p></div>
+<div class="dim" id="version"></div></header>
+<div class="overview" id="totals"></div>
+<section class="panel">
+<div class="row"><h2>六个动作方向</h2><small>点击方向切换下方分析</small></div>
+<div class="tablebox"><table aria-label="分方向达标率"><thead><tr>
+<th>方向</th><th>关键步中点</th><th>双脚姿态</th><th>二者同时</th><th>全程中点</th><th>综合通过</th><th>严格通过</th><th>严格且末秒朝前</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="tip">关键步中点误差不超过 10 cm。双脚姿态检查足距、前后与上下错位以及左右顺序。全程指 15 个动作步。严格通过还需要关键步同时达标，且最后 1 秒连续站稳。</p>
+</section>
+<div class="row"><h2 id="subject"></h2><span class="dim" id="subcount"></span></div>
+<nav aria-label="动作方向" id="tabs"></nav>
+<section class="panel">
+<div class="row"><h3>从起动到落地</h3><output for="scrub" id="moment"></output></div>
+<input type="range" min="0" max="75" value="18" step="1" id="scrub" aria-label="观察动作帧">
+<div class="axis"><span>起动前</span><span style="position:absolute;left:20%;transform:translateX(-50%)">P4</span><span>恢复 2 秒</span></div>
+<div class="metrics" id="pose"></div>
+<div id="loads"></div>
+<p id="jointFrame" class="explain"></p>
+<p class="tip" id="coverage"></p>
+<p class="tip">拖动滑块或用方向键逐帧观察。姿态和接触只统计该帧有测量的回合，包含有效的终止帧。动作结束后，剩余样本可能更容易保持平衡。</p>
+</section>
+<div class="split">
+<section class="panel"><h3>15 步中点跟踪误差</h3>
+<div class="legend"><i></i>中位数 <i class="hi"></i>第 90 百分位 <span>　虚线为 10 cm 门槛</span></div>
+<svg id="curve" viewBox="0 0 510 226" role="img" aria-label="动作各步双前脚中点误差，单位厘米"></svg>
+<p id="peak" class="tip"></p><p id="anchor" class="explain"></p></section>
+<section class="panel">
+<h3>恢复失败发生在哪一步？</h3>
+<div id="losses"></div><p class="explain" id="jointEnd"></p><p class="tip" id="turn"></p>
+</section>
+</div>
+<section class="panel">
+<div class="row"><h3>双前脚是否跟着目标开合？</h3><span class="dim" id="pairNm"></span></div>
+<div class="tablebox"><table aria-label="不同指令下的实际足距"><thead><tr>
+<th>目标足距</th><th>有测量的回合</th><th>指令中位数</th><th>实际中位数</th></tr></thead>
+<tbody id="binned"></tbody></table></div>
+<p class="explain" id="gapNote"></p>
+<p class="tip">按关键步的实际三维足距对指令做线性拟合。斜率接近 1 表示开合幅度随指令等比例变化，接近 0 表示脚距变化很小。斜率不能单独判断绝对误差，也不能说明抱住了球。</p>
+</section>
+<section class="panel">
+<h3>高回报的动作能恢复吗？</h3>
+<div id="returnBox" class="metrics"></div>
+<p id="returnNote"></p>
+<p class="tip">以每回合动作和恢复阶段奖励的未折扣之和排序，取最高的 10% 并向上取整。这里使用确定性评估轨迹，未计入 PPO 超时的价值估计。不同技能奖励分布不同，请优先选择单个方向查看。</p>
+</section>
+<details><summary>查看通过标准与数据范围</summary>
+<p>原综合通过要求完整执行动作、达到动作幅度、结束时恢复且没有提前失败。恢复检查四足同时承重、机身高度偏差小于 5.5 cm、倾斜小于 12°，各腿关节偏差小于 0.25 rad。</p>
+<p id="heading"></p>
+<p>俯仰角变化率用过去 100 毫秒的角度差估计。前、后脚分别按同一对脚至少一只承重统计。动作轨迹的中位数和第 90 百分位只使用有测量的回合，提前失败的回合仍保留在通过率分母中。</p>
+</details>
+<footer>本次只评估无球低层控制。扑救和抱球需要另外做有球测试。　<a href="summary.md">简报</a>　<a href="episodes.csv">逐回合数据</a>　<a href="recovery.csv">恢复明细</a>　<a href="report.json">完整指标</a></footer>
+</main>
+<script>
+'use strict';
+const D=/*EVAL_DATA*/null;
+const title={all:'全部方向',sidestep_left:'左侧移',sidestep_right:'右侧移',dive_left:'左侧扑',dive_right:'右侧扑',jump_left:'左跳',jump_right:'右跳'};
+const mode={nominal:'标称动力学',randomized:'训练分布随机化',no_pulse:'仅关闭外力脉冲'};
+const el=id=>document.getElementById(id);
+const number=n=>n.toLocaleString('zh-CN');
+const pct=(hits,n)=>{
+ if(!n)return '—';
+ const value=100*hits/n;
+ return value>0&&value<0.1?'&lt;0.1%':value<100&&value>99.9?'&gt;99.9%':value.toFixed(1)+'%';
+};
+const width=(hits,n)=>n?(100*hits/n)+'%':'0%';
+const unit=(v,u)=>v===null?'—':v.toFixed(1)+u;
+const names=Object.keys(title);
+const total=D.groups.all;
+let key='jump_right';
+const drMode=D.tracker_dr ? 'Tracker '+D.tracker_dr.preset+(D.tracker_dr.disable.length ? '，关闭 '+D.tracker_dr.disable.join('、') : '') : mode[D.mode];
+el('intro').textContent=drMode+'　·　'+number(total.n)+' 回合　·　每个方向 '+number(total.n/6)+' 次';
+el('version').textContent='第 '+number(D.update)+' 轮　/　种子 '+D.seed;
+el('heading').textContent='表格最后一列要求严格通过，并且最后 30 个控制窗相对复位朝向的偏差均不超过 30°。旧数据没有该判据时显示横杠。下方的末帧角度诊断以动作前最后一帧为起点，容差为 '+D.threshold+'°，横向位移也以该帧为起点。';
+function jointLabel(code){
+ const leg={FL:'左前',FR:'右前',RL:'左后',RR:'右后'};
+ const axis={HIP_ROLL:'髋外展',HIP_PITCH:'髋俯仰',KNEE:'膝'};
+ return leg[code.slice(0,2)]+axis[code.slice(3)]+'关节';
+}
+el('totals').innerHTML=[['关键步中点命中','key_hit'],['中点与双脚同时达标','combined_key_hit'],['原综合通过','episode_pass'],['严格通过','strict_pass']].map(([label,k])=>'<div class="tile">'+label+'<div class="value">'+pct(total.counts[k],total.n)+'</div><small>'+number(total.counts[k])+' / '+number(total.n)+'</small></div>').join('');
+function btn(k){return '<button type="button" data-group="'+k+'">'+title[k]+'</button>'}
+el('tabs').innerHTML=names.map(btn).join('');
+el('rows').innerHTML=names.slice(1).map(k=>{
+  const g=D.groups[k], c=g.counts;
+  const bar=x=>'<td title="'+x+' / '+g.n+'"><span style="--w:'+width(x,g.n)+'">'+pct(x,g.n)+'</span></td>';
+  return '<tr data-row="'+k+'"><td>'+btn(k)+'</td>'+[c.key_hit,c.pair_hit,c.combined_key_hit,c.all_steps_hit,c.episode_pass,c.strict_pass,g.strict_facing_pass].map(x=>x===null?'<td>—</td>':bar(x)).join('')+'</tr>';
+}).join('');
+function progress(label,hits,n){
+ return '<div class="row"><span>'+label+'</span><span>'+number(hits)+'&ensp;·&ensp;'+pct(hits,n)+'</span></div><div class="bar"><i style="width:'+width(hits,n)+'"></i></div>';
+}
+function sample(){
+ const g=D.groups[key], step=Number(el('scrub').value), s=g.time[step];
+ el('moment').textContent=step===0?'动作前一帧':step<15?'动作第 '+step+' 步':step===15?'动作结束 · P4':'恢复 '+((step-15)/30).toFixed(2)+' 秒';
+ el('pose').innerHTML=[['俯仰角中位数',s.pitch,'°'],['俯仰角变化率中位数',s.pitch_rate,'°/s'],['机身高度中位数',s.z,' cm'],['偏航变化绝对值中位数',s.yaw_abs,'°']].map(([label,v,u])=>'<div><span>'+label+'</span><em>'+unit(v,u)+'</em></div>').join('');
+ el('loads').innerHTML=progress('前脚承重',s.front,s.n)+progress('后脚承重',s.rear,s.n)+progress('四脚同时承重',s.support4,s.n)+progress('12 个关节都在站姿容差内',s.joints_ok,s.n);
+ el('jointFrame').textContent=s.n?'各回合最大关节偏差的中位数为 '+s.joint_max_rad.toFixed(3)+' rad。'+(s.worst_joint?'偏差超限的 '+number(s.n-s.joints_ok)+' 次里，最常偏离站姿的是'+jointLabel(s.worst_joint)+'，共 '+number(s.worst_joint_count)+' 次。':'所有关节偏差均小于 0.25 rad。')+(step<=15?' 动作期间只作观察。':''):'本帧没有有效的关节测量。';
+ el('coverage').textContent='本帧有效 '+number(s.n)+' / '+number(g.n)+' 回合，累计摔倒 '+number(s.falls)+' 次，自碰 '+number(s.contacts)+' 次。';
+}
+
+function chart(g){
+ const ymax=Math.max(15,Math.ceil(Math.max(...g.p90_cm)/5)*5);
+ const x=j=>45+j*(442/14), y=v=>190-166*v/ymax;
+ const text=(a,b,s,align='middle')=>'<text x="'+a+'" y="'+b+'" text-anchor="'+align+'">'+s+'</text>';
+ let out=text(7,15,'cm','start');
+ const tick=ymax>45?20:ymax>20?10:5;
+ const grid=[...new Set([10,...Array.from({length:Math.floor(ymax/tick)+1},(_,j)=>j*tick)])];
+ for(const val of grid){
+  out+='<path stroke="'+(val===10?'#d8e5fa':'#365584')+'" stroke-dasharray="'+(val===10?'5 5':'none')+'" d="M45 '+y(val)+' h442"/>'+text(35,y(val)+5,val,'end');
+ }
+ for(const j of [0,2,4,6,8,10,12,14])out+=text(x(j),217,j+1);
+ for(const [values,color] of [[g.p90_cm,'#64d8fb'],[g.median_cm,'#ffdf38']]){
+   let d='',pts='';
+   values.forEach((v,j)=>{
+     if(v===null)return;
+     d+=(j&&values[j-1]!==null?' L':' M')+x(j)+' '+y(v);
+     pts+='<circle cx="'+x(j)+'" cy="'+y(v)+'" r="3.6" fill="'+color+'"><title>第 '+(j+1)+' 步　'+v+' cm</title></circle>';
+   });
+   out+='<path fill="none" stroke-linejoin="round" stroke-width="3" stroke="'+color+'" d="'+d+'"/>'+pts;
+ }
+ el('curve').innerHTML=out;
+ const peak=Math.max(...g.p90_cm.filter(x=>x!==null));
+ el('peak').innerHTML=Number.isFinite(peak)?'第 '+(1+g.p90_cm.indexOf(peak))+' 步误差的第 90 百分位最高，达到 '+peak+' cm。动作终点 P4 的中点达标率为 '+pct(g.counts.p4_hit,g.n)+'。':'没有可用的动作帧。';
+ const fewest=Math.min(...g.within_10cm);
+ el('anchor').textContent='起动前，中点与曲线起点 P0 的距离中位数为 '+unit(g.start_offset_cm,' cm')+'。第 '+(g.within_10cm.indexOf(fewest)+1)+' 步命中最少，共 '+number(fewest)+' / '+number(g.n)+' 次。';
+}
+function select(k){
+ key=k;
+ const g=D.groups[k],c=g.counts;
+ document.querySelectorAll('[data-group]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.group===k));
+ document.querySelectorAll('[data-row]').forEach(r=>r.classList.toggle('sel',r.dataset.row===k));
+ el('subject').textContent=title[k]+' · 逐帧诊断';
+ el('subcount').textContent=number(c.episode_pass)+' / '+number(g.n)+' 回合综合通过';
+ sample();chart(g);
+ const gap=g.gap;
+ el('pairNm').textContent='关键步测量 '+number(gap.n)+' / '+number(g.n)+' 回合';
+ el('binned').innerHTML=gap.bins.map(b=>'<tr><td>'+b.lo+'–'+b.hi+' cm</td><td>'+number(b.n)+'</td><td>'+unit(b.command_cm,' cm')+'</td><td>'+unit(b.actual_cm,' cm')+'</td></tr>').join('');
+ el('gapNote').textContent=gap.slope===null?'可用指令不足，无法估算斜率。':'足距响应斜率为 '+gap.slope.toFixed(2)+'，平均绝对误差为 '+unit(gap.mae_cm,' cm')+'。';
+ const ret=g.returns;
+ const share=ret.fraction===null?'—':(100*ret.fraction).toFixed(2)+'%';
+ el('returnBox').innerHTML=[['动作阶段平均回报',ret.active.toFixed(2)],['恢复阶段平均回报',ret.recovery.toFixed(2)],['恢复奖励占总回报',share],['高回报组综合通过率',pct(ret.top_pass,ret.top_n)]].map(([label,v])=>'<div><span>'+label+'</span><em>'+v+'</em></div>').join('');
+ el('returnNote').textContent='所选范围内，总回报最高的 '+number(ret.top_n)+' 次里有 '+number(ret.top_pass)+' 次综合通过，'+number(ret.top_strict)+' 次严格通过。';
+ const f=g.failures;
+ const worst=Object.entries(g.terminal_joint_failures).sort((a,b)=>b[1]-a[1]);
+ el('jointEnd').textContent=worst.length?'跑到时限的回合中，有 '+number(g.unmet.joints_ok)+' 次关节未回正。按每次偏差最大的关节统计，'+worst.slice(0,2).map(([j,n])=>jointLabel(j)+' '+number(n)+' 次').join('，')+'。':'没有记录到时限末关节超限的回合。';
+ const since=g.fall_after_s===null?'恢复期没有摔倒。':'恢复期摔倒的时间中位数为 '+g.fall_after_s+' 秒，其中 '+g.early_falls+' 次在前 8 个恢复步内。';
+ el('losses').innerHTML='<div style="height:12px"></div>'+progress('摔倒',f.fall||0,g.n)+progress('自碰',f.self_contact||0,g.n)+progress('到时未恢复',g.timeouts_unrecovered,g.n)+'<p class="tip">'+since+' 曾连续站稳 3 帧但未保持到最后 3 帧的有 '+c.verified_then_lost+' 次。</p>';
+ el('turn').innerHTML=c.episode_pass?'原标准通过的 '+number(c.episode_pass)+' 次中，<strong>'+number(g.passed_away)+' 次</strong>最终朝向变化超过 90°。朝向变化不超过 '+D.threshold+'° 的有 '+number(g.passed_facing)+' 次。横向位移绝对值中位数为 '+unit(g.passed_drift_cm,' cm')+'。':'没有通过原标准的回合，无法统计通过者的朝向。';
+}
+document.querySelectorAll('[data-group]').forEach(b=>b.addEventListener('click',()=>select(b.dataset.group)));
+el('scrub').addEventListener('input',sample);
+select(key);
+</script>
+</body>
+</html>

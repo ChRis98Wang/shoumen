@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shoumen"
+version = "0.2.0"
+description = "Hierarchical quadrupedal goalkeeping with Primebot T1 and Isaac Lab"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY.md"]
+authors = [{ name = "Shoumen contributors" }]
+dependencies = ["isaaclab==3.0.0", "rsl-rl-lib==5.5.1", "gymnasium>=1", "numpy>=2,<3", "torch>=2.11,<3"]
+
+[project.entry-points."isaaclab.tasks"]
+shoumen = "shoumen.tasks"
+
+[project.scripts]
+shoumen-train = "shoumen.train:main"
+shoumen-evaluate = "shoumen.evaluate_skills:main"
+shoumen-play = "shoumen.play:main"
+
+[tool.setuptools]
+include-package-data = false
+package-dir = {"" = "src"}
+
+[tool.setuptools.package-data]
+"shoumen.assets" = ["data/.gitkeep"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["shoumen", "shoumen.*"]
+namespaces = false

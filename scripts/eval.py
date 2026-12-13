@@ -1,0 +1,176 @@
+"""Evaluate three frozen T1 controllers in Isaac Lab Newton on CUDA."""
+
+from argparse import ArgumentParser
+from dataclasses import asdict
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+
+def arguments():
+    from shoumen.assets.asset import DEFAULT_URDF
+    from shoumen.play_skills import PREPARED_RUN, GRIP_RUN
+
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint-dir", type=Path,
+                        default=ROOT / (PREPARED_RUN if (ROOT / PREPARED_RUN / "progress.json").is_file() else GRIP_RUN),
+                        help="Training run or fixed milestone. The latest committed trio is pinned once.")
+    parser.add_argument("--trials-per-side", type=int, default=2048,
+                        help="Per skill AND side. Default 2048 gives 12,288 assigned episodes.")
+    parser.add_argument("--num-envs", "--num_envs", type=int, default=3072,
+                        help="CUDA batch size. At most 6 x trials-per-side worlds are created.")
+    parser.add_argument("--seed", type=int, default=20261212, help="Independent base seed for the trial batches")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--urdf", type=Path, default=DEFAULT_URDF)
+    from shoumen.sim import tracker_dr
+    tracker_dr.add_arguments(parser, evaluation=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--nominal", action="store_true", help="Disable dynamics and sensor randomization")
+    mode.add_argument("--no-pulse", action="store_true", help="Keep randomization except the 50 ms external wrench")
+    parser.add_argument("--out-dir", type=Path, help="Use a new directory outside the training run")
+    parser.add_argument("--save-traces", action="store_true", help="Keep per-control motion and recovery feedback (.npz)")
+    parser.add_argument("--resume", action="store_true", help="Verify and continue the unfinished batches in --out-dir")
+    args = parser.parse_args()
+    try:
+        args.tracker_dr = tracker_dr.request(args.dr_preset, args.dr_disable, nominal=args.nominal,
+                                             evaluation=True, no_pulse=args.no_pulse)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.num_envs < 6 or args.trials_per_side < 1 or not 0 <= args.seed < 2**31:
+        parser.error("Expected at least 6 environments, positive trials and a 31-bit seed")
+    if args.resume and not args.out_dir:
+        parser.error("--resume needs the original --out-dir")
+    if args.resume and not (args.out_dir / "config.json").is_file():
+        parser.error("The requested output has no config.json")
+    if args.out_dir and not args.resume and args.out_dir.exists() and any(args.out_dir.iterdir()):
+        parser.error("Output is not empty. Choose a new directory or use --resume.")
+    args.num_envs = min(args.num_envs, 6 * args.trials_per_side)
+    args.urdf = args.urdf.expanduser().resolve(strict=True)
+    return args
+
+
+def main():
+    args = arguments()
+    from shoumen.kit_process import native_lab_python, _kit_environment, open_native_kit
+
+    kit = native_lab_python(ROOT).absolute()
+    if kit.is_file() and kit != Path(sys.executable).absolute():
+        os.execve(str(kit), [str(kit), "-u", str(Path(__file__).resolve()), *sys.argv[1:]], _kit_environment())
+
+    import torch
+    from evaluate_milestone import asset_identity, milestone_hashes, validate_milestone, publish
+    from shoumen.eval_metrics import CRITERIA, score_batch, summarize_all
+    from shoumen.eval_native import collect, inputs_hash, trial_plan, validate_trace
+    from shoumen.eval_report import EvaluationOutput, source_snapshot
+    from shoumen.evaluate_skills import SKILL_IDS, EPISODE_STEPS, CONTROL_HZ
+    from shoumen.learning.bezier_reward import BezierRewardConfig, KEY_STEPS
+    from shoumen.learning.front_pair import PAIR_REWARD_WEIGHTS, GAP_TOLERANCE_M, ALIGNMENT_TOLERANCE_M
+    from shoumen.learning.grip_v2 import reward_settings
+    from shoumen.learning.reward_profiles import GRIP_PROFILES, GRIP_V2
+    from shoumen.play_skills import checkpoint_group, load_skill_actors
+
+    torch.set_num_threads(1)
+    if torch.device(args.device).type != "cuda" or not torch.cuda.is_available():
+        raise ValueError("This is a native Newton CUDA evaluation. A working GPU is required.")
+    if args.resume:
+        record = json.loads((args.out_dir / "config.json").read_text())
+        if args.tracker_dr is None and not args.nominal and not args.no_pulse and record.get("tracker_dr"):
+            args.tracker_dr = record["tracker_dr"]
+        if "--checkpoint-dir" not in sys.argv and not any(s.startswith("--checkpoint-dir=") for s in sys.argv):
+            args.checkpoint_dir = Path(record["checkpoint_dir"])
+    directory, manifest = checkpoint_group(args.checkpoint_dir)
+    if not manifest or not manifest.get("all_skills_at_update") or manifest.get("reward_profile") not in GRIP_PROFILES:
+        raise ValueError("Supply a committed grip milestone with all three skills at one update")
+    profile = manifest["reward_profile"]
+    asset = asset_identity(args.urdf)
+    hashes = milestone_hashes(directory)
+    entries = validate_milestone(directory, asset)
+    plan = trial_plan(args.num_envs, args.trials_per_side, args.seed)
+    training_seeds = {entry["seed"] for entry in entries.values()}
+    if training_seeds.intersection([args.seed, *(p["seed"] for p in plan)]):
+        raise ValueError("Choose a held-out seed different from the training seeds")
+    _, actors, meta = load_skill_actors(directory, fingerprint=True)
+    if any(meta[name]["sha256"] != hashes[f"{name}.pt"] for name in entries):
+        raise RuntimeError("The checkpoint changed during loading")
+    update = manifest["updates"]
+    now = datetime.now().astimezone()
+    out = args.out_dir or ROOT / "runs/eval" / f"u{update:07d}_{now:%Y%m%d_%H%M%S_%f}"
+    out = out.expanduser().resolve()
+    if out == directory or directory in out.parents:
+        raise ValueError("Use a separate output directory, outside the frozen weights")
+    output = EvaluationOutput(out, args.resume)
+    protocol = dict(
+        version="native-grip-v1", checkpoint_dir=str(directory), update=update, weights=hashes,
+        checkpoint_metadata=meta, urdf=str(args.urdf), asset=asset, batch_plan=plan,
+        seed=args.seed, trials_per_side=args.trials_per_side, num_envs=args.num_envs,
+        randomize=not args.nominal, suppress_pulse=args.no_pulse, save_traces=args.save_traces,
+        device=args.device, gpu=torch.cuda.get_device_name(args.device), physics="Newton XPBD", physics_hz=1000,
+        control_hz=CONTROL_HZ, episode_steps=EPISODE_STEPS, actor=str(actors[0]), action="tanh(mean)",
+        criteria=asdict(CRITERIA), key_steps=KEY_STEPS[1:], gap_tol_m=GAP_TOLERANCE_M,
+        alignment_tol_m=[0.09, ALIGNMENT_TOLERANCE_M, ALIGNMENT_TOLERANCE_M],
+        reward=dict(bezier=asdict(BezierRewardConfig()), pair_weights=PAIR_REWARD_WEIGHTS),
+        source=source_snapshot(ROOT, out, args.resume),
+    )
+    if profile == GRIP_V2:
+        settings = reward_settings()
+        protocol["reward"].update(bezier=settings["base"], grip_v2=settings["grip"])
+    if args.tracker_dr:
+        protocol["tracker_dr"] = args.tracker_dr
+    output.configure(protocol, shlex.join([sys.executable, *sys.argv]), now.isoformat())
+    print(f"Frozen update {update} | {6*args.trials_per_side} trials | results {out}", flush=True)
+    sys.argv[:] = sys.argv[:1]
+    rows, batches = output.completed(plan)
+    with open_native_kit(args.device, True, num_envs=args.num_envs, physics="newton") as app:
+        from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task
+        with open_native_newton_task(args.num_envs, skills=SKILL_IDS, seed=plan[0]["seed"],
+                                     randomize=not args.nominal, urdf=args.urdf, device=args.device,
+                                     imitation_mode=manifest["imitation_mode"], reward_profile=profile,
+                                     tracker_dr=args.tracker_dr) as env:
+            actors = [actor.to(args.device).requires_grad_(False) for actor in actors]
+            output.runtime(env)
+            for spec in plan[len(batches):]:
+                tag = f"Batch {spec['index']+1}/{len(plan)}"
+
+                def progress(step, remaining, elapsed):
+                    if not app.is_running():
+                        raise InterruptedError("Kit stopped during evaluation")
+                    print(f"{tag} | tick {step}/{EPISODE_STEPS} | first episodes active {remaining}"
+                          f" | {elapsed:.1f}s", flush=True)
+
+                started = time.monotonic()
+                def record_reset():
+                    from shoumen.sim.tracker_dr import record
+                    record(out, env, role="eval", spec=args.tracker_dr, no_pulse=args.no_pulse,
+                           generation=spec["index"], checkpoint={"dir": str(directory), "hashes": hashes},
+                           seeds={"evaluation": args.seed, "batch": spec, "plan": plan},
+                           asset={"urdf": str(args.urdf), **asset})
+
+                cfg, trace = collect(env, actors, spec, progress=progress, no_pulse=args.no_pulse,
+                                     on_reset=record_reset)
+                validate_trace(cfg, trace)
+                scoring = score_batch(cfg, trace, spec)
+                metadata = dict(spec=spec, inputs_sha256=inputs_hash(cfg), seconds=time.monotonic()-started)
+                output.save_batch(metadata, scoring, cfg, trace if args.save_traces else None)
+                rows.extend(scoring)
+                batches.append(metadata)
+                del cfg, trace
+                counts = {k: sum(r[k] for r in rows) for k in ("key_hit", "pair_hit", "episode_pass")}
+                publish(out / "progress.json", dict(completed=len(rows), planned=6*args.trials_per_side,
+                                                     completed_batches=len(batches), **counts))
+                print(f"{tag} | scored {len(rows)} | {counts}", flush=True)
+            if len(rows) != args.trials_per_side * 6:
+                raise RuntimeError("Evaluation coverage mismatch")
+            if milestone_hashes(directory) != hashes or asset_identity(args.urdf) != asset:
+                raise RuntimeError("Pinned checkpoint or T1 asset changed during evaluation")
+            output.finish(rows, batches, summarize_all(rows))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,66 @@
+"""Turn measured optical frames into synchronized GRU examples. No optical labels are inputs."""
+
+import argparse
+from hashlib import sha256
+from pathlib import Path
+import sys
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from shoumen.perception.depth_cnn import CNN_PROTOCOL, load_detector
+from shoumen.perception.ego_fusion import fusion_layout, fused_history
+from shoumen.perception.head_camera import CameraMount
+from shoumen.perception.relative_memory import relative_measurement
+
+
+@torch.no_grad()
+def encode(source, detector, calibration, out):
+    d = torch.load(source, weights_only=True, map_location="cpu", mmap=True)
+    if d["calibration_sha256"] != sha256(calibration.read_bytes()).hexdigest():
+        raise ValueError("Camera calibration mismatch")
+    payload = torch.load(detector, weights_only=True, map_location="cpu")
+    cnn = load_detector(payload, "cuda", d["calibration_sha256"])
+    mount = CameraMount.from_json(calibration)
+    t, n = d["depth"].shape[:2]
+    readings = [cnn(b.cuda().float()) for b in d["depth"].flatten(0, 1).split(128)]
+    xyz, ok, visual = (torch.cat(g).unflatten(0, (t, n)) for g in zip(*readings))
+    ok &= d["received"].cuda()
+    body = d["body"].cuda()
+    q = body[..., 3:15] + d["stance"].cuda()
+    geom = relative_measurement(xyz, q, body[..., :2], mount)
+    raw = torch.cat((geom, body[..., 3:], visual), -1)
+    delay = d["delay"].cuda()
+    rows = torch.arange(n, device="cuda")[:, None]
+    windows = []
+    for i in range(2, t):
+        newest = i - (delay * 10).ceil().long()
+        ids = newest[:, None] + torch.arange(-3, 1, device="cuda")
+        idx = ids.clamp_min(0)
+        ages = ((i-idx) / 10).masked_fill(ids < 0, -1.)
+        windows.append(fused_history(raw[idx, rows], ages, ok[idx, rows] & (ids >= 0)))
+    x = torch.stack(windows, 1).cpu()
+    if not x.isfinite().all() or not x[..., 36:].any() or x[..., 36:][x[..., 7] == 0].any():
+        raise ValueError("Bad CNN descriptor, visibility or padding")
+    subset = {k: d[k] for k in ("seed", "nod", "rolling", "delay", "y", "use", "key", "pitch",
+                                "calibration_sha256", "forecast_steps")}
+    subset.update(x=x, protocol=CNN_PROTOCOL, layout=fusion_layout(cnn=True, pooled=cnn.model.pooled), detector=payload,
+                  detector_sha256=sha256(detector.read_bytes()).hexdigest())
+    out.parent.mkdir(exist_ok=True, parents=True)
+    if out.exists():
+        raise FileExistsError(out)
+    torch.save(subset, out)
+    print(out, tuple(x.shape), int(ok.sum()), "detections", flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--sources", type=Path, nargs="+", required=True)
+    p.add_argument("--detector", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--calibration", type=Path, default=ROOT / "runs/calibration/head_camera.json")
+    args = p.parse_args()
+    torch.set_num_threads(1)
+    for src in args.sources:
+        encode(src, args.detector, args.calibration, args.out / src.name)

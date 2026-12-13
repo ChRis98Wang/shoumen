@@ -1,0 +1,6 @@
+include LICENSE THIRD_PARTY.md README.md .gitignore
+recursive-include docs *.md *.html
+recursive-include scripts *.py
+include src/shoumen/assets/data/.gitkeep
+recursive-include tests *.py
+global-exclude *.py[cod]
