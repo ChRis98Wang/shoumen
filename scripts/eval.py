@@ -36,6 +36,8 @@ def arguments():
     mode.add_argument("--no-pulse", action="store_true", help="Keep randomization except the 50 ms external wrench")
     parser.add_argument("--out-dir", type=Path, help="Use a new directory outside the training run")
     parser.add_argument("--save-traces", action="store_true", help="Keep per-control motion and recovery feedback (.npz)")
+    parser.add_argument("--diagnostic-trials-per-side", type=int, default=0, metavar="N",
+                        help="Keep 1 kHz Newton joint, inertial and contact diagnostics for the first N trials per skill and side")
     parser.add_argument("--resume", action="store_true", help="Verify and continue the unfinished batches in --out-dir")
     args = parser.parse_args()
     try:
@@ -45,6 +47,8 @@ def arguments():
         parser.error(str(exc))
     if args.num_envs < 6 or args.trials_per_side < 1 or not 0 <= args.seed < 2**31:
         parser.error("Expected at least 6 environments, positive trials and a 31-bit seed")
+    if not 0 <= args.diagnostic_trials_per_side <= args.trials_per_side:
+        parser.error("Diagnostic trial count must be between zero and --trials-per-side")
     if args.resume and not args.out_dir:
         parser.error("--resume needs the original --out-dir")
     if args.resume and not (args.out_dir / "config.json").is_file():
@@ -118,6 +122,8 @@ def main():
         reward=dict(bezier=asdict(BezierRewardConfig()), pair_weights=PAIR_REWARD_WEIGHTS),
         source=source_snapshot(ROOT, out, args.resume),
     )
+    if args.diagnostic_trials_per_side:
+        protocol["diagnostic_trials_per_side"] = args.diagnostic_trials_per_side
     if profile == GRIP_V2:
         settings = reward_settings()
         protocol["reward"].update(bezier=settings["base"], grip_v2=settings["grip"])
@@ -128,11 +134,11 @@ def main():
     sys.argv[:] = sys.argv[:1]
     rows, batches = output.completed(plan)
     with open_native_kit(args.device, True, num_envs=args.num_envs, physics="newton") as app:
-        from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task
+        from shoumen.tasks.manager_based.goalkeeper.goalkeeper_env import open_native_newton_task
         with open_native_newton_task(args.num_envs, skills=SKILL_IDS, seed=plan[0]["seed"],
                                      randomize=not args.nominal, urdf=args.urdf, device=args.device,
                                      imitation_mode=manifest["imitation_mode"], reward_profile=profile,
-                                     tracker_dr=args.tracker_dr) as env:
+                                     tracker_dr=args.tracker_dr, external_scoring=True) as env:
             actors = [actor.to(args.device).requires_grad_(False) for actor in actors]
             output.runtime(env)
             for spec in plan[len(batches):]:
@@ -152,15 +158,27 @@ def main():
                            seeds={"evaluation": args.seed, "batch": spec, "plan": plan},
                            asset={"urdf": str(args.urdf), **asset})
 
-                cfg, trace = collect(env, actors, spec, progress=progress, no_pulse=args.no_pulse,
-                                     on_reset=record_reset)
+                diagnostics = None
+                diagnostic_count = min(spec["count"], args.diagnostic_trials_per_side - spec["offset"])
+                if diagnostic_count > 0:
+                    from shoumen.eval_diagnostics import NewtonDiagnostics
+
+                    diagnostics = NewtonDiagnostics(env, diagnostic_count)
+                env.physics_diagnostics = diagnostics
+                try:
+                    cfg, trace = collect(env, actors, spec, progress=progress, no_pulse=args.no_pulse,
+                                         on_reset=record_reset)
+                finally:
+                    env.physics_diagnostics = None
                 validate_trace(cfg, trace)
                 scoring = score_batch(cfg, trace, spec)
                 metadata = dict(spec=spec, inputs_sha256=inputs_hash(cfg), seconds=time.monotonic()-started)
-                output.save_batch(metadata, scoring, cfg, trace if args.save_traces else None)
+                diagnostic_trace = diagnostics.finish(cfg, trace) if diagnostics is not None else None
+                output.save_batch(metadata, scoring, cfg, trace if args.save_traces else None,
+                                  diagnostics=diagnostic_trace)
                 rows.extend(scoring)
                 batches.append(metadata)
-                del cfg, trace
+                del cfg, trace, diagnostic_trace, diagnostics
                 counts = {k: sum(r[k] for r in rows) for k in ("key_hit", "pair_hit", "episode_pass")}
                 publish(out / "progress.json", dict(completed=len(rows), planned=6*args.trials_per_side,
                                                      completed_batches=len(batches), **counts))

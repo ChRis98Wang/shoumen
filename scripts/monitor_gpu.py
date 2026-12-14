@@ -1,6 +1,7 @@
 """Export GPU training metrics and independently evaluate immutable checkpoints on CPU."""
 import argparse
 from contextlib import ExitStack, suppress
+from datetime import datetime, timezone
 import fcntl
 import json
 import math
@@ -17,9 +18,8 @@ from tensorboard.compat.proto.event_pb2 import Event
 from tensorboard.compat.proto.summary_pb2 import Summary
 from tensorboard.summary.writer.event_file_writer import EventFileWriter
 
-from train_stage import SKILLS, _cpu_env, _write_status
-
-
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS = ("sidestep", "dive", "jump")
 TRAIN_FIELDS = {
     "mean_step_reward": "mean_step_reward", "mean_episode_return": "mean_episode_return",
     "sample_steps": "cumulative_control_sample_count", "samples_this_update": "samples_this_update",
@@ -31,6 +31,33 @@ TRAIN_FIELDS = {
     "completed_episodes": "completed_episode_count", "completed_skill_trajectories": "completed_skill_trajectory_count",
     "successful_recoveries": "successful_recovery_count", "skill_tracking_step_denominator": "skill_tracking_step_count",
 }
+
+
+def _cpu_env():
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "src"), env.get("PYTHONPATH"))))
+    for variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                     "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS"):
+        env[variable] = "1"
+    env.setdefault("XDG_CACHE_HOME", str(ROOT / ".runtime"))
+    env["PYTHONUNBUFFERED"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    return env
+
+
+def _write_status(path, status):
+    status["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".status.", delete=False,
+                                     mode="w", encoding="utf-8") as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(status, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def episode_metrics(row):

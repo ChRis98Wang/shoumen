@@ -13,7 +13,7 @@ from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND
 from shoumen.learning.imitation import VIDEO_V1
 from shoumen.sim.gpu_physics import T1GPUFeedback, T1GPUStep
 from shoumen.sim.grip_task import T1GripGPUEnv
-from test_gpu_task import _TestPhysics
+from test_gpu_task import _TestPhysics, simulate_window
 
 
 class _GripPhysics(_TestPhysics):
@@ -72,7 +72,7 @@ class FrontPairTests(unittest.TestCase):
         self.assertGreater(initial[:, -2].std().item(), 0.01)
         env._frame.copy_(env._start)
         points = env._points.clone()
-        successor, _, terminated, _, info = env.step(torch.zeros(4, 12))
+        successor, _, terminated, _, info = simulate_window(env, torch.zeros(4, 12))
         feet = physics.feet + physics.toe_shift
         expected_gap = torch.linalg.vector_norm(feet[:, 0] - feet[:, 1], dim=1)
         torch.testing.assert_close(info["toe_xyz_m"], feet)

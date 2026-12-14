@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from shoumen.learning.imitation import IMITATION_MODES, LEGACY
 from shoumen.learning.motion import JUMP
-from shoumen.sim.gym_env import GymSkillEnv
+from shoumen.sim.low_level import LowLevelEnv
 from shoumen.sim.low_level import ACTIVE_STEPS, action_scale
 
 SEEDS = ((1, 174420302), (-1, 3267966084))
@@ -55,7 +55,7 @@ def action_for(stance, key, scale=None):
 
 def run_trial(env, side, seed, schedule, recovery_frames):
     env.reset(side=side, seed=seed)
-    core = env.core
+    core = env
     baseline_z = None
     rows = []
     for frame in range(core.start + ACTIVE_STEPS + recovery_frames):
@@ -104,7 +104,7 @@ def run_trial(env, side, seed, schedule, recovery_frames):
 
 def evaluate(pair, names, nominal, recovery_frames, imitation_mode=LEGACY):
     side, seed = pair
-    with redirect_stdout(sys.stderr), GymSkillEnv(JUMP, seed=seed, randomize=not nominal,
+    with redirect_stdout(sys.stderr), LowLevelEnv(JUMP, seed=seed, randomize=not nominal,
                                                  imitation_mode=imitation_mode) as env:
         results = {}
         episode_parameters = None

@@ -115,7 +115,7 @@ def run_suite(urdf: Path | None) -> dict:
         Check("shooting", "check_shooting.py"),
         Check("motion", "check_motion.py"),
         Check("camera_geometry_and_delay", "check_camera.py", evidence_format="camera"),
-        Check("gym_tasks", "check_gym_tasks.py", urdf_args),
+        Check("gym_tasks", "check_gym_tasks.py", urdf_args, cuda=True),
         Check("t1_standing", "check_t1.py", urdf_args),
         Check("t1_head_rgbd", "check_render.py", (*urdf_args, "--image", str(artifacts / "smoke_head_rgbd.png"))),
         Check("d435i_episode_randomization", "check_render.py", (*urdf_args, "--mount-jitter")),

@@ -1,1 +1,0 @@
-"""Direct goalkeeper task family."""

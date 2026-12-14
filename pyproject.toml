@@ -17,7 +17,7 @@ dependencies = ["isaaclab==3.0.0", "rsl-rl-lib==5.5.1", "gymnasium>=1", "numpy>=
 shoumen = "shoumen.tasks"
 
 [project.scripts]
-shoumen-train = "shoumen.train:main"
+shoumen-train = "shoumen.train_native:main"
 shoumen-evaluate = "shoumen.evaluate_skills:main"
 shoumen-play = "shoumen.play:main"
 

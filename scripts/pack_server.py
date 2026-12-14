@@ -36,8 +36,8 @@ HANDOFF_TICKETS = (
     ".scratch/vision-planner-10hz/relative/compare.py",
     ".scratch/vision-planner-10hz/relative/catch_v2.patch",
 )
-SOURCE_TREES = ("src", "tests", "scripts", "docs", ".agents/skills")
-SOURCE_TYPES = {".css", ".html", ".md", ".py", ".rst", ".sh", ".toml", ".yaml", ".yml"}
+SOURCE_TREES = ("src", "tests", "scripts", "docs", "experiments", ".agents/skills")
+SOURCE_TYPES = {".css", ".html", ".md", ".patch", ".py", ".rst", ".sh", ".toml", ".yaml", ".yml"}
 SOURCE_MARKERS = {".gitignore", ".gitkeep", "py.typed"}
 GENERATED_DIRS = {"__pycache__", "build", "checkpoints", "dist", "logs", "outputs", "runs", "venv", "wandb"}
 SKILLS = ("sidestep", "dive", "jump")
@@ -69,13 +69,13 @@ def source_files(root, *, public=False):
         if public and (name == "AGENTS.md" or name.startswith((".agents/", ".scratch/"))):
             continue
         path = root / name
-        if name in HANDOFF_TICKETS and not path.exists() and not path.is_symlink():
+        if name.startswith((".agents/", ".scratch/")) and not path.exists() and not path.is_symlink():
             continue
         if path.resolve() != path:
             raise ValueError(f"Source path follows a symbolic link: {path}")
         files[name] = required_file(path)
     for tree in SOURCE_TREES:
-        if public and tree == ".agents/skills":
+        if tree == ".agents/skills" and (public or not (root / tree).exists()):
             continue
         directory = root / tree
         if not directory.is_dir() or directory.resolve() != directory:

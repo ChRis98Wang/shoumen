@@ -8,6 +8,7 @@ import math
 def follow_training_world(sim, robot, env_index: int):
     """Move the camera parent with one robot while Kit edits the camera locally."""
     import omni.kit.app
+    import omni.usd
     from omni.kit.viewport.utility import get_active_viewport
     from pxr import Gf, Sdf, UsdGeom
 
@@ -24,6 +25,8 @@ def follow_training_world(sim, robot, env_index: int):
     target = Gf.Vec3d(0, 0, -0.08)
     offset = (eye - target).GetLength()
     camera.AddTransformOp().Set(Gf.Matrix4d().SetLookAt(eye, target, Gf.Vec3d(0, 0, 1)).GetInverse())
+    # Leave room for both front feet and a full landing in the default Kit dock.
+    camera.CreateFocalLengthAttr(31.0)
     camera.CreateFocusDistanceAttr(offset)
     camera.CreateClippingRangeAttr(Gf.Vec2f(0.025, 1000))
     camera.GetPrim().CreateAttribute("omni:kit:centerOfInterest", Sdf.ValueTypeNames.Vector3d).Set(
@@ -42,6 +45,9 @@ def follow_training_world(sim, robot, env_index: int):
     events = omni.kit.app.get_app().get_update_event_stream()
     subscription = events.create_subscription_to_pop(update_target, name="Shoumen T1 training camera")
     viewport.camera_path = camera_path
+    joint = f"/World/envs/env_{env_index}/Robot/Physics/FL_KNEE_Joint"
+    if sim.stage.GetPrimAtPath(joint).IsValid():
+        omni.usd.get_context().get_selection().set_selected_prim_paths([joint], True)
     try:
         update_target(None)
         yield

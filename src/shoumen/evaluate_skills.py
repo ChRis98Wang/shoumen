@@ -61,17 +61,21 @@ class SkillCriteria:
 _PRE_TRACKER = "b54304183b15b3ff074c13905535a35a87c2707153c87b6ae15fad3f3d89100c"
 _TRACKER = "9173a506ee2adb9524810eafb677c845e8256419de377ecc32657d9c16741bef"
 
+# Manager migration removed the standalone simulator constructor and viewer.
+# Control equations and observation ordering are checked in paired replay.
+_MANAGER_CONTROLLER = "5d6e7297156bb09103f8c9eb9a6997fe8ff3e37f6ca80d3267b8599b8d7a6be7"
+
 
 def _frozen_identity(metadata, checkpoint):
     expected = imitation_identity(imitation_mode_from(metadata))
     if (
         metadata.get("trainer") == "rsl_rl"
         and metadata.get("reward_profile") in GRIP_PROFILES
-        and metadata.get("imitation_controller_sha256") == _PRE_TRACKER
-        and expected.get("imitation_controller_sha256") == _TRACKER
+        and metadata.get("imitation_controller_sha256") in (_PRE_TRACKER, _TRACKER)
+        and expected.get("imitation_controller_sha256") == _MANAGER_CONTROLLER
     ):
         # Do not modify the cached runtime identity or the original checkpoint.
-        expected = {**expected, "imitation_controller_sha256": _PRE_TRACKER}
+        expected = {**expected, "imitation_controller_sha256": metadata["imitation_controller_sha256"]}
     verify_imitation_identity(metadata, expected, checkpoint)
     return expected
 
@@ -338,7 +342,7 @@ def _evaluate_skill(job, *, urdf, seed, trials, randomize, criteria):
     episodes = []
     # Spawned evaluators start with independent stdio and simulator state.
     with redirect_stdout(sys.stderr):
-        from shoumen.sim.gym_env import scalar_skill_env
+        from shoumen.sim.reference_eval import scalar_skill_env
 
         with scalar_skill_env(skill, seed=eval_seed, randomize=randomize, urdf=urdf,
                               imitation_mode=imitation_mode_from(meta), reward_profile=reward_profile_from(meta)) as env:

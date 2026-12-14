@@ -1,1 +1,0 @@
-"""Robot-specific goalkeeper configurations."""

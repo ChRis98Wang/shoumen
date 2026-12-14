@@ -44,7 +44,7 @@ def probe(env):
     assert a == snapshot(), "same-seed reset"
     assert len(set(a["friction"])) == 3
     # Exercise a real indexed reset without advancing the other lanes.
-    env._reset_idx(torch.tensor([1], device=env.device))
+    env.reset(env_ids=torch.tensor([1], device=env.device, dtype=torch.int32))
     b = snapshot()
     check()
     for key in ("friction", "restitution", "mass_kg", "inertia", "com_m", "pulse", "gain", "primer", "points"):
@@ -68,7 +68,7 @@ def probe(env):
 
 if __name__ == "__main__":
     with open_native_kit("cuda:0", True, num_envs=6, physics="newton"):
-        from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task
+        from shoumen.tasks.manager_based.goalkeeper.goalkeeper_env import open_native_newton_task
         with open_native_newton_task(6, skills=(1,2,3), seed=482901, randomize=True,
                                      urdf=DEFAULT_URDF, device="cuda:0", imitation_mode="video_v1",
                                      reward_profile="grip_v2") as env:

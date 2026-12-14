@@ -1,16 +1,20 @@
-"""Present the three native goalkeeper worlds in the running Kit scene."""
+"""Present native goalkeeper worlds in the running Kit scene."""
 
 from contextlib import contextmanager
 import math
 from pathlib import Path
 
 from shoumen.kit_view import MountCalibration, _configure_head_viewport
+from shoumen.learning.motion import SKILL_NAMES
 from shoumen.perception.usd_replay import _head_camera
 from shoumen.soccer.shooting import BALL
 
 
-_SKILLS = ("sidestep", "dive", "jump")
-_SKILL_COLORS = ((0.25, 0.76, 1.0), (1.0, 0.53, 0.23), (0.81, 0.60, 1.0))
+_SKILL_COLORS = {
+    "sidestep": (0.25, 0.76, 1.0),
+    "dive": (1.0, 0.53, 0.23),
+    "jump": (0.81, 0.60, 1.0),
+}
 _WAIT = ("Waiting", (0.58, 0.66, 0.76))
 _ACTIVE = ("Active", (0.27, 0.92, 0.46))
 _RECOVER = ("Recovery", (1.0, 0.79, 0.30))
@@ -41,17 +45,17 @@ def _overview_camera(stage, path, origins, spacing):
     return camera
 
 
-def _scene_markers(stage, root, origins):
+def _scene_markers(stage, root, skills, origins):
     from pxr import Gf, UsdGeom
 
     phases = []
-    for skill, rgb, (x, y, z) in zip(_SKILLS, _SKILL_COLORS, origins, strict=True):
+    for skill, (x, y, z) in zip(skills, origins, strict=True):
         group = root.AppendChild(skill.capitalize())
         marker = UsdGeom.Cube.Define(stage, group.AppendChild("SkillColor"))
         marker.CreateSizeAttr(1.0)
         marker.AddTranslateOp().Set(Gf.Vec3d(x - 0.23, y - 0.72, z + 0.021))
         marker.AddScaleOp().Set(Gf.Vec3f(0.82, 0.075, 0.026))
-        _display_color(marker, rgb)
+        _display_color(marker, _SKILL_COLORS[skill])
 
         phase = UsdGeom.Sphere.Define(stage, group.AppendChild("PhaseColor"))
         phase.CreateRadiusAttr(0.083)
@@ -98,7 +102,7 @@ class _PlayView:
         self._body = self._robot.body_names.index("BASELINK")
         self._translate, self._orient, self._markers = translate, orient, markers
         self._pose = None
-        self._state = [None] * len(_SKILLS)
+        self._state = [None] * len(markers)
 
     def _update_head(self):
         from pxr import Gf
@@ -114,7 +118,7 @@ class _PlayView:
         self._pose = pose
 
     def update(self, stages, sides, episodes):
-        """Refresh the native head camera and the three status rows."""
+        """Refresh the native head camera and each skill's status."""
         from omni import ui
         from pxr import Gf
 
@@ -138,7 +142,7 @@ class _PlayView:
         for widget, text in zip(self._trace_labels, labels, strict=True):
             widget.text = text
 
-    def _build_panel(self, frame, selection, mount_path, head_skill, traces):
+    def _build_panel(self, frame, selection, mount_path, skills, head_skill, traces):
         from omni import ui
 
         with frame, ui.VStack(spacing=3):
@@ -150,9 +154,10 @@ class _PlayView:
                 ui.Label(FEET_LEGEND, height=18)
                 ui.Label("Gap: reference / measured", height=18)
                 ui.Separator(height=5)
-            for i, (skill, rgb) in enumerate(zip(_SKILLS, _SKILL_COLORS, strict=True)):
+            for i, skill in enumerate(skills):
                 with ui.HStack(height=21, spacing=7):
-                    ui.Label(f"{skill.capitalize()}  ·  env_{i}", width=122, style={"color": ui.color(*rgb)})
+                    ui.Label(f"{skill.capitalize()}  ·  env_{i}", width=122,
+                             style={"color": ui.color(*_SKILL_COLORS[skill])})
                     self._labels.append(ui.Label("Waiting…"))
                 if traces:
                     self._trace_labels.append(ui.Label("Waiting for a command", height=18))
@@ -185,9 +190,8 @@ def play_scene(env, *, camera, calibration, camera_profile, head_skill, traces=T
     from omni.kit.viewport.utility import create_viewport_window, get_active_viewport
     from pxr import Sdf, UsdGeom, UsdRender
 
-    if env.num_envs != len(_SKILLS):
-        raise ValueError("Playback expects the sidestep, dive and jump worlds in rows 0, 1 and 2")
-    if head_skill not in _SKILLS or camera not in ("overview", "head"):
+    skills = tuple(SKILL_NAMES[skill] for skill in env.cfg.skills)
+    if head_skill not in skills or camera not in ("overview", "head"):
         raise ValueError(f"Unknown playback camera or head skill: {camera!r}, {head_skill!r}")
     stage = env.sim.stage
     viewport = get_active_viewport()
@@ -215,8 +219,8 @@ def play_scene(env, *, camera, calibration, camera_profile, head_skill, traces=T
         mount_path = rig.GetPath().AppendChild("CameraMount")
         head, optics = _head_camera(stage, mount_path, root.AppendChild("HeadRenderSettings"), camera_profile)
         head.GetPrim().CreateAttribute("omni:kit:cameraLock", Sdf.ValueTypeNames.Bool).Set(True)
-        markers = _scene_markers(stage, root.AppendChild("Skills"), origins)
-        head_index = _SKILLS.index(head_skill)
+        markers = _scene_markers(stage, root.AppendChild("Skills"), skills, origins)
+        head_index = skills.index(head_skill)
         _head_landmarks(stage, root.AppendChild("HeadCameraLandmarks"), origins[head_index])
         view = _PlayView(env, head_index, translate, orient, markers)
         view.calibration = MountCalibration(stage.GetPrimAtPath(mount_path), Path(calibration).expanduser())
@@ -248,9 +252,11 @@ def play_scene(env, *, camera, calibration, camera_profile, head_skill, traces=T
         _configure_head_viewport(head_window.viewport_api, optics)
 
         panel_width = max(370 if traces else 330, width)
-        panel = ui.Window("T1 Skill Playback", width=panel_width, height=350 if traces else 207)
+        panel_height = 350 if traces else 207
+        panel_height -= (3 - len(skills)) * (42 if traces else 24)
+        panel = ui.Window("T1 Skill Playback", width=panel_width, height=panel_height)
         panel.setPosition(max(0, round(desktop_width) - panel_width - 28), 104 + height + 12)
-        view._build_panel(panel.frame, selection, mount_path, head_skill, traces)
+        view._build_panel(panel.frame, selection, mount_path, skills, head_skill, traces)
         selection.clear_selected_prim_paths()
         yield view
     finally:

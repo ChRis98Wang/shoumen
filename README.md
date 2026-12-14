@@ -2,6 +2,8 @@
 
 四足 T1 足球守门仿真。低层学习侧移、侧扑与跳跃，高层 Planner 选择技能并生成动作指令。
 
+- [Isaac Lab Manager 任务结构和数据流](docs/MANAGER.md)
+- [配对评估卡](docs/EVAL_CARD.md)和[关节与惯性数据的时间对齐](docs/EVAL_ALIGNMENT.md)
 - [服务器环境、安装、短训、评估与回放](SERVER_REPRODUCTION.md)
 - [Agent 接手说明](AGENTS.md)
 - [第三方资产与许可](THIRD_PARTY.md)

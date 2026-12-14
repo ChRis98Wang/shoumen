@@ -7,7 +7,6 @@ import xml.etree.ElementTree as ET
 
 import torch
 
-from shoumen.assets.asset import DEFAULT_URDF
 from shoumen.assets.t1_body import FOOT_LINKS, HIP_KNEE_KD, HIP_KNEE_KP, LEG_JOINTS, STANDING, WHEELS, WHEEL_DAMPING_KD
 from shoumen.sim.low_level import CONTROL_HZ, EPISODE_STEPS
 from shoumen.sim.randomization import (
@@ -135,7 +134,7 @@ def prepare_contact_reporting(scene, *, ground_collider="/World/Ground/geometry/
 
 
 class T1PhysxBody:
-    """An adapter for the articulation already initialized by a DirectRLEnv."""
+    """An adapter for the articulation already initialized by the scene manager."""
 
     def __init__(self, env, *, urdf=None, randomize=None):
         from isaaclab.utils.math import euler_xyz_from_quat, quat_apply

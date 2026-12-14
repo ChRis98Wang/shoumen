@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import subprocess
 from tempfile import TemporaryDirectory
 
 
@@ -21,7 +22,6 @@ def run_smoke(urdf: Path, device: str = "cuda:0") -> dict:
     from shoumen.learning.motion import SIDESTEP
     from shoumen.sim.low_level import CONTROL_HZ, PHYSICS_HZ
     from shoumen.train import OBS_DIM
-    from shoumen.rsl_runner import train_rsl_gpu
 
     if torch.device(device).type != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("The PPO training smoke requires a CUDA device")
@@ -30,13 +30,22 @@ def run_smoke(urdf: Path, device: str = "cuda:0") -> dict:
     with TemporaryDirectory(prefix="shoumen-cuda-ppo-smoke-") as directory:
         output = Path(directory)
         weights = output / "sidestep.pt"
-        args = dict(skills=(SIDESTEP,), num_envs=NUM_ENVS, horizon=HORIZON, output=output,
-                    urdf=urdf, device=device)
-        first = train_rsl_gpu(total_updates=1, seed=SEED, nominal=True, **args)
+        def run(updates, *extra):
+            # Each Kit lifetime owns its own USD stage and CUDA solver.
+            command = [
+                sys.executable, "-u", str(Path(__file__).resolve().parents[1] / "scripts/train_native.py"),
+                "--physics", "newton", "--headless", "--skill", "sidestep", "--num-envs", str(NUM_ENVS),
+                "--horizon", str(HORIZON), "--output", str(output), "--urdf", str(urdf),
+                "--device", device, "--total-updates", str(updates), *extra,
+            ]
+            subprocess.run(command, check=True, stdout=sys.stderr)
+            return json.loads((output / "progress.json").read_text())
+
+        first = run(1, "--from-scratch", "--seed", str(SEED), "--nominal")
         first_checkpoint = torch.load(weights, map_location="cpu", weights_only=True)
         first_policy, first_meta = load_policy(weights, SIDESTEP)
 
-        second = train_rsl_gpu(total_updates=2, **args)
+        second = run(2)
         second_checkpoint = torch.load(weights, map_location="cpu", weights_only=True)
         second_policy, second_meta = load_policy(weights, SIDESTEP)
         rows = [json.loads(line) for line in (output / "sidestep.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -56,7 +65,7 @@ def run_smoke(urdf: Path, device: str = "cuda:0") -> dict:
         simulator = second_info["simulator"]
         assert second_info["trainer"] == "rsl_rl" and second_info["rsl_rl_version"] == "5.5.1"
         assert {"actor_state_dict", "critic_state_dict", "optimizer_state_dict"} <= second_checkpoint.keys()
-        assert simulator["solver"] == "XPBD" and simulator["iterations"] == 35 and simulator["cuda_graph"]
+        assert simulator["solver"] == "XPBD" and simulator["iterations"] == 35 and simulator["backend"] == "newton"
         assert torch.device(simulator["device"]).type == "cuda"
         assert (simulator["control_hz"], simulator["physics_hz"]) == (CONTROL_HZ, PHYSICS_HZ)
 

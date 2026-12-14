@@ -40,17 +40,9 @@ def main():
     parser.add_argument("--joint", default="FL_KNEE_Joint", help="Joint initially selected in Stage")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--steps", type=int, default=0, help="Exit after N steps (default: interactive)")
-    parser.add_argument("--stream", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--control", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--crowd-stage", type=Path, help=argparse.SUPPRESS)
-    camera = parser.add_mutually_exclusive_group()
-    camera.add_argument("--follow", type=int)
-    camera.add_argument("--overview", action="store_true")
     args = parser.parse_args()
     if args.steps < 0 or args.headless and not args.steps:
         parser.error("--headless needs a positive --steps limit")
-    if any((args.stream, args.control, args.crowd_stage)) and not all((args.stream, args.control, args.crowd_stage)):
-        parser.error("The live viewer requires --stream, --control and --crowd-stage together")
     if find_spec("isaacsim") is None:
         from shoumen.kit_process import _kit_environment, native_lab_python
         kit = Path(os.environ.get("SHOUMEN_ISAACSIM_PYTHON", native_lab_python(ROOT))).absolute()
@@ -63,8 +55,7 @@ def main():
     with open_native_kit(args.device, args.headless) as app:
         import gymnasium as gym
         import torch
-        import shoumen.tasks
-        from shoumen.tasks.goalkeeper_direct.config.t1 import INSPECT_TASK_ID
+        from shoumen.tasks.manager_based.goalkeeper import INSPECT_TASK_ID
         from isaaclab_tasks.utils import parse_env_cfg
 
         if not args.device.startswith("cuda") or not torch.cuda.is_available():
@@ -72,27 +63,19 @@ def main():
         cfg = parse_env_cfg(INSPECT_TASK_ID, device=args.device, num_envs=1, use_fabric=False)
         if args.urdf:
             cfg.urdf = str(args.urdf.expanduser().resolve(strict=True))
-        if args.crowd_stage:
-            cfg.crowd_stage = str(args.crowd_stage.resolve(strict=True))
         env = gym.make(INSPECT_TASK_ID, cfg=cfg)
         try:
             env.reset()
             _select_joint(env.unwrapped, args.joint, not args.headless)
-            if args.stream is not None:
-                from shoumen.lab_live_view import run_live
-
-                run_live(env, app, stream=args.stream, control=args.control, crowd_stage=args.crowd_stage,
-                         follow=args.follow, overview=args.overview, smoke_steps=args.steps)
-            else:
-                steps = 0
-                action = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
-                with torch.inference_mode():
-                    while app.is_running() and (not args.steps or steps < args.steps):
-                        env.step(action)
-                        steps += 1
-                if args.steps and steps != args.steps:
-                    raise RuntimeError(f"Isaac Sim exited after {steps} of {args.steps} steps")
-                print(json.dumps(dict(event="t1_inspect_closed", steps=steps)), flush=True)
+            steps = 0
+            action = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
+            with torch.inference_mode():
+                while app.is_running() and (not args.steps or steps < args.steps):
+                    env.step(action)
+                    steps += 1
+            if args.steps and steps != args.steps:
+                raise RuntimeError(f"Isaac Sim exited after {steps} of {args.steps} steps")
+            print(json.dumps(dict(event="t1_inspect_closed", steps=steps)), flush=True)
         finally:
             env.close()
 

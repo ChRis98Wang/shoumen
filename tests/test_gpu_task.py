@@ -1,8 +1,8 @@
 """Check the batched task against the scalar motion and control definitions."""
 
 import math
-from types import SimpleNamespace
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -53,120 +53,126 @@ class _TestPhysics:
                                collision=collision, airborne=collision)
 
 
+def simulate_window(env, actions):
+    """Drive the tensor equations with deterministic fixture physics."""
+    control = env.begin_control(actions)
+    window = env.physics.step(control.filtered, control.substeps)
+    reward, terminated, truncated, info = env.finish_control(control, window)
+    done = terminated | truncated
+    env.physics.reset(done)
+    env._reset_episodes(done)
+    return env._observation(), reward, terminated, truncated, info
+
+
 def test_gpu_task_matches_scalar_motion_and_keeps_final_observation(device="cpu"):
-    module = SimpleNamespace(T1GPUPhysics=_TestPhysics)
-    with patch.dict(sys.modules, {"shoumen.sim.gpu_physics": module}):
-        env = T1GPUEnv(4, seed=581, randomize=False, device=device)
-    with env:
-        obs = env.reset(seed=45)
-        tensor_device = obs.device
-        assert obs.shape == (4, 436) and obs.isfinite().all()
-        assert env.skill_slices == {1: slice(0, 2), 2: slice(2, 3), 3: slice(3, 4)}
-        torch.testing.assert_close(obs, env.reset(seed=45))
-        original_start = env._start.clone()
-        original_points = env._points.clone()
-        assert torch.all((6 <= original_start) & (original_start <= 30))
-        env.reset(seed=45)
-        torch.testing.assert_close(env._points, original_points)
+    env = T1GPUEnv(4, seed=581, randomize=False, device=device, physics=_TestPhysics(4, device=device))
+    obs = env.reset(seed=45)
+    tensor_device = obs.device
+    assert obs.shape == (4, 436) and obs.isfinite().all()
+    assert env.skill_slices == {1: slice(0, 2), 2: slice(2, 3), 3: slice(3, 4)}
+    torch.testing.assert_close(obs, env.reset(seed=45))
+    original_start = env._start.clone()
+    original_points = env._points.clone()
+    assert torch.all((6 <= original_start) & (original_start <= 30))
+    env.reset(seed=45)
+    torch.testing.assert_close(env._points, original_points)
 
-        # Deterministic commands cover both sidestep toes and both curve mirrors.
-        coefficients = np.linspace(-1, 1, 48).reshape(4, 4, 3)
-        coefficients[:, 1, 1] = [0.7, -0.3, -0.45, 0.65]
-        env._side, env._points = env._decode_curves(torch.tensor(coefficients, dtype=torch.float32,
-                                                                 device=tensor_device))
-        for row, skill in enumerate(env.skill_ids.tolist()):
-            side, points = decode_curve(skill, coefficients[row].ravel(), env.physics.feet[row].cpu())
-            assert env._side[row] == side
-            np.testing.assert_allclose(env._points[row].cpu(), points, atol=3e-7)
+    # Deterministic commands cover both sidestep toes and both curve mirrors.
+    coefficients = np.linspace(-1, 1, 48).reshape(4, 4, 3)
+    coefficients[:, 1, 1] = [0.7, -0.3, -0.45, 0.65]
+    env._side, env._points = env._decode_curves(torch.tensor(coefficients, dtype=torch.float32,
+                                                             device=tensor_device))
+    for row, skill in enumerate(env.skill_ids.tolist()):
+        side, points = decode_curve(skill, coefficients[row].ravel(), env.physics.feet[row].cpu())
+        assert env._side[row] == side
+        np.testing.assert_allclose(env._points[row].cpu(), points, atol=3e-7)
 
-        env._frame = env._start + torch.tensor((-1, 0, ACTIVE_STEPS - 1, 0), device=tensor_device)
-        env._frame[-1] = EPISODE_STEPS - 1
-        env._delay[0] = True
-        action = torch.linspace(-1, 1, 48, device=tensor_device).reshape(4, 12)
-        before = env._observation()
-        after, reward, terminated, truncated, info = env.step(action)
-        final = info["final_observation"]
-        assert info["stage"].tolist() == [WAIT, ACTIVE, ACTIVE, RECOVER]
-        assert info["failure"].tolist() == [0, SELF_CONTACT, 0, 0]
-        assert terminated.tolist() == [False, True, False, False]
-        assert truncated.tolist() == [False, False, False, True]
-        assert env.physics.last_reset.tolist() == [False, True, False, True]
-        assert info["recovered"].tolist() == [True, False, True, True]
-        assert info["foot_load"].all(1).tolist() == [True, False, True, True]
-        assert info["single_step_airborne"].tolist() == [False, True, False, False]
-        assert final[:, 15].tolist() == [0.0, np.float32(1 / ACTIVE_STEPS), 1.0, 1.0]
-        assert after[:, 15].tolist() == [0.0, 0.0, 1.0, 0.0]
-        torch.testing.assert_close(after[::2], final[::2])
-        torch.testing.assert_close(final[0, 241:256], before[0, 241:256])
-        torch.testing.assert_close(final[2, 241:253], env.physics.last_feedback.q[2])
-        torch.testing.assert_close(after[1::2, -12:], env.physics.stance.expand(2, -1))
-        assert env.physics.last_substeps == 33
+    env._frame = env._start + torch.tensor((-1, 0, ACTIVE_STEPS - 1, 0), device=tensor_device)
+    env._frame[-1] = EPISODE_STEPS - 1
+    env._delay[0] = True
+    action = torch.linspace(-1, 1, 48, device=tensor_device).reshape(4, 12)
+    before = env._observation()
+    after, reward, terminated, truncated, info = simulate_window(env, action)
+    final = info["final_observation"]
+    assert info["stage"].tolist() == [WAIT, ACTIVE, ACTIVE, RECOVER]
+    assert info["failure"].tolist() == [0, SELF_CONTACT, 0, 0]
+    assert terminated.tolist() == [False, True, False, False]
+    assert truncated.tolist() == [False, False, False, True]
+    assert env.physics.last_reset.tolist() == [False, True, False, True]
+    assert info["recovered"].tolist() == [True, False, True, True]
+    assert info["foot_load"].all(1).tolist() == [True, False, True, True]
+    assert info["single_step_airborne"].tolist() == [False, True, False, False]
+    assert final[:, 15].tolist() == [0.0, np.float32(1 / ACTIVE_STEPS), 1.0, 1.0]
+    assert after[:, 15].tolist() == [0.0, 0.0, 1.0, 0.0]
+    torch.testing.assert_close(after[::2], final[::2])
+    torch.testing.assert_close(final[0, 241:256], before[0, 241:256])
+    torch.testing.assert_close(final[2, 241:253], env.physics.last_feedback.q[2])
+    torch.testing.assert_close(after[1::2, -12:], env.physics.stance.expand(2, -1))
+    assert env.physics.last_substeps == 33
 
-        dt = 0.033
-        target = np.clip(np.asarray(STANDING) + ACTION_SCALE * action.cpu().numpy(), *LEG_POSITION_LIMITS.T)
-        filtered = np.asarray(STANDING) + -math.expm1(-math.tau * FILTER_HZ * dt) * (target - STANDING)
-        np.testing.assert_allclose(final[:, -12:].cpu(), target, atol=3e-7)
-        np.testing.assert_allclose(env.physics.last_target.cpu(), filtered, atol=3e-7)
+    dt = 0.033
+    target = np.clip(np.asarray(STANDING) + ACTION_SCALE * action.cpu().numpy(), *LEG_POSITION_LIMITS.T)
+    filtered = np.asarray(STANDING) + -math.expm1(-math.tau * FILTER_HZ * dt) * (target - STANDING)
+    np.testing.assert_allclose(final[:, -12:].cpu(), target, atol=3e-7)
+    np.testing.assert_allclose(env.physics.last_target.cpu(), filtered, atol=3e-7)
 
-        def batched(value):
-            return torch.as_tensor(np.asarray(value), dtype=torch.float32, device=tensor_device)[None]
+    def batched(value):
+        return torch.as_tensor(np.asarray(value), dtype=torch.float32, device=tensor_device)[None]
 
-        for row, skill in enumerate(env.skill_ids.tolist()):
-            feet = env.physics.feet[row].cpu().numpy()
-            side, points = decode_curve(skill, coefficients[row].ravel(), feet)
-            phase = (0, 1 / ACTIVE_STEPS, 1, 1)[row]
-            active = row in (1, 2)
-            desired, desired_velocity = bezier(points if active else np.repeat(points[:1], 5, axis=0), phase)
-            shifted_feet = feet + env.physics.toe_shift.cpu().numpy()
-            velocity = (shifted_feet - feet) / dt
-            toe = shifted_feet[int(side < 0)] if skill == SIDESTEP else shifted_feet.mean(0)
-            toe_velocity = velocity[int(side < 0)] if skill == SIDESTEP else velocity.mean(0)
-            q, height, rpy = reference(skill if active else STAND, side, phase, STANDING, 0.39,
-                                       env.physics.initial.rpy[row].cpu())
-            expected = control_reward(
-                toe_position=batched(toe), desired_toe_position=batched(desired),
-                toe_velocity=batched(toe_velocity), desired_toe_velocity=batched(desired_velocity),
-                joint_position=batched(env.physics.last_feedback.q[row].cpu()), reference_joint_position=batched(q),
-                base_height=batched(0.39), reference_base_height=batched(height),
-                base_orientation_rpy=batched(env.physics.last_feedback.rpy[row].cpu()),
-                reference_base_orientation_rpy=batched(rpy),
-                base_angular_velocity=batched(env.physics.last_feedback.base_velocity[row, 3:].cpu()),
-                base_angular_acceleration=batched([0.015 / dt] * 3), joint_torque=batched(filtered[row] * 2),
-            )
-            torch.testing.assert_close(reward[row], expected.total[0], atol=2e-6, rtol=0)
+    for row, skill in enumerate(env.skill_ids.tolist()):
+        feet = env.physics.feet[row].cpu().numpy()
+        side, points = decode_curve(skill, coefficients[row].ravel(), feet)
+        phase = (0, 1 / ACTIVE_STEPS, 1, 1)[row]
+        active = row in (1, 2)
+        desired, desired_velocity = bezier(points if active else np.repeat(points[:1], 5, axis=0), phase)
+        shifted_feet = feet + env.physics.toe_shift.cpu().numpy()
+        velocity = (shifted_feet - feet) / dt
+        toe = shifted_feet[int(side < 0)] if skill == SIDESTEP else shifted_feet.mean(0)
+        toe_velocity = velocity[int(side < 0)] if skill == SIDESTEP else velocity.mean(0)
+        q, height, rpy = reference(skill if active else STAND, side, phase, STANDING, 0.39,
+                                   env.physics.initial.rpy[row].cpu())
+        expected = control_reward(
+            toe_position=batched(toe), desired_toe_position=batched(desired),
+            toe_velocity=batched(toe_velocity), desired_toe_velocity=batched(desired_velocity),
+            joint_position=batched(env.physics.last_feedback.q[row].cpu()), reference_joint_position=batched(q),
+            base_height=batched(0.39), reference_base_height=batched(height),
+            base_orientation_rpy=batched(env.physics.last_feedback.rpy[row].cpu()),
+            reference_base_orientation_rpy=batched(rpy),
+            base_angular_velocity=batched(env.physics.last_feedback.base_velocity[row, 3:].cpu()),
+            base_angular_acceleration=batched([0.015 / dt] * 3), joint_torque=batched(filtered[row] * 2),
+        )
+        torch.testing.assert_close(reward[row], expected.total[0], atol=2e-6, rtol=0)
 
-        for expected_ticks in (33, 34):
-            _, _, _, _, info = env.step(action)
-            assert info["physics_steps"].tolist() == [expected_ticks] * 4
-        assert env.set_skill(3, seed=46).shape == (4, 436)
-        assert env.skill_slices == {3: slice(0, 4)}
+    for expected_ticks in (33, 34):
+        _, _, _, _, info = simulate_window(env, action)
+        assert info["physics_steps"].tolist() == [expected_ticks] * 4
+    env._set_skills((3,))
+    assert env.reset(seed=46).shape == (4, 436)
+    assert env.skill_slices == {3: slice(0, 4)}
 
 
 def test_nonfinite_physics_resets_only_affected_world(device="cpu"):
-    module = SimpleNamespace(T1GPUPhysics=_TestPhysics)
-    with patch.dict(sys.modules, {"shoumen.sim.gpu_physics": module}):
-        env = T1GPUEnv(4, seed=581, randomize=False, device=device)
-    with env:
-        initial = env.reset()
-        step = env.physics.step
+    env = T1GPUEnv(4, seed=581, randomize=False, device=device, physics=_TestPhysics(4, device=device))
+    initial = env.reset()
+    step = env.physics.step
 
-        def corrupt_torque(target, substeps):
-            result = step(target, substeps)
-            result.torque[2, 1] = torch.nan
-            return result
+    def corrupt_torque(target, substeps):
+        result = step(target, substeps)
+        result.torque[2, 1] = torch.nan
+        return result
 
-        env.physics.step = corrupt_torque
-        actions = initial.new_zeros((4, 12))
-        obs, reward, terminated, truncated, info = env.step(actions)
-        assert info["simulation_invalid"].tolist() == [False, False, True, False]
-        assert info["failure"].tolist() == [0, SELF_CONTACT, SIMULATION_INVALID, 0]
-        assert info["invalid_fields"][2] == sum(1 << INVALID_FIELD_NAMES.index(name) for name in ("torque", "smoothing"))
-        assert terminated[2] and not truncated[2] and reward[2] == 0
-        assert info["final_observation"][2].eq(0).all() and obs.isfinite().all()
-        assert env._frame.tolist() == [1, 0, 0, 1]
-        env.physics.step = step
-        _, reward, _, _, info = env.step(actions)
-        assert reward.isfinite().all() and not info["simulation_invalid"].any()
+    env.physics.step = corrupt_torque
+    actions = initial.new_zeros((4, 12))
+    obs, reward, terminated, truncated, info = simulate_window(env, actions)
+    assert info["simulation_invalid"].tolist() == [False, False, True, False]
+    assert info["failure"].tolist() == [0, SELF_CONTACT, SIMULATION_INVALID, 0]
+    assert info["invalid_fields"][2] == sum(1 << INVALID_FIELD_NAMES.index(name) for name in ("torque", "smoothing"))
+    assert terminated[2] and not truncated[2] and reward[2] == 0
+    assert info["final_observation"][2].eq(0).all() and obs.isfinite().all()
+    assert env._frame.tolist() == [1, 0, 0, 1]
+    env.physics.step = step
+    _, reward, _, _, info = simulate_window(env, actions)
+    assert reward.isfinite().all() and not info["simulation_invalid"].any()
 
 
 def test_video_reference_uses_the_same_post_step_boundary_for_cpu_and_batch():

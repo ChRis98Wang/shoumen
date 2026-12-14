@@ -24,7 +24,7 @@ from shoumen.learning.front_pair import GAP_MIN_M, GAP_MAX_M
 from shoumen.learning.rewards import PlannerRewardConfig
 from shoumen.learning.shot_reward import CATCH_V2, SHOT_V1, catch_identity
 from shoumen.learning.planner import (
-    ACTION_DIM, CONTINUOUS_ACTION_DIM, CONTROL_HZ, CONTROLS_PER_STEP, OBS_DIM, PLANNER_HZ, SKILLS, TASK_ID,
+    ACTION_DIM, CONTINUOUS_ACTION_DIM, CONTROL_HZ, CONTROLS_PER_STEP, OBS_DIM, PLANNER_HZ, SKILLS,
     UpdateVerification, collect_rollout, demo_action, make_policy, policy_observation, update_policy,
 )
 from shoumen.rsl_checkpoints import stop_at_update_boundary
@@ -36,10 +36,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def planner_task(mode):
-    if mode == "relative-depth":
-        from shoumen.tasks.goalkeeper_direct.config.t1 import RELATIVE_PLANNER_TASK_ID
-        return RELATIVE_PLANNER_TASK_ID
-    return TASK_ID
+    from shoumen.tasks.manager_based.goalkeeper import PLANNER_TASK_ID, RELATIVE_PLANNER_TASK_ID
+
+    return RELATIVE_PLANNER_TASK_ID if mode == "relative-depth" else PLANNER_TASK_ID
 
 
 def predictor_for_launch(explicit, checkpoint):

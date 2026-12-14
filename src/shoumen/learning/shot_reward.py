@@ -39,8 +39,8 @@ def catch_identity():
     digest = sha256()
     for file in ("shot_reward.py", "planner_catch.py", "planner.py"):
         digest.update((root / file).read_bytes())
-    tasks = root.parent / "tasks" / "goalkeeper_direct" / "config" / "t1"
-    for file in ("planner_env.py", "planner_pitch.py"):
+    tasks = root.parent / "tasks" / "manager_based" / "goalkeeper" / "planner"
+    for file in ("planner_env.py", "planner_pitch.py", "planner_mdp.py"):
         digest.update((tasks / file).read_bytes())
     return {
         "planner_reward": CATCH_V2,

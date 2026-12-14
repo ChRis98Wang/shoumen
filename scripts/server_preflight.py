@@ -85,7 +85,7 @@ def smoke_native(device_name, urdf):
         import torch
 
         from shoumen.learning.motion import SIDESTEP
-        from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task
+        from shoumen.tasks.manager_based.goalkeeper.goalkeeper_env import open_native_newton_task
         from shoumen.train import OBS_DIM
 
         device = check_cuda(device_name)

@@ -18,7 +18,7 @@ from shoumen.learning.rsl_models import _ACTOR_KEYS, _CRITIC_KEYS
 from shoumen.rsl_budget import active_lanes, resolve_target
 from shoumen.rsl_runner import _read_source, _train_locked
 from shoumen.train import OBS_DIM
-from shoumen.train_gpu import _publish_round
+from shoumen.rollout_metrics import _publish_round
 
 
 @dataclass

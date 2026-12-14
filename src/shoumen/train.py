@@ -1,4 +1,4 @@
-"""CUDA training entry point and shared checkpoint utilities."""
+"""Training dimensions and atomic checkpoint utilities."""
 
 import json
 import os
@@ -7,7 +7,7 @@ import tempfile
 
 import torch
 
-from shoumen.learning.motion import DIVE, JUMP, MOTION_DURATION, SIDESTEP, SKILL_NAMES
+from shoumen.learning.motion import DIVE, JUMP, MOTION_DURATION, SIDESTEP
 
 
 OBS_DIM = 436
@@ -61,13 +61,3 @@ def _reconcile_metrics(path: Path, checkpoint: dict) -> None:
                 raise ValueError(f"Multiple updates are missing from {path}")
     # A crash after the checkpoint rename can leave just this last row unwritten.
     _append_metric(path, checkpoint["last_metric"])
-
-
-def main(argv=None):
-    from shoumen.rsl_cli import main as rsl_main
-
-    return rsl_main(argv)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

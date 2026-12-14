@@ -7,7 +7,6 @@ from shoumen.learning.front_pair import GAP_DEFAULT_M, GAP_MAX_M, GAP_MIN_M
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND
 from shoumen.learning.policy import Policy, PpoConfig, compute_gae, ppo_update
 from shoumen.learning.shot_reward import can_submit
-from shoumen.tasks.goalkeeper_direct.config.t1 import PLANNER_TASK_ID as TASK_ID
 
 
 OBS_DIM = 205

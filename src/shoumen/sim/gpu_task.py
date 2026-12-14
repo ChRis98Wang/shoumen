@@ -1,4 +1,4 @@
-"""Batched low-level T1 skill episodes for the CUDA Newton simulator."""
+"""Batched T1 skill state and control equations shared by the manager terms."""
 
 import math
 from typing import NamedTuple
@@ -6,7 +6,6 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
-from shoumen.assets.t1_body import DEFAULT_URDF
 from shoumen.learning.imitation import LEGACY, VIDEO_V1, validate_imitation_mode
 from shoumen.learning.motion import (
     DIVE, JUMP, MOTION_DURATION, SIDESTEP, STAND, _CURVE_SCALE, curve_offsets,
@@ -46,8 +45,8 @@ def _bezier_weights():
 class T1GPUEnv:
     """Run contiguous batches of independent low-level skill episodes.
 
-    Each skill has its own slice in ``skill_slices`` for policy routing. A step
-    automatically resets each completed row. ``info['final_observation']`` is
+    Each skill has its own slice in ``skill_slices`` for policy routing.
+    Isaac Lab resets completed rows. ``info['final_observation']`` is
     the pre-reset observation for every row, including for time-limit bootstrap.
     Stage codes are wait=0, active=1, recover=2. Failure codes are none=0,
     fall=1, self-contact=2, tracking error=3, invalid simulation sample=4.
@@ -59,7 +58,7 @@ class T1GPUEnv:
     action_dim = 12
 
     def __init__(self, num_envs, skills=_MOVING_SKILLS, seed=0, randomize=True,
-                 urdf=DEFAULT_URDF, *, device="cuda:0", physics=None, imitation_mode=LEGACY):
+                 *, device="cuda:0", physics, imitation_mode=LEGACY):
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.randomize = randomize
@@ -68,9 +67,6 @@ class T1GPUEnv:
         self._rng = torch.Generator(device=self.device)
         self._seed(seed)
         self._set_skills(skills)
-        if physics is None:
-            from shoumen.sim.gpu_physics import T1GPUPhysics
-            physics = T1GPUPhysics(num_envs, seed=seed, randomize=randomize, urdf=urdf, device=device)
         self.physics = physics
         enabled = getattr(physics, "dr", {"enabled": ("noise", "delay")})["enabled"]
         self._sensor_std = SENSOR_STD_RAD if "noise" in enabled else 0.
@@ -89,18 +85,6 @@ class T1GPUEnv:
         self._all_envs = torch.ones(num_envs, device=self.device, dtype=torch.bool)
         self._recovery_quality = self._stance.new_zeros(num_envs) if imitation_mode == VIDEO_V1 else None
         self._ready = False
-        self.view_publisher = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.close()
-
-    def close(self):
-        close = getattr(self.physics, "close", None)
-        if close is not None:
-            close()
 
     @property
     def versions(self):
@@ -203,11 +187,6 @@ class T1GPUEnv:
         self._reset_episodes(self._all_envs, side)
         self._ready = True
         return self._observation()
-
-    def set_skill(self, skill, *, seed=None):
-        """Switch the whole simulator to one skill and restart all episodes."""
-        self._set_skills((skill,))
-        return self.reset(seed=seed)
 
     def _observation(self):
         age = self._frame - self._start
@@ -313,17 +292,4 @@ class T1GPUEnv:
             foot_load=window.loaded, single_step_airborne=window.airborne, recovered=recovered & ~invalid,
             tracking=reward.tracking, imitation=reward.imitation, smoothing=reward.smoothing,
         )
-        if self.view_publisher is not None:
-            self.view_publisher.publish_if_requested(self.physics, self.skill_slices, stage, self._side,
-                                                     self._control_frame)
         return reward.total.masked_fill(invalid, 0), terminated, truncated, info
-
-    @torch.no_grad()
-    def step(self, actions):
-        control = self.begin_control(actions)
-        window = self.physics.step(control.filtered, control.substeps)
-        reward, terminated, truncated, info = self.finish_control(control, window)
-        done = terminated | truncated
-        self.physics.reset(done)
-        self._reset_episodes(done)
-        return self._observation(), reward, terminated, truncated, info

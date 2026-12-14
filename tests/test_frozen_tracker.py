@@ -18,7 +18,11 @@ def checkpoint():
 
 def test_frozen_pre_tracker_preserves_original_and_runtime_identities():
     runtime = copy.deepcopy(imitation_identity(VIDEO_V1))
-    assert runtime["imitation_controller_sha256"] == skills._TRACKER
+    assert runtime["imitation_controller_sha256"] == skills._MANAGER_CONTROLLER
+    tracker = dict(checkpoint(), imitation_controller_sha256=skills._TRACKER)
+    assert skills._frozen_identity(tracker, "tracker")["imitation_controller_sha256"] == skills._TRACKER
+    with pytest.raises(ValueError, match="fingerprints differ"):
+        verify_imitation_identity(tracker, runtime, "resume")
     old = checkpoint()
     original = copy.deepcopy(old)
     info = skills._frozen_identity(old, "old")

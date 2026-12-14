@@ -7,7 +7,7 @@ from torch import Tensor, nn
 from torch.distributions import Categorical, Normal
 from torch.nn import functional as F
 
-from shoumen.tasks.goalkeeper_direct.config.t1.agents.shoumen_ppo_cfg import PpoConfig
+from shoumen.tasks.manager_based.goalkeeper.agents.shoumen_ppo_cfg import PpoConfig
 
 
 _CONTINUOUS_ACTION_DIM = 12

@@ -144,7 +144,7 @@ class EvaluationOutput:
 
     def runtime(self, env):
         from shoumen.sim import randomization
-        from shoumen.tasks.goalkeeper_direct.config.t1 import NEWTON_BATCH_TASK_ID
+        from shoumen.tasks.manager_based.goalkeeper import NEWTON_BATCH_TASK_ID
 
         runtime = dict(task=NEWTON_BATCH_TASK_ID, versions=env.body.versions,
                        iterations=env.cfg.sim.physics.solver_cfg.iterations,
@@ -178,7 +178,7 @@ class EvaluationOutput:
             batches.append(meta)
         return rows, batches
 
-    def save_batch(self, metadata, rows, cfg, trace):
+    def save_batch(self, metadata, rows, cfg, trace, *, diagnostics=None):
         base = self._batch(metadata["spec"])
         with gzip.open(base.with_suffix(".json.gz"), "wt", compresslevel=2) as stream:
             json.dump(rows, stream, allow_nan=False)
@@ -188,6 +188,9 @@ class EvaluationOutput:
         if trace is not None:
             np.savez_compressed(base.with_suffix(".trace.npz"), **trace)
             files.append(".trace.npz")
+        if diagnostics is not None:
+            np.savez_compressed(base.with_suffix(".diagnostics.npz"), **diagnostics)
+            files.append(".diagnostics.npz")
         metadata.update(config_sha256=self.config_hash, files={k: _hash(base.with_suffix(k)) for k in files})
         _save(base.with_suffix(".json"), metadata)
 

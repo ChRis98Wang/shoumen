@@ -220,7 +220,7 @@ def main():
     n = cfg["num_envs"]
     meta = next(iter(actor_meta.values()))
     with open_native_kit(device, True, num_envs=n, physics="newton") as app:
-        from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import (
+        from shoumen.tasks.manager_based.goalkeeper.goalkeeper_env import (
             open_native_newton_task,
         )
 

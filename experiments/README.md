@@ -16,7 +16,7 @@ export SHOUMEN_T1_URDF=/path/to/T1-V2.urdf
 
 | 协议 | 指纹前 12 位 | 准备方式 |
 |---|---|---|
-| 原始 grip_v2 | `3696baf166eb` | 直接在 main 运行 |
+| 原始 grip_v2 | `3696baf166eb` | 使用本分支的原始配置 |
 | 恢复 B | `14623fd901cd` | 在独立工作树应用 recovery_b.patch |
 | 方向变换 C | `6cb7d2701cc0` | 先应用 B，再应用 canonical_c.patch |
 

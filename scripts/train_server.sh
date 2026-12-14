@@ -9,6 +9,7 @@ asset="${SHOUMEN_T1_URDF:-$root/.cache/assets/primebot-t1-urdf/urdf/T1-V2.urdf}"
 run="$(realpath -m -- "${1:-runs/leg50_kd1/paper_newton_gpu4096}")"
 snapshot="${SHOUMEN_RESUME_FROM:-$root/incoming/checkpoint}"
 export SHOUMEN_ISAACSIM_PYTHON="$kit"
+export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 if [[ ! -x "$kit" || ! -x "$eval_python" || ! -r "$asset" || $# -gt 1 ]]; then
     echo "Usage: bash scripts/train_server.sh [output_dir]. Check Python and the T1 asset with SERVER_REPRODUCTION.md." >&2

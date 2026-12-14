@@ -1,12 +1,9 @@
-"""Run the three frozen goalkeeper controllers together in one native Newton scene."""
+"""Run frozen goalkeeper controllers in a native Newton scene."""
 
 from contextlib import ExitStack
 from hashlib import file_digest
-from importlib.metadata import PackageNotFoundError, version
 import json
-import os
 from pathlib import Path
-import sys
 from tempfile import mkdtemp
 from time import monotonic, sleep
 
@@ -14,7 +11,7 @@ import torch
 from torch import nn
 
 from shoumen.evaluate_skills import SKILL_IDS, load_policy
-from shoumen.kit_process import _kit_environment, native_lab_python, open_native_kit
+from shoumen.kit_process import ensure_kit, open_native_kit
 from shoumen.learning.imitation import imitation_mode_from, saved_imitation_identity, verify_imitation_identity
 from shoumen.learning.reward_profiles import reward_profile_from, saved_reward_identity, verify_reward_identity
 from shoumen.learning.motion import SKILL_NAMES
@@ -52,6 +49,19 @@ def checkpoint_group(directory):
     return directory, committed
 
 
+def _load_skill_actor(checkpoint, skill, *, fingerprint=False):
+    if fingerprint:
+        with checkpoint.open("rb") as stream:
+            sha256 = file_digest(stream, "sha256").hexdigest()
+            stream.seek(0)
+            policy, info = load_policy(stream, skill)
+        info.update(checkpoint=str(checkpoint), sha256=sha256)
+    else:
+        policy, info = load_policy(checkpoint, skill)
+    # Deterministic tanh(mean), matching Policy.act.
+    return nn.Sequential(policy.actor, policy.mean, nn.Tanh()).eval(), info
+
+
 def load_skill_actors(directory, *, fingerprint=False):
     directory, manifest = checkpoint_group(directory)
     actors, metadata = [], {}
@@ -60,14 +70,7 @@ def load_skill_actors(directory, *, fingerprint=False):
     for skill in SKILL_IDS:
         name = SKILL_NAMES[skill]
         checkpoint = directory / f"{name}.pt"
-        if fingerprint:
-            with checkpoint.open("rb") as stream:
-                sha256 = file_digest(stream, "sha256").hexdigest()
-                stream.seek(0)
-                policy, info = load_policy(stream, skill)
-            info.update(checkpoint=str(checkpoint), sha256=sha256)
-        else:
-            policy, info = load_policy(checkpoint, skill)
+        actor, info = _load_skill_actor(checkpoint, skill, fingerprint=fingerprint)
         if identity is None:
             identity = saved_imitation_identity(info)
             reward = saved_reward_identity(info)
@@ -79,8 +82,7 @@ def load_skill_actors(directory, *, fingerprint=False):
                 entry.get(key) != info[key] for key in ("updates", "sample_steps", "seed")
             ):
                 raise ValueError(f"{name}.pt does not match the committed group at {directory}. Choose a frozen milestone.")
-        # Same deterministic tanh(mean) action as Policy.act, without the critic or exploration.
-        actors.append(nn.Sequential(policy.actor, policy.mean, nn.Tanh()).eval())
+        actors.append(actor)
         metadata[name] = info
     if manifest is None and len({info["updates"] for info in metadata.values()}) != 1:
         raise ValueError("The exported policies have different updates. Supply their published milestone and manifest.")
@@ -89,22 +91,7 @@ def load_skill_actors(directory, *, fingerprint=False):
 
 def native_play_runtime(option, argv):
     """Select the Kit release before importing native training assets or opening USD."""
-    root = Path(__file__).resolve().parents[2]
-    requested = option or os.environ.get("SHOUMEN_ISAACSIM_PYTHON")
-    try:
-        paired = version("isaaclab") == "3.0.0" and version("isaacsim") == "6.2.0.0"
-    except PackageNotFoundError:
-        paired = False
-    current = Path(sys.executable).absolute()
-    kit = current if paired else native_lab_python(root)
-    if requested:
-        kit = Path(requested).expanduser().absolute()
-    if not kit.is_file() or (kit == current and not paired):
-        raise ValueError("Three-environment play requires Isaac Lab 3.0.0 with Isaac Sim 6.2.0.0. Select its Python with --kit-python.")
-    if kit != current:
-        script = root / "scripts/play.py"
-        entry = [str(script)] if script.is_file() else ["-m", "shoumen.play"]
-        os.execve(str(kit), [str(kit), "-u", *entry, *argv], _kit_environment())
+    ensure_kit("shoumen.play", argv, python=option)
 
 
 def _record_boundary(app, control, signal, acknowledgement):
@@ -124,16 +111,17 @@ def _loop(app, env, actors, view, cycles, smoke, recording=None, guides=None):
 
     observations, _ = env.reset()
     actors = [actor.to(env.device) for actor in actors]
-    rows = [env.core.skill_slices[skill] for skill in SKILL_IDS]
-    if rows != [slice(i, i + 1) for i in range(3)]:
+    count = env.num_envs
+    rows = [env.core.skill_slices[skill] for skill in env.cfg.skills]
+    if len(actors) != count or rows != [slice(i, i + 1) for i in range(count)]:
         raise RuntimeError(f"Unexpected environment-to-policy assignment: {rows}")
     # Render after the camera rig has followed this frame's robot pose.
     env.render_enabled = False
     frames = 0
-    completed = [0, 0, 0]
-    active_steps = [0, 0, 0]
-    episode_steps = [0, 0, 0]
-    last_lengths = [0, 0, 0]
+    completed = [0] * count
+    active_steps = [0] * count
+    episode_steps = [0] * count
+    last_lengths = [0] * count
     if guides:
         from shoumen.play_traces import native_frames
     stage_names = ("wait", "skill", "recover")
@@ -143,9 +131,9 @@ def _loop(app, env, actors, view, cycles, smoke, recording=None, guides=None):
 
         timeline = omni.timeline.get_timeline_interface()
         timeline.play()
-        view.update(["wait"] * 3, env.episode_sides.tolist(), env.episode_counts.tolist())
+        view.update(["wait"] * count, env.episode_sides.tolist(), env.episode_counts.tolist())
         env.sim.render()
-        print("Isaac Sim playback ready. Use the timeline to pause or resume all three environments.", flush=True)
+        print("Isaac Sim playback ready. Use the timeline to pause or resume playback.", flush=True)
         if recording is not None:
             _record_boundary(app, recording, "ready", "capturing")
     while app.is_running() and (cycles is None or min(completed) < cycles):
@@ -171,7 +159,7 @@ def _loop(app, env, actors, view, cycles, smoke, recording=None, guides=None):
             sides.append(side)
             episodes.append(episode)
         if guides:
-            labels = [guide.update(frame) for guide, frame in zip(guides, native_frames(env, 3), strict=True)]
+            labels = [guide.update(frame) for guide, frame in zip(guides, native_frames(env, count), strict=True)]
             if view is not None:
                 view.update_traces(labels)
         if view is not None:
@@ -181,9 +169,9 @@ def _loop(app, env, actors, view, cycles, smoke, recording=None, guides=None):
         if (smoke or recording is not None) and (
             bool(info["simulation_invalid"].any()) or frames > (cycles + 1) * EPISODE_STEPS
         ):
-            raise RuntimeError("Three-skill playback encountered an invalid state or failed to repeat.")
+            raise RuntimeError("Playback encountered an invalid state or failed to repeat.")
     if (smoke or recording is not None) and (min(completed) < cycles or min(active_steps) == 0):
-        raise RuntimeError("The three controllers did not all execute a skill and repeat their episodes.")
+        raise RuntimeError("Each controller must execute its skill and complete the requested episodes.")
     if recording is not None:
         _record_boundary(app, recording, "finished", "captured")
     return dict(control_frames=frames, control_hz=CONTROL_HZ, completed_episodes=completed, last_episode_steps=last_lengths,
@@ -194,21 +182,30 @@ def play_skills(args):
     from shoumen.perception.d435i import d435i_profile
 
     recording = args.record_control
-    directory, actors, metadata = load_skill_actors(args.checkpoint_dir or args.checkpoint,
-                                                   fingerprint=recording is not None)
-    first_policy = metadata[SKILL_NAMES[SKILL_IDS[0]]]
+    count = len(args.skills)
+    checkpoint = None
+    if count == 1:
+        skill, = args.skills
+        checkpoint = args.checkpoint.expanduser().resolve(strict=True)
+        actor, info = _load_skill_actor(checkpoint, skill)
+        directory, actors, metadata = checkpoint.parent, [actor], {SKILL_NAMES[skill]: info}
+    else:
+        directory, actors, metadata = load_skill_actors(args.checkpoint_dir or args.checkpoint,
+                                                       fingerprint=recording is not None)
+    first_policy = metadata[SKILL_NAMES[args.skills[0]]]
     identity = saved_imitation_identity(first_policy)
     reward = saved_reward_identity(first_policy)
-    print(f"Isaac Sim three-skill play · {directory}", flush=True)
+    print(f"Isaac Sim skill playback · {checkpoint or directory}", flush=True)
     for i, (name, info) in enumerate(metadata.items()):
         print(f"env_{i}: {name} · update {info['updates']} · {info['sample_steps']:,} samples", flush=True)
     cycles = args.cycles or (2 if args.headless_smoke else None)
     torch.set_num_threads(1)
     kit_args = "--/app/settings/persistent=0" if recording is not None else ""
-    with open_native_kit(args.device, args.headless_smoke, num_envs=3, physics="newton", kit_args=kit_args) as app:
-        from shoumen.tasks.goalkeeper_direct.config.t1.native_play_env import open_skill_play_task
+    camera_profile = d435i_profile(intrinsics=args.camera_intrinsics)
+    with open_native_kit(args.device, args.headless_smoke, num_envs=count, physics="newton", kit_args=kit_args) as app:
+        from shoumen.tasks.manager_based.goalkeeper.play_env import open_skill_play_task
 
-        with open_skill_play_task(seed=args.seed, randomize=not args.nominal, urdf=args.urdf,
+        with open_skill_play_task(skills=args.skills, seed=args.seed, randomize=not args.nominal, urdf=args.urdf,
                                   device=args.device, side=args.side, full_episode=args.full_episode,
                                   imitation_mode=imitation_mode_from(identity),
                                   reward_profile=reward_profile_from(reward)) as env:
@@ -216,19 +213,20 @@ def play_skills(args):
                 view, guides = None, None
                 if args.traces:
                     from shoumen.play_traces import play_traces
-                    guides = stack.enter_context(play_traces(env.sim.stage, 3))
+                    guides = stack.enter_context(play_traces(env.sim.stage, count))
                 if not args.headless_smoke:
                     from shoumen.play_scene import play_scene
 
                     view = stack.enter_context(play_scene(
                         env, camera=args.camera, calibration=args.calibration,
-                        camera_profile=d435i_profile(intrinsics=args.camera_intrinsics),
-                        head_skill=args.head_skill, traces=args.traces))
+                        camera_profile=camera_profile, head_skill=args.head_skill, traces=args.traces))
                 report = _loop(app, env, actors, view, cycles, args.headless_smoke, recording, guides)
                 # Kit can exit the process at shutdown, so persist the result while it is alive.
                 report.update(checkpoint_dir=str(directory), policies=metadata, side=args.side, seed=args.seed,
                               full_episode=args.full_episode,
                               **identity, **reward)
+                if checkpoint is not None:
+                    report.update(checkpoint=str(checkpoint), task=args.task)
                 if args.work_dir:
                     args.work_dir.mkdir(parents=True, exist_ok=True)
                     path = Path(mkdtemp(prefix="session-", dir=args.work_dir)) / "playback.json"

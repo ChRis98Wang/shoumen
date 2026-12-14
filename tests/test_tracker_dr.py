@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 import torch
-from test_gpu_task import _TestPhysics
+from test_gpu_task import _TestPhysics, simulate_window
 from shoumen.sim.gpu_task import T1GPUEnv
 from shoumen.sim.newton_feedback import T1NewtonBody
 from shoumen.sim.tracker_dr import DOMAINS, GROUPS, request, resolve, training_spec
@@ -103,13 +103,13 @@ def test_feedback_commands_and_time():
     a._delay[:]=torch.tensor([True,False,True,False])
     old=a._previous_sample.clone()
     for tick in (33,33,34):
-        a.step(torch.zeros(4,12))
+        simulate_window(a, torch.zeros(4,12))
         assert a.physics.last_substeps==tick
         assert torch.equal(a._sensors[0,-1],old[0])
         assert torch.equal(a._sensors[3,-1],a._previous_sample[3])
         assert torch.equal(a._sensors[1],a._previous_sample[1].expand(16,-1))
         old=a._previous_sample.clone()
-        b.step(torch.zeros(4,12))
+        simulate_window(b, torch.zeros(4,12))
         assert torch.equal(a._points,b._points)
         assert torch.equal(a._rng.get_state(),b._rng.get_state())
 

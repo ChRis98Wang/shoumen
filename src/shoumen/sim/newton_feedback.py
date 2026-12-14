@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import warp as wp
 
-from shoumen.assets.t1_body import FOOT_LINKS, HIP_KNEE_KD, HIP_KNEE_KP, LEG_JOINTS, STANDING, WHEELS, WHEEL_DAMPING_KD
+from shoumen.assets.t1_body import FOOT_LINKS, HIP_KNEE_KD, HIP_KNEE_KP, LEG_JOINTS, LEGS, STANDING, WHEELS, WHEEL_DAMPING_KD
 from shoumen.sim.gpu_physics import T1GPUFeedback
 from shoumen.sim.low_level import CONTROL_HZ, EPISODE_STEPS
 from shoumen.sim.randomization import (
@@ -117,6 +117,14 @@ class T1NewtonBody:
         self.device = torch.device(env.device)
         self.sim = env.sim
         self.manager = self.sim.physics_manager
+        # Isaac Lab 3.0 stores the live solver on the Newton manager. Check the
+        # initialized instance, independently of the requested config or UI.
+        from newton.solvers import SolverXPBD
+
+        solver = self.manager._solver
+        if not isinstance(solver, SolverXPBD):
+            raise RuntimeError(f"T1 requires Newton XPBD, got {type(solver).__name__}")
+        print(f"T1 physics solver: {type(solver).__name__} ({self.sim.cfg.physics.solver_cfg.iterations} iterations)")
         self.model = self.manager.get_model()
         self.robot = env.scene.articulations["robot"]
         self._view = self.robot.root_view
@@ -194,7 +202,15 @@ class T1NewtonBody:
         body_lane = np.full(model.body_count, -1, dtype=np.int32)
         body_lane[body_ids] = np.arange(self.num_envs)[:, None]
         support_bit = np.zeros(model.body_count, dtype=np.int32)
+        # Preserve the support/self-contact bits used by the policy. Higher
+        # bits identify non-foot ground contacts in optional evaluation traces.
         support_bit[body_ids] = 16
+        for link_index, name in enumerate(backend_links):
+            leg = name.partition("_")[0]
+            if leg in LEGS:
+                support_bit[body_ids[:, link_index]] |= 1 << (6 + LEGS.index(leg))
+            elif name == "BASELINK":
+                support_bit[body_ids[:, link_index]] |= 1 << 10
         for bit, name in enumerate(FOOT_LINKS):
             support_bit[body_ids[:, backend_links.index(name)]] = 1 << bit
         self._body_lane = wp.array(body_lane, dtype=wp.int32, device=model.device)
@@ -356,13 +372,16 @@ class T1NewtonBody:
             value=self.stance.new_zeros((len(ids), len(self._leg_ids))), joint_ids=self._leg_ids, env_ids=ids
         )
 
-    def control(self, target):
+    def control(self, target, *, diagnostics=None):
         """Stage one batch of leg effort commands for the pending 1 ms step."""
         joint_pos, joint_vel = self._joint_values()
-        delta = target.clamp(self.lower_limits, self.upper_limits) - joint_pos[:, self._backend_legs]
-        torque = HIP_KNEE_KP * self._gain[:, 0] * delta - HIP_KNEE_KD * self._gain[:, 1] * joint_vel[:, self._backend_legs]
-        torque = torque.clamp(-self._max_effort, self._max_effort)
+        q_cmd = target.clamp(self.lower_limits, self.upper_limits)
+        delta = q_cmd - joint_pos[:, self._backend_legs]
+        raw_torque = HIP_KNEE_KP * self._gain[:, 0] * delta - HIP_KNEE_KD * self._gain[:, 1] * joint_vel[:, self._backend_legs]
+        torque = raw_torque.clamp(-self._max_effort, self._max_effort)
         self.robot.actuators.target_command.set_effort_index(value=torque, joint_ids=self._leg_ids)
+        if diagnostics is not None:
+            diagnostics.command(q_cmd, target != q_cmd, raw_torque != torque)
         if self.randomize:
             active = (self._tick >= self._pulse_start) & (self._tick < self._pulse_start + self._pulse_duration)
             self._staged_pulse.copy_(self._pulse * active[:, None])
@@ -408,6 +427,10 @@ class T1NewtonBody:
                             "Official Newton rigid contact buffer overflow")
         bits = wp.to_torch(self._contact_bits)
         return T1NewtonContacts((bits[:, None] & self._foot_bits) != 0, (bits & 32) != 0, (bits & 16) != 0)
+
+    def nonfoot_contact_parts(self, lanes):
+        """Last contact solve, one bit each for FL, FR, RL, RR and the base."""
+        return (wp.to_torch(self._contact_bits)[lanes] >> 6).to(torch.uint8)
 
     def snapshot_links(self, world_index=None):
         """Return XYZW link poses without the official clone display offsets."""

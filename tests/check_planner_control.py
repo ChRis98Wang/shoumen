@@ -11,7 +11,8 @@ import torch
 from shoumen.kit_process import open_native_kit
 from shoumen.learning.front_pair import GAP_DEFAULT_M, GAP_MAX_M, GAP_MIN_M, GAP_OBS_DIM
 from shoumen.learning.motion import DIVE, JUMP, STAND
-from shoumen.learning.planner import CONTROLS_PER_STEP, OBS_DIM, TASK_ID
+from shoumen.learning.planner import CONTROLS_PER_STEP, OBS_DIM
+from shoumen.tasks.manager_based.goalkeeper import PLANNER_TASK_ID as TASK_ID
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +28,7 @@ def check_control(task):
     core = env.core
     lanes = torch.arange(2, device=env.device)
     observation, _ = task.reset(seed=SEED)
-    assert observation["policy"].shape == env.observation_space.shape == (2, OBS_DIM)
+    assert observation["policy"].shape == env.observation_space["policy"].shape == (2, OBS_DIM)
     assert env.gap_conditioned
     assert all(metadata["obs_dim"] == GAP_OBS_DIM for metadata in env.low_level_metadata.values())
     assert all(not parameter.requires_grad for parameter in env.low_level_actors.parameters())

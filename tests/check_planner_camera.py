@@ -53,7 +53,7 @@ def main():
     parser.add_argument("--calibration", type=Path, default=Path("runs/calibration/head_camera.json"))
     args = parser.parse_args()
     with open_native_kit("cuda:0", True, num_envs=2, physics="newton"):
-        from shoumen.tasks.goalkeeper_direct.config.t1.planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
+        from shoumen.tasks.manager_based.goalkeeper.planner.planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
 
         cfg = PlannerPitchEnvCfg()
         cfg.scene.num_envs = 2

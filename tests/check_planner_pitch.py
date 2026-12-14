@@ -14,7 +14,7 @@ def check_pitch(env, ball, torch):
     def tensor(rows):
         return torch.tensor(rows, device=env.device, dtype=torch.float32)
 
-    # Direct goal, clean miss, touch then goal, deflection, post, left toe, right toe.
+    # Clean goal, clean miss, touch then goal, deflection, post, left toe, right toe.
     # Lift the last two robots briefly so the ball can strike each sole from below.
     toes = torch.arange(5, 7, device=env.device)
     poses = env.body.initial.base_pose[toes].clone()
@@ -84,7 +84,7 @@ def main():
         import torch
 
         from shoumen.soccer.shooting import BALL
-        from shoumen.tasks.goalkeeper_direct.config.t1.planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
+        from shoumen.tasks.manager_based.goalkeeper.planner.planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
 
         cfg = PlannerPitchEnvCfg()
         cfg.scene.num_envs = 7

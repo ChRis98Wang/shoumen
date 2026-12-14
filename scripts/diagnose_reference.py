@@ -27,7 +27,7 @@ from shoumen.assets.asset import DEFAULT_URDF
 @torch.inference_mode()
 def run_trial(env, actor, controller, skill, side, seed):
     observation = env.reset(side=side, seed=seed)
-    core = env.core
+    core = env
     baseline = None
     samples, errors, airborne, loads, rewards, action_sizes, saturation = [], [], [], [], [], [], []
     zeros = np.zeros(12, dtype=np.float32)
@@ -89,7 +89,7 @@ def run_trial(env, actor, controller, skill, side, seed):
 
 
 def evaluate_skill(skill, *, seed, trials, urdf, randomize, pilot, development):
-    from shoumen.sim.gym_env import GymSkillEnv
+    from shoumen.sim.low_level import LowLevelEnv
 
     torch.set_num_threads(1)
     name = SKILL_NAMES[skill]
@@ -104,7 +104,7 @@ def evaluate_skill(skill, *, seed, trials, urdf, randomize, pilot, development):
         metadata[label].update(path=str(checkpoint), sha256=digest)
     identity = saved_imitation_identity(metadata["pilot"])
     verify_imitation_identity(metadata["development"], identity, metadata["development"]["path"])
-    with redirect_stdout(sys.stderr), GymSkillEnv(skill, seed=seed, randomize=randomize, urdf=urdf,
+    with redirect_stdout(sys.stderr), LowLevelEnv(skill, seed=seed, randomize=randomize, urdf=urdf,
                                                  imitation_mode=imitation_mode_from(identity)) as env:
         episodes = []
         for trial in range(trials):

@@ -79,12 +79,17 @@ def training_spec(requested, prior, payloads, randomize, physics):
 
 
 def source_hash():
-    root = Path(__file__).resolve().parents[3]
+    package = Path(__file__).resolve().parents[1]
+    root = package.parent.parent
     digest = sha256()
-    for path in sorted((root / "src/shoumen").rglob("*.py")) + [root / "scripts/train_native.py", root / "scripts/eval.py"]:
-        if not path.is_file():
-            continue
-        digest.update(str(path.relative_to(root)).encode() + b"\0" + sha256(path.read_bytes()).digest())
+    for path in sorted(package.rglob("*.py")):
+        name = Path("src/shoumen") / path.relative_to(package)
+        digest.update(str(name).encode() + b"\0" + sha256(path.read_bytes()).digest())
+    if package.parent.name == "src":
+        for name in ("scripts/train_native.py", "scripts/eval.py"):
+            path = root / name
+            if path.is_file():
+                digest.update(name.encode() + b"\0" + sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 

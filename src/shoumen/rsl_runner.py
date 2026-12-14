@@ -31,10 +31,11 @@ from shoumen.rsl_budget import active_lanes, resolve_target
 from shoumen.rsl_checkpoints import (
     DEFAULT_SAVE_INTERVAL, discard_uncheckpointed_metrics, scheduled_save, stop_at_update_boundary,
 )
-from shoumen.tasks.goalkeeper_direct.config.t1 import GPU_TASK_ID, NEWTON_BATCH_TASK_ID, PHYSX_BATCH_TASK_ID
-from shoumen.train import ACTION_DIM, OBS_DIM, SKILL_NAMES, TRAINABLE_SKILLS, _append_metric, _reconcile_metrics
-from shoumen.train_gpu import (
-    Rollout, _INFO_FIELDS, _install_checkpoint, _publish_checkpoint, _publish_round, _seed_for,
+from shoumen.tasks.manager_based.goalkeeper import NEWTON_BATCH_TASK_ID, PHYSX_BATCH_TASK_ID
+from shoumen.learning.motion import SKILL_NAMES
+from shoumen.train import ACTION_DIM, OBS_DIM, TRAINABLE_SKILLS, _append_metric, _reconcile_metrics
+from shoumen.rollout_metrics import (
+    RolloutMetrics, _INFO_FIELDS, _install_checkpoint, _publish_checkpoint, _publish_round, _seed_for,
     _simulator_settings, _sync_dir, _write_json,
 )
 
@@ -192,14 +193,7 @@ def _validate_model(lane):
         raise FloatingPointError(f"{lane.name} update {lane.updates + 1}: non-finite RSL-RL model or optimizer state")
 
 
-class _RolloutMetrics(Rollout):
-    """Reuse training telemetry without allocating a second algorithm rollout."""
-
-    def __init__(self, horizon, num_envs, device):
-        self.rewards = torch.empty((horizon, num_envs), device=device)
-        self.terminated, self.truncated = torch.empty((2, horizon, num_envs), dtype=torch.bool, device=device)
-        self.info = {}
-
+class _RolloutMetrics(RolloutMetrics):
     def summarize(self):
         summary = super().summarize()
         summary["rejected_transitions"] = summary.pop("simulation_invalid_transitions")
@@ -261,7 +255,7 @@ def _safe_policy_observations(observations):
 class _SharedRollout:
     def __init__(self, env, lanes, observations, horizon, *, reward_profile=PAPER_V1):
         self.observations = observations
-        self.step = getattr(env, "step_with_terminations", env.step)
+        self.step = env.step
         self.actions = observations.new_zeros((len(observations), ACTION_DIM))
         self.episode_return = observations.new_zeros(len(observations))
         self.episode_length = torch.zeros_like(self.episode_return, dtype=torch.int32)
@@ -478,7 +472,7 @@ def _saved_physics(metadata):
     if simulator.get("solver") == "PhysX":
         return "physx"
     if simulator.get("solver") == "XPBD":
-        return "newton-legacy" if simulator.get("cuda_graph") else "newton"
+        return None if simulator.get("cuda_graph") else "newton"
     return None
 
 
@@ -614,8 +608,8 @@ def _lane_configs(skills, checkpoints, agent_cfg, device, horizon, seed, skill_s
                 default_cfg = _get_config(agent_cfg, task_id)
             config = deepcopy(default_cfg)
             if checkpoint and not checkpoint[2] and agent_cfg is None:
-                from shoumen.tasks.goalkeeper_direct.config.t1.agents.rsl_rl_ppo_cfg import make_ppo_algorithm_cfg
-                from shoumen.tasks.goalkeeper_direct.config.t1.agents.shoumen_ppo_cfg import PpoConfig
+                from shoumen.tasks.manager_based.goalkeeper.agents.rsl_rl_ppo_cfg import make_ppo_algorithm_cfg
+                from shoumen.tasks.manager_based.goalkeeper.agents.shoumen_ppo_cfg import PpoConfig
 
                 config["algorithm"] = make_ppo_algorithm_cfg(PpoConfig(**metadata["ppo_config"])).to_dict()
         name = SKILL_NAMES[skill]
@@ -755,7 +749,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         milestone_every = prior.get("milestone_every", DEFAULT_SAVE_INTERVAL)
     if milestone_base is None:
         milestone_base = prior.get("milestone_base", 0)
-    task_id = {"newton": NEWTON_BATCH_TASK_ID, "physx": PHYSX_BATCH_TASK_ID, "newton-legacy": GPU_TASK_ID}[physics]
+    task_id = {"newton": NEWTON_BATCH_TASK_ID, "physx": PHYSX_BATCH_TASK_ID}[physics]
     configs = _lane_configs(skills, checkpoints, agent_cfg, device, horizon, seed, skill_seeds, milestone_every, task_id)
     options = {
         **identity,
@@ -771,8 +765,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         from shoumen.learning.grip_v2 import reward_settings
 
         options["grip_v2_settings"] = reward_settings()
-    if physics != "newton-legacy":
-        options["physics"] = physics
+    options["physics"] = physics
     if prior:
         changed = [key for key, value in options.items()
                    if key not in ("total_updates", "steps_per_skill", "checkpoint_interval") and prior.get(key) != value]
@@ -793,15 +786,11 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
     _write_json(run_path, options)
     _sync_dir(output)
 
-    if env_factory is None:
-        if physics == "newton":
-            from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task
+    native_task = env_factory is None
+    if native_task:
+        from shoumen.tasks.manager_based.goalkeeper.goalkeeper_env import open_native_newton_task, open_physx_task
 
-            env_factory = open_native_newton_task
-        else:
-            from shoumen.tasks.goalkeeper_direct.config.t1.gpu_env import open_rsl_task
-
-            env_factory = open_rsl_task
+        env_factory = {"newton": open_native_newton_task, "physx": open_physx_task}[physics]
     environment_seed = _seed_for(tuple(
         (configs[SKILL_NAMES[skill]]["seed"], skill, metadata["updates"], metadata["sample_steps"])
         if metadata else (configs[SKILL_NAMES[skill]]["seed"], skill, 0, 0)
@@ -811,6 +800,8 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         mode_options = {"imitation_mode": imitation_mode} if imitation else {}
         if profile in GRIP_PROFILES:
             mode_options["reward_profile"] = profile
+            if native_task:
+                mode_options["external_scoring"] = True
         if tracker_dr:
             mode_options["tracker_dr"] = tracker_dr
         env = stack.enter_context(env_factory(num_envs, skills=skills, seed=environment_seed,
@@ -856,19 +847,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         if not active:
             return progress
 
-        publisher = viewer = None
-        if physics == "newton-legacy" and hasattr(core, "view_publisher"):
-            from shoumen.training_view import TrainingViewPublisher
-
-            publisher = TrainingViewPublisher(output, asset)
-            core.view_publisher = publisher
-        if view_skill is not None and physics == "newton-legacy":
-            from shoumen.training_view import open_training_view
-
-            if publisher is None:
-                raise RuntimeError("The selected environment cannot publish live poses")
-            viewer = open_training_view(stack, output, view_skill)
-        if physics != "newton-legacy" and view_skill not in (None, "all"):
+        if view_skill not in (None, "all"):
             from shoumen.training_camera import follow_training_world
 
             selected = next(lane for lane in lanes if lane.name == view_skill)
@@ -885,12 +864,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         sampler = _SharedRollout(env, lanes, initial, horizon, reward_profile=profile)
         stop_requested = stack.enter_context(stop_at_update_boundary())
         while active:
-            if viewer is not None and viewer.poll() not in (None, 0):
-                print(f"Isaac Sim viewer exited with status {viewer.returncode}. GPU training continues.", flush=True)
-                viewer = None
             started = perf_counter()
-            if publisher is not None:
-                publisher.set_progress({lane.name: (lane.updates, lane.sample_steps) for lane in lanes})
             sim_seconds = sampler.collect(active)
             rollout_seconds = perf_counter() - started
             losses = {}
@@ -955,7 +929,7 @@ def train_rsl_gpu(skills=TRAINABLE_SKILLS, *, output=DEFAULT_OUTPUT, source=None
                   total_updates=None, steps_per_skill=None,
                   num_envs=8192, horizon=24, device="cuda:0", seed=None, nominal=None, urdf=None,
                   milestone_base=None, milestone_every=None, env_factory=None, view_skill=None, agent_cfg=None,
-                  physics="newton-legacy", imitation_mode=None, skill_seeds=None, reward_profile=None, tracker_dr=None):
+                  physics="newton", imitation_mode=None, skill_seeds=None, reward_profile=None, tracker_dr=None):
     """Train independent official PPO agents over one CUDA control clock."""
     skills = tuple(skills)
     if not skills or len(skills) != len(set(skills)) or any(skill not in TRAINABLE_SKILLS for skill in skills):

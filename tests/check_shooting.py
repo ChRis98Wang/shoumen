@@ -23,7 +23,7 @@ def main():
     torch.testing.assert_close(slip, torch.zeros_like(slip), atol=1e-6, rtol=0)
     assert math.isclose(BALL.inertia, 0.002073588683832264, rel_tol=1e-8)
 
-    # Direct, outside post, above bar, rolling. Centre-plane crossing alone
+    # Unobstructed shot, outside post, above bar, rolling. Centre-plane crossing alone
     # cannot score. Reverse crossings toward the shooter cannot score either.
     y = torch.tensor([0.0, 0.75, 0.0, 0.3])
     z = torch.tensor([0.45, 0.4, GOAL_HEIGHT + 0.03, BALL.radius])

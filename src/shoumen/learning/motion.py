@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from shoumen.learning.bezier import MOTION_DURATION, bezier
+from shoumen.learning.bezier import MOTION_DURATION as MOTION_DURATION, bezier as bezier
 from shoumen.learning.imitation import LEGACY, VIDEO_V1, validate_imitation_mode
 
 

@@ -1,7 +1,7 @@
 """Launch and close Isaac Sim without importing the training framework."""
 
 from contextlib import contextmanager
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +18,26 @@ def native_lab_python(root):
     return Path(root) / ".runtime/isaac-sim/bin/python"
 
 
+def ensure_kit(module, argv, *, python=None):
+    """Launch this source checkout or installed package with its paired Kit Python."""
+    current = Path(sys.executable).absolute()
+    try:
+        paired = version("isaaclab") == "3.0.0" and version("isaacsim") == "6.2.0.0"
+    except PackageNotFoundError:
+        paired = False
+    requested = python or os.environ.get("SHOUMEN_ISAACSIM_PYTHON")
+    kit = current if paired else native_lab_python(Path(__file__).resolve().parents[2])
+    if requested:
+        kit = Path(requested).expanduser().absolute()
+    if not kit.is_file() or (kit == current and not paired):
+        raise ValueError("Select an Isaac Lab 3.0.0 / Isaac Sim 6.2.0.0 Python via SHOUMEN_ISAACSIM_PYTHON")
+    if kit != current:
+        env = _kit_environment()
+        # Do not silently pick up another editable checkout installed in Kit.
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        os.execve(str(kit), [str(kit), "-u", "-m", module, *argv], env)
+
+
 def _kit_python(option):
     if option is not None:
         executable = Path(option).expanduser().absolute()
@@ -32,7 +52,7 @@ def _kit_python(option):
     # Keep the venv path as invoked. Resolving a python symlink loses its installed Kit.
     env = _kit_environment()
     check = subprocess.run([str(executable), "-c",
-                            "from importlib.metadata import version; print(version('isaacsim'))"],
+                            "from importlib.metadata import PackageNotFoundError, version; print(version('isaacsim'))"],
                            env=env, capture_output=True, text=True, check=False)
     if check.returncode:
         raise RuntimeError(f"Isaac Sim was not found in {executable}. Set --kit-python to its Python executable.")
@@ -81,6 +101,26 @@ def _confirm_kit_start(app, headless, physics):
 
 
 @contextmanager
+def _newton_viewport_label(enabled):
+    """Isaac Lab 3.0 labels every Newton solver MJWarp. Scope the correction to this Kit session."""
+    if not enabled:
+        yield
+        return
+    from isaaclab_visualizers.kit import kit_visualizer
+
+    labels = getattr(kit_visualizer, "_BACKEND_DISPLAY_NAMES", {})
+    previous = labels.get("newton")
+    if previous != "Newton MJWarp":
+        yield
+        return
+    labels["newton"] = "Newton XPBD"
+    try:
+        yield
+    finally:
+        labels["newton"] = previous
+
+
+@contextmanager
 def open_native_kit(device, headless, *, num_envs=1, physics="physx", kit_args=""):
     """Start Kit before importing any environment assets that bind USD libraries."""
     if physics not in ("newton", "physx"):
@@ -92,7 +132,7 @@ def open_native_kit(device, headless, *, num_envs=1, physics="physx", kit_args="
             raise RuntimeError("Isaac Sim GUI requires DISPLAY. Launch from a terminal on your graphical desktop.")
 
     try:
-        import isaacsim
+        import isaacsim  # noqa: F401  # Registers Kit and USD modules.
     except SystemExit as exc:
         if "EULA not accepted" not in str(exc):
             raise
@@ -122,7 +162,8 @@ def open_native_kit(device, headless, *, num_envs=1, physics="physx", kit_args="
 
             app = omni.kit.app.get_app()
             _confirm_kit_start(app, headless, physics)
-            yield app
+            with _newton_viewport_label(not headless and physics == "newton"):
+                yield app
     else:
         if physics == "newton":
             raise RuntimeError("Native Newton training requires the Isaac Lab 3.0 and Isaac Sim 6.2 Kit release.")

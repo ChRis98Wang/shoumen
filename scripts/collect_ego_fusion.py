@@ -131,7 +131,7 @@ if __name__ == "__main__":
     sys.argv[:] = sys.argv[:1]
     torch.set_num_threads(1)
     with open_native_kit("cuda:0", True, num_envs=args.num_envs, physics="newton"):
-        from shoumen.tasks.goalkeeper_direct.config.t1.planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
+        from shoumen.tasks.manager_based.goalkeeper.planner.planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
         cfg = PlannerPitchEnvCfg()
         cfg.scene.num_envs = args.num_envs
         cfg.seed = args.seed

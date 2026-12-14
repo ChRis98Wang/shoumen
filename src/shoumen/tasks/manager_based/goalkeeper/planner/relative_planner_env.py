@@ -1,0 +1,97 @@
+"""Front-foot relative observations for the registered catch_v2 planner."""
+
+from hashlib import sha256
+from pathlib import Path
+
+import torch
+from torch.nn.functional import one_hot
+
+from isaaclab.utils.configclass import configclass
+
+from shoumen.learning.front_pair import append_gap_observation
+from shoumen.learning.observations import planner_observation
+from shoumen.learning.shot_reward import CATCH_V2
+from shoumen.perception.ego_fusion import exposure
+from shoumen.perception.head_camera import CameraMount
+from shoumen.perception.relative_memory import relative_measurement
+from shoumen.perception.relative_track import RelativeTrack, proprioception
+from shoumen.sim.low_level import ACTIVE_STEPS, PHYSICS_HZ
+
+from .planner_env import PlannerEnv, PlannerEnvCfg
+
+
+@configclass
+class RelativePlannerEnvCfg(PlannerEnvCfg):
+    vision_mode: str = "relative-depth"
+    predictor_path: str | None = None
+    require_depth_cnn: bool = False
+    require_depth_32: bool = False
+    planner_reward: str = CATCH_V2
+
+
+class RelativePlannerEnv(PlannerEnv):
+    default_cfg_type = RelativePlannerEnvCfg
+    cfg: RelativePlannerEnvCfg
+    vision_modes = ("relative-depth",)
+
+    def __init__(self, cfg=None, render_mode=None, **kwargs):
+        cfg = cfg or self.default_cfg_type()
+        if cfg.vision_mode != "relative-depth" or cfg.planner_reward != CATCH_V2 or not cfg.predictor_path:
+            raise ValueError("The relative-depth task needs catch_v2 and a frozen GRU predictor")
+        super().__init__(cfg, render_mode, **kwargs)
+
+    def _initialize_vision(self):
+        self._camera = self._make_ego_camera()
+        self._mount = CameraMount.from_json(self.cfg.calibration)
+        self._track = RelativeTrack(self.num_envs, self.device, self.cfg.predictor_path)
+        if self.cfg.require_depth_32 and not self._track.pooled:
+            raise ValueError("This launch requires depth pooled to 32x32 before convolution")
+        if self.cfg.require_depth_cnn and not self._track.cnn:
+            raise ValueError("A CNN with a 52-channel GRU is required by this launch")
+        if self._track.cnn:
+            self._camera.detector = self._track.detector
+        if self._track.fused:
+            calibration = sha256(Path(self.cfg.calibration).read_bytes()).hexdigest()
+            if self._track.calibration_sha256 != calibration:
+                raise ValueError("Use the camera calibration that matches the synchronized GRU")
+            self._rates_rng = torch.Generator(device=self.device).manual_seed(self.cfg.seed ^ 0x7195)
+
+    def reset(self, env_ids=None, *, seed=None, options=None):
+        if seed is not None and hasattr(self, "_rates_rng"):
+            self._rates_rng.manual_seed(seed ^ 0x7195)
+        return super().reset(seed=seed, options=options, env_ids=env_ids)
+
+    @torch.no_grad()
+    def _capture(self, ids=None):
+        rows = slice(None) if ids is None else ids
+        fb = self.body.feedback()
+        # The simulator generates local optical, IMU and encoder measurements.
+        # Neither the world pose nor the simulated ball state enters the estimator.
+        optical, valid, *descriptor = self._camera.optical_detection(self.body.manager.get_state_0(), fb.base_pose, ids)
+        q, tilt = fb.q[rows], fb.rpy[rows, :2]
+        if self.cfg.randomize:
+            delta = torch.randn((len(q), 14), device=self.device, generator=self._vision_rng) * .005
+            q, tilt = q + delta[:, :12], tilt + delta[:, 12:]
+        if self._track.fused:
+            dq, gyro = self.body.proprioceptive_rates(fb, rows)
+            measurement = exposure(optical, q, tilt, self._mount, self.body.stance, dq, gyro,
+                                   noise_rng=self._rates_rng if self.cfg.randomize else None)
+        else:
+            measurement = relative_measurement(optical, q, tilt, self._mount)
+        if self._track.cnn:
+            feature, = descriptor
+            measurement = torch.cat((measurement, feature), -1)
+        self._track.capture(measurement, valid, self._ticks / PHYSICS_HZ,
+                            self._camera.buffer.sampled_delay_s, ids)
+
+    def _delivered(self, ids=None):
+        return self._track.read(self._ticks / PHYSICS_HZ, ids)
+
+    def policy_observation(self):
+        core = self.core
+        visual, valid = self._track.features(self._ticks / PHYSICS_HZ)
+        q, attitude, gap = proprioception(core._sensors)
+        phase = (core._frame - core._start).clamp(0, ACTIVE_STEPS).float() / ACTIVE_STEPS
+        history = planner_observation(visual, valid, q, attitude, core._targets[:, -6:],
+                                      one_hot(core.skill_ids, 4).float(), self._coefficients, phase)
+        return append_gap_observation(history, self._command_gap, gap)
