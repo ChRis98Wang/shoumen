@@ -19,12 +19,13 @@ from shoumen.learning.bezier_metrics import summarize_bezier_attainment
 from shoumen.learning.bezier_reward import KEY_STEPS
 from shoumen.learning.front_pair import ALIGNMENT_TOLERANCE_M, GAP_TOLERANCE_M
 from shoumen.learning.imitation import (
-    imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
+    KEEPER_V1, VIDEO_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
 )
 from shoumen.learning.motion import DIVE, JUMP, MOTION_DURATION, SIDESTEP, SKILL_NAMES
 from shoumen.learning.policy import Policy
 from shoumen.learning.reward_profiles import (
-    GRIP_PROFILES, policy_observation_dim, reward_identity, reward_profile_from, saved_reward_identity, verify_reward_identity,
+    GRIP_PROFILES, GRIP_V2, policy_observation_dim, reward_identity, reward_profile_from, saved_reward_identity,
+    verify_reward_identity,
 )
 from shoumen.assets.asset import DEFAULT_URDF
 
@@ -56,16 +57,20 @@ class SkillCriteria:
 
 # Tracker DR added switches for feedback noise and delay. The default draws,
 # history layout, action scaling and control law are unchanged. This is a
-# directional compatibility rule for frozen native skills only. The trainer
-# and all checkpoint-to-manifest comparisons retain exact identity checks.
+# directional compatibility rule for frozen video_v1 skills, including the
+# frozen Grip V1 parent of a Keeper migration. Local resumes stay strict.
 _PRE_TRACKER = "b54304183b15b3ff074c13905535a35a87c2707153c87b6ae15fad3f3d89100c"
 _TRACKER = "9173a506ee2adb9524810eafb677c845e8256419de377ecc32657d9c16741bef"
 
 
 def _frozen_identity(metadata, checkpoint):
-    expected = imitation_identity(imitation_mode_from(metadata))
+    mode = imitation_mode_from(metadata)
+    if mode == KEEPER_V1 and reward_profile_from(metadata) != GRIP_V2:
+        raise ValueError(f"keeper_v1 requires the grip_v2 reward profile at {checkpoint}")
+    expected = imitation_identity(mode)
     if (
-        metadata.get("trainer") == "rsl_rl"
+        mode == VIDEO_V1
+        and metadata.get("trainer") == "rsl_rl"
         and metadata.get("reward_profile") in GRIP_PROFILES
         and metadata.get("imitation_controller_sha256") == _PRE_TRACKER
         and expected.get("imitation_controller_sha256") == _TRACKER

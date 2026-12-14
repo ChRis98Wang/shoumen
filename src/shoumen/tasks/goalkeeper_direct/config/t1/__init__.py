@@ -80,17 +80,6 @@ gym.register(
     kwargs={"env_cfg_entry_point": f"{__name__}.native_play_env:GoalkeeperNewtonPlayEnvCfg"},
 )
 
-PLANNER_TASK_ID = "Shoumen-Goalkeeper-Planner-T1-Newton-Direct-v0"
-gym.register(
-    id=PLANNER_TASK_ID,
-    entry_point=f"{__name__}.planner_env:PlannerEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.planner_env:PlannerEnvCfg",
-        "shoumen_ppo_cfg_entry_point": f"{__name__}.agents.shoumen_ppo_cfg:PpoConfig",
-    },
-)
-
 INSPECT_TASK_ID = "Shoumen-Goalkeeper-T1-Inspect-Direct"
 gym.register(
     id=INSPECT_TASK_ID,
@@ -99,13 +88,16 @@ gym.register(
     kwargs={"env_cfg_entry_point": f"{__name__}.inspect_cfg:GoalkeeperInspectEnvCfg"},
 )
 
+# Keep the old Gym ID as an alias with the same egocentric input contract.
+PLANNER_TASK_ID = "Shoumen-Goalkeeper-Planner-T1-Newton-Direct-v0"
 RELATIVE_PLANNER_TASK_ID = "Shoumen-Goalkeeper-RelativeDepth-T1-Newton-Direct-v0"
-gym.register(
-    id=RELATIVE_PLANNER_TASK_ID,
-    entry_point=f"{__name__}.relative_planner_env:RelativePlannerEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.relative_planner_env:RelativePlannerEnvCfg",
-        "shoumen_ppo_cfg_entry_point": f"{__name__}.agents.shoumen_ppo_cfg:PpoConfig",
-    },
-)
+for planner_id in (PLANNER_TASK_ID, RELATIVE_PLANNER_TASK_ID):
+    gym.register(
+        id=planner_id,
+        entry_point=f"{__name__}.relative_planner_env:RelativePlannerEnv",
+        disable_env_checker=True,
+        kwargs={
+            "env_cfg_entry_point": f"{__name__}.relative_planner_env:RelativePlannerEnvCfg",
+            "shoumen_ppo_cfg_entry_point": f"{__name__}.agents.shoumen_ppo_cfg:PpoConfig",
+        },
+    )

@@ -133,17 +133,13 @@ def summarize(data, preparation=0):
     )
 
 
-def ready_for_command(mode, policy_input, detections):
-    """Use the validity bit the policy saw, without any future shot state."""
-    if mode in ("ego-depth", "relative-depth"):
-        from shoumen.learning.planner import INTERCEPT_VALID
+def ready_for_command(mode, policy_input, detections=None):
+    """Only a current relative forecast and an uncommitted skill permit a command."""
+    if mode != "relative-depth":
+        raise ValueError(f"Unsupported handoff observation protocol {mode!r}")
+    from shoumen.perception.relative_track import forecast_ready
 
-        return policy_input[:, INTERCEPT_VALID] > 0.5
-    if mode == "depth":
-        from shoumen.learning.shot_reward import can_submit
-
-        return can_submit(detections)
-    raise ValueError(f"Unsupported handoff observation protocol {mode!r}")
+    return forecast_ready(policy_input)
 
 
 def record(env, app, args, checkpoint):
@@ -207,7 +203,7 @@ def record(env, app, args, checkpoint):
                 raise InterruptedError("Kit was closed before the batch ended")
             visible = env._visible_history.any(1).clone()
             policy_input = policy_observation(obs, n)
-            ready = ready_for_command(env.cfg.vision_mode, policy_input, env._visible_history)
+            ready = ready_for_command(env.cfg.vision_mode, policy_input)
             action = policy.act(
                 policy_input, deterministic=not args.sample
             )[0]
@@ -229,7 +225,7 @@ def record(env, app, args, checkpoint):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--checkpoint", required=True, type=Path, help="Planner depth checkpoint"
+        "--checkpoint", required=True, type=Path, help="Relative-depth catch_v2 Planner checkpoint"
     )
     parser.add_argument(
         "--low-level-dir", type=Path, help="Use the trio expected by this Planner"
@@ -254,6 +250,11 @@ def main():
         parser.error(
             "Choose a positive number of environments and a nonnegative 31-bit seed"
         )
+    if not args.checkpoint.is_file():
+        parser.error(f"--checkpoint file does not exist: {args.checkpoint}")
+    args.predictor = args.predictor or args.checkpoint.with_name("predictor.pt")
+    if not args.predictor.is_file():
+        parser.error(f"Missing --predictor file: {args.predictor}")
     command = list(sys.argv)
     sys.argv[:] = sys.argv[:1]
     import torch
@@ -282,31 +283,25 @@ def main():
 
         checkpoint = _load_checkpoint(snapshot)
         identity = checkpoint["identity"]
-        if identity["vision_mode"] not in ("depth", "ego-depth", "relative-depth") or identity["legacy_baseline"]:
-            raise ValueError(
-                "Use a supported visual Planner with grip controllers"
-            )
         if args.seed == identity["seed"]:
             raise ValueError("Use a separate held-out seed")
         task_id = planner_task(identity["vision_mode"])
         cfg = parse_env_cfg(task_id, device=args.device, num_envs=args.num_envs)
         cfg.seed = args.seed
         cfg.vision_mode = identity["vision_mode"]
-        cfg.planner_reward = identity.get("planner_reward", "shot_v1")
+        cfg.planner_reward = identity["planner_reward"]
+        cfg.allow_legacy_skills = False
         cfg.randomize = True
         cfg.low_level_dir = frozen_directory_for_launch(args.low_level_dir, snapshot)
         cfg.calibration = str(args.calibration.expanduser().resolve(strict=True))
-        if cfg.vision_mode == "relative-depth":
-            path = predictor_for_launch(args.predictor, args.checkpoint)
-            shutil.copyfile(path, out / "predictor.pt")
-            cfg.predictor_path = str(out / "predictor.pt")
+        path = predictor_for_launch(args.predictor, args.checkpoint)
+        shutil.copyfile(path, out / "predictor.pt")
+        cfg.predictor_path = str(out / "predictor.pt")
         env = gym.make(task_id, cfg=cfg).unwrapped
         try:
             with torch.no_grad():
                 data = record(env, app, args, checkpoint)
-            rows, stats = summarize(
-                data, identity.get("catch", {}).get("preparation_steps", 0)
-            )
+            rows, stats = summarize(data, identity["catch"]["preparation_steps"])
             mask = np.arange(len(data["end"]))[:, None] >= np.array(
                 [r["control_steps"] for r in rows]
             )

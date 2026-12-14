@@ -62,6 +62,17 @@ class PackServerTest(unittest.TestCase):
             files.add(file.relative_to(root).as_posix())
         return files
 
+    def test_clean_clone_does_not_require_local_workstation_files(self):
+        for name in (".agents", ".scratch"):
+            (self.project / name).rename(self.workspace / name)
+        root = self.extract(self.workspace / "clean.tar.gz")
+        names = self.verify_group(root, "incoming/source.sha256", root)
+        self.assertIn("AGENTS.md", names)
+        self.assertFalse(any(name.startswith((".agents/", ".scratch/")) for name in names))
+        (self.project / ".agents").symlink_to(self.workspace / ".agents", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            pack_server.source_files(self.project)
+
     def test_extracted_sources_can_be_archived_by_planner(self):
         self.write("src/shoumen/planner_run.py")
         first = self.workspace / "first.tar.gz"

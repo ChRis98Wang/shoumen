@@ -5,7 +5,10 @@ from io import BytesIO
 from pathlib import Path
 
 import torch
+from torch.nn.functional import one_hot
 
+from shoumen.learning.front_pair import append_gap_observation
+from shoumen.learning.observations import planner_observation
 from shoumen.perception.depth_cnn import CHANNELS, CNN_PROTOCOL, POOL32_PROTOCOL, load_detector
 from shoumen.perception.ego_fusion import (
     FORECAST_STEPS, FUSED_DIM, FUSED_PROTOCOL, RAW_DIM, ProprioGRU, fused_history, fusion_layout,
@@ -126,3 +129,20 @@ def proprioception(sensors):
     attitude = torch.cat((tilt, torch.zeros_like(tilt[..., :1])), -1)
     toes = front_toes(q[:, -1])
     return q, attitude, (toes[:, 0] - toes[:, 1]).norm(dim=-1)
+
+
+def forecast_ready(obs):
+    """Last of six 31D rows has a forecast and the following one-hot skill is stand."""
+    return (obs[..., 5 * 31 + 3] > .5) & (obs[..., 6 * 31] > .5)
+
+
+def egocentric_observation(track, now, *, encoders_imu, targets, skill, coefficients, phase, command_gap):
+    """Shared actor/critic input. Only six 30 Hz q/tilt rows and local commands cross this boundary."""
+    n = encoders_imu.shape[0]
+    if encoders_imu.shape != (n, 6, 14) or targets.shape != (n, 6, 12):
+        raise ValueError("Expected six rows of q[12], tilt[2] and target[12]")
+    visual, valid = track.features(now)
+    q, attitude, gap = proprioception(encoders_imu)
+    history = planner_observation(visual, valid, q, attitude, targets, one_hot(skill, 4).float(),
+                                  coefficients, phase)
+    return append_gap_observation(history, command_gap, gap)

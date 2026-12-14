@@ -25,8 +25,8 @@ def test_task_registrations():
     assert playback.entry_point == f"{module}.native_play_env:GoalkeeperNewtonPlayEnv"
     assert playback.kwargs["env_cfg_entry_point"] == f"{module}.native_play_env:GoalkeeperNewtonPlayEnvCfg"
     planner = gym.spec("Shoumen-Goalkeeper-Planner-T1-Newton-Direct-v0")
-    assert planner.entry_point == f"{module}.planner_env:PlannerEnv"
-    assert planner.kwargs["env_cfg_entry_point"] == f"{module}.planner_env:PlannerEnvCfg"
+    assert planner.entry_point == f"{module}.relative_planner_env:RelativePlannerEnv"
+    assert planner.kwargs["env_cfg_entry_point"] == f"{module}.relative_planner_env:RelativePlannerEnvCfg"
     assert planner.kwargs["shoumen_ppo_cfg_entry_point"] == f"{module}.agents.shoumen_ppo_cfg:PpoConfig"
 
 

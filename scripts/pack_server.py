@@ -8,11 +8,13 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import stat
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 SOURCE_FILES = (
     ".gitignore", "AGENTS.md", "LICENSE", "MANIFEST.in", "README.md", "SERVER_REPRODUCTION.md",
     "THIRD_PARTY.md", "WORKSTATION_GUIDE.md", "pyproject.toml", ".agents/skills/LICENSE.mattpocock",
@@ -42,6 +44,7 @@ SOURCE_MARKERS = {".gitignore", ".gitkeep", "py.typed"}
 GENERATED_DIRS = {"__pycache__", "build", "checkpoints", "dist", "logs", "outputs", "runs", "venv", "wandb"}
 SKILLS = ("sidestep", "dive", "jump")
 CHECKPOINT_DIR = "incoming/checkpoint"
+KEEPER_PATH = "incoming/keeper_v1.npz"
 GRIP_V1_MILESTONES = "runs/leg50_kd1/paper_newton_gpu4096_grip_v1/milestones"
 CALIBRATION_PATH = "runs/calibration/head_camera.json"
 EVALUATION_DIR = "incoming/evaluations"
@@ -65,17 +68,22 @@ def source_files(root, *, public=False):
     """Select portable files directly from the working tree."""
     root = root.resolve()
     files = {}
+    # A clean Git checkout has neither workstation tickets nor a vendored skill tree.
+    skills = root / ".agents/skills"
+    with_skills = not public and (skills.exists() or skills.is_symlink())
     for name in (*SOURCE_FILES, *HANDOFF_TICKETS):
-        if public and (name == "AGENTS.md" or name.startswith((".agents/", ".scratch/"))):
+        if public and (name == "AGENTS.md" or name.startswith(".scratch/")):
+            continue
+        if not with_skills and name.startswith(".agents/"):
             continue
         path = root / name
-        if name in HANDOFF_TICKETS and not path.exists() and not path.is_symlink():
+        if name.startswith(".scratch/") and not path.exists() and not path.is_symlink():
             continue
         if path.resolve() != path:
             raise ValueError(f"Source path follows a symbolic link: {path}")
         files[name] = required_file(path)
     for tree in SOURCE_TREES:
-        if public and tree == ".agents/skills":
+        if not with_skills and tree == ".agents/skills":
             continue
         directory = root / tree
         if not directory.is_dir() or directory.resolve() != directory:
@@ -108,6 +116,23 @@ def checkpoint_files(directory):
     return {f"{CHECKPOINT_DIR}/{name}": required_file(directory / name) for name in names}
 
 
+def keeper_payload(root, manifest, *, with_keeper=False):
+    """Package just the sampled poses, pinned to the checkpoint when present."""
+    from shoumen.learning.imitation import KEEPER_V1, saved_imitation_identity
+
+    expected = None
+    if manifest.get("imitation_mode") == KEEPER_V1:
+        if manifest.get("reward_profile") != "grip_v2":
+            raise ValueError("keeper_v1 requires a grip_v2 checkpoint")
+        expected = saved_imitation_identity(manifest)["imitation_reference_sha256"]
+    elif not with_keeper:
+        return None
+    # The default source-only CLI needs neither NumPy nor PyTorch.
+    from shoumen.learning.keeper_motion import portable_reference
+
+    return portable_reference(root, expected=expected)
+
+
 def grip_milestone_files(directories):
     """Keep the frozen training parent and Planner trio separate from playback weights."""
     files = {}
@@ -115,7 +140,8 @@ def grip_milestone_files(directories):
         group = checkpoint_files(directory)
         manifest = read_json(group[f"{CHECKPOINT_DIR}/manifest.json"], "grip_v1 milestone")
         update = manifest.get("updates")
-        if (manifest.get("reward_profile") != "grip_v1" or manifest.get("all_skills_at_update") is not True
+        if (manifest.get("reward_profile") != "grip_v1" or manifest.get("imitation_mode") == "keeper_v1"
+                or manifest.get("all_skills_at_update") is not True
                 or type(update) is not int or update < 1
                 or any(row.get("updates") != update for row in manifest["skills"].values())):
             raise ValueError(f"Expected one committed grip_v1 update at {directory}")
@@ -191,9 +217,12 @@ def add_group(archive, files, checksum_path, *, checksum_root="."):
     add_bytes(archive, checksum_path, "".join(checksums).encode("utf-8"))
 
 
-def pack(output, checkpoint=None, calibration=None, *, reference_reports=(), empty_goal=None, grip_milestones=()):
+def pack(output, checkpoint=None, calibration=None, *, reference_reports=(), empty_goal=None, grip_milestones=(),
+         with_keeper=False):
     sources = source_files(ROOT)
     checkpoints = checkpoint_files(checkpoint) if checkpoint is not None else None
+    manifest = read_json(checkpoints[f"{CHECKPOINT_DIR}/manifest.json"], "checkpoint") if checkpoints else {}
+    keeper = keeper_payload(ROOT, manifest, with_keeper=with_keeper)
     parents = grip_milestone_files(grip_milestones)
     calibration_file = required_file(calibration) if calibration is not None else None
     evaluations = evaluation_files(reference_reports)
@@ -210,6 +239,10 @@ def pack(output, checkpoint=None, calibration=None, *, reference_reports=(), emp
                 add_group(archive, sources, "incoming/source.sha256")
                 if checkpoints is not None:
                     add_group(archive, checkpoints, "incoming/checkpoints.sha256", checksum_root=CHECKPOINT_DIR)
+                if keeper is not None:
+                    add_bytes(archive, KEEPER_PATH, keeper)
+                    line = checksum_line(sha256(keeper).hexdigest(), KEEPER_PATH)
+                    add_bytes(archive, "incoming/keeper.sha256", line.encode())
                 if parents:
                     add_group(archive, parents, "incoming/grip-v1.sha256")
                 if calibration_file is not None:
@@ -229,6 +262,8 @@ def pack(output, checkpoint=None, calibration=None, *, reference_reports=(), emp
 def main(argv=None):
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="Frozen directory containing the manifest and three policies")
+    parser.add_argument("--with-keeper", action="store_true",
+                        help="Include sampled Keeper poses for new Grip V2 training (automatic for Keeper checkpoints)")
     parser.add_argument("--grip-v1-milestone", type=Path, action="append", default=[],
                         help="Include a committed grip_v1 trio under its original update number (repeatable)")
     parser.add_argument("--calibration", type=Path, help="Optional head_camera.json to include")
@@ -241,6 +276,7 @@ def main(argv=None):
     try:
         checksum = pack(output, args.checkpoint and args.checkpoint.expanduser(),
                         args.calibration and args.calibration.expanduser(),
+                        with_keeper=args.with_keeper,
                         grip_milestones=[path.expanduser() for path in args.grip_v1_milestone],
                         reference_reports=[path.expanduser() for path in args.reference_report],
                         empty_goal=args.empty_goal and args.empty_goal.expanduser())

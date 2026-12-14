@@ -13,6 +13,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 
 def restore(output, urdf):
+    from shoumen.learning.imitation import KEEPER_V1, saved_imitation_identity, verify_imitation_identity
+
     if __package__:
         from .evaluate_milestone import asset_identity, validate_milestone
     else:
@@ -27,9 +29,15 @@ def restore(output, urdf):
     run = json.loads(settings.read_text())
     parent = ROOT / run["resume_from"]
     model = asset_identity(urdf)
+    manifest = json.loads((source / "manifest.json").read_text())
+    identity = saved_imitation_identity(manifest)
+    verify_imitation_identity(run, identity, settings)
+    if identity.get("imitation_mode") == KEEPER_V1:
+        from shoumen.learning.keeper_motion import portable_reference
+
+        portable_reference(ROOT, expected=identity["imitation_reference_sha256"])
     validate_milestone(parent, model)
     validate_milestone(source, model)
-    manifest = json.loads((source / "manifest.json").read_text())
     history = manifest["reward_migration"]
     if (run["reward_profile"] != "grip_v2" or run["reward_migration"] != history
             or run["urdf_sha256"] != model["urdf_sha256"] or not manifest["all_skills_at_update"]):

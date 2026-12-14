@@ -4,17 +4,14 @@ from hashlib import sha256
 from pathlib import Path
 
 import torch
-from torch.nn.functional import one_hot
 
 from isaaclab.utils.configclass import configclass
 
-from shoumen.learning.front_pair import append_gap_observation
-from shoumen.learning.observations import planner_observation
 from shoumen.learning.shot_reward import CATCH_V2
 from shoumen.perception.ego_fusion import exposure
 from shoumen.perception.head_camera import CameraMount
 from shoumen.perception.relative_memory import relative_measurement
-from shoumen.perception.relative_track import RelativeTrack, proprioception
+from shoumen.perception.relative_track import RelativeTrack, egocentric_observation
 from shoumen.sim.low_level import ACTIVE_STEPS, PHYSICS_HZ
 
 from .planner_env import PlannerEnv, PlannerEnvCfg
@@ -34,8 +31,9 @@ class RelativePlannerEnv(PlannerEnv):
 
     def __init__(self, cfg=None, render_mode=None, **kwargs):
         cfg = (cfg or self.default_cfg_type()).copy()
-        if cfg.vision_mode != "relative-depth" or cfg.planner_reward != CATCH_V2 or not cfg.predictor_path:
-            raise ValueError("The relative-depth task needs catch_v2 and a frozen GRU predictor")
+        if (cfg.vision_mode != "relative-depth" or cfg.planner_reward != CATCH_V2
+                or cfg.allow_legacy_skills or not cfg.predictor_path):
+            raise ValueError("The relative-depth task needs catch_v2, grip skills and a frozen GRU predictor")
         # Reuse the depth-only renderer constructor without changing the fingerprint
         # of the original PlannerEnv used by previously trained catch_v2 checkpoints.
         cfg.vision_mode = "ego-depth"
@@ -91,9 +89,9 @@ class RelativePlannerEnv(PlannerEnv):
 
     def _get_observations(self):
         core = self.core
-        visual, valid = self._track.features(self._ticks / PHYSICS_HZ)
-        q, attitude, gap = proprioception(core._sensors)
         phase = (core._frame - core._start).clamp(0, ACTIVE_STEPS).float() / ACTIVE_STEPS
-        history = planner_observation(visual, valid, q, attitude, core._targets[:, -6:],
-                                      one_hot(core.skill_ids, 4).float(), self._coefficients, phase)
-        return {"policy": append_gap_observation(history, self._command_gap, gap)}
+        return {"policy": egocentric_observation(
+            self._track, self._ticks / PHYSICS_HZ, encoders_imu=core._sensors[:, -6:, :14],
+            targets=core._targets[:, -6:], skill=core.skill_ids, coefficients=self._coefficients,
+            phase=phase, command_gap=self._command_gap,
+        )}

@@ -10,7 +10,8 @@ import re
 
 LEGACY = "legacy"
 VIDEO_V1 = "video_v1"
-IMITATION_MODES = (LEGACY, VIDEO_V1)
+KEEPER_V1 = "keeper_v1"
+IMITATION_MODES = (LEGACY, VIDEO_V1, KEEPER_V1)
 FINGERPRINT_FIELDS = ("imitation_reference_sha256", "imitation_reward_sha256", "imitation_controller_sha256")
 VIDEO_ACTION_SCALE_RAD = (0.42, 1.50, 1.35) * 2 + (0.66, 1.50, 1.35) * 2
 
@@ -45,20 +46,33 @@ def saved_imitation_identity(metadata):
     return identity
 
 
-@lru_cache(maxsize=len(IMITATION_MODES))
 def imitation_identity(mode):
-    """Keep unlabeled runs byte-compatible and fingerprint every video run."""
+    """Re-check the installed reference for each load, including long-lived evaluators."""
     if validate_imitation_mode(mode) == LEGACY:
         return {}
+    if mode == KEEPER_V1:
+        from shoumen.learning.keeper_motion import keeper_reference
+
+        reference = keeper_reference().fingerprint
+    else:
+        from shoumen.learning.video_motion import REFERENCE_FINGERPRINT
+
+        reference = REFERENCE_FINGERPRINT
+
+    return {"imitation_mode": mode, "imitation_reference_sha256": reference,
+            "imitation_action_scale_rad": list(VIDEO_ACTION_SCALE_RAD), **_controller_identity()}
+
+
+@lru_cache(maxsize=1)
+def _controller_identity():
     from shoumen.learning import rewards
     from shoumen.learning.motion import _CURVE_SCALE, curve_offsets
-    from shoumen.learning.video_motion import REFERENCE_FINGERPRINT
 
     with Path(rewards.__file__).open("rb") as stream:
         reward_digest = file_digest(stream, "sha256").hexdigest()
     controller_params = {
         "action_scale_rad": VIDEO_ACTION_SCALE_RAD,
-        "curve_offsets_m": curve_offsets(mode),
+        "curve_offsets_m": curve_offsets(VIDEO_V1),
         "curve_scale_m": _CURVE_SCALE,
     }
     controller_digest = sha256(json.dumps(controller_params, sort_keys=True).encode())
@@ -66,11 +80,8 @@ def imitation_identity(mode):
     for filename in ("gpu_task.py", "low_level.py"):
         controller_digest.update((sim / filename).read_bytes())
     return {
-        "imitation_mode": mode,
-        "imitation_reference_sha256": REFERENCE_FINGERPRINT,
         "imitation_reward_sha256": reward_digest,
         "imitation_controller_sha256": controller_digest.hexdigest(),
-        "imitation_action_scale_rad": list(VIDEO_ACTION_SCALE_RAD),
     }
 
 

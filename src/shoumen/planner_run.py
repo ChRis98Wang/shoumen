@@ -22,11 +22,12 @@ import torch
 from shoumen.learning.motion import SKILL_NAMES
 from shoumen.learning.front_pair import GAP_MIN_M, GAP_MAX_M
 from shoumen.learning.rewards import PlannerRewardConfig
-from shoumen.learning.shot_reward import CATCH_V2, SHOT_V1, catch_identity
+from shoumen.learning.shot_reward import CATCH_V2, catch_identity
 from shoumen.learning.planner import (
-    ACTION_DIM, CONTINUOUS_ACTION_DIM, CONTROL_HZ, CONTROLS_PER_STEP, OBS_DIM, PLANNER_HZ, SKILLS, TASK_ID,
-    UpdateVerification, collect_rollout, demo_action, make_policy, policy_observation, update_policy,
+    ACTION_DIM, CONTINUOUS_ACTION_DIM, CONTROL_HZ, CONTROLS_PER_STEP, OBS_DIM, PLANNER_HZ, SKILLS,
+    UpdateVerification, collect_rollout, make_policy, policy_observation, update_policy,
 )
+from shoumen.perception.relative_track import RelativeTrack
 from shoumen.rsl_checkpoints import stop_at_update_boundary
 from shoumen.train import _append_metric, _save_checkpoint
 
@@ -36,10 +37,33 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def planner_task(mode):
-    if mode == "relative-depth":
-        from shoumen.tasks.goalkeeper_direct.config.t1 import RELATIVE_PLANNER_TASK_ID
-        return RELATIVE_PLANNER_TASK_ID
-    return TASK_ID
+    if mode != "relative-depth":
+        raise ValueError("Planner vision_mode must be relative-depth")
+    from shoumen.tasks.goalkeeper_direct.config.t1 import RELATIVE_PLANNER_TASK_ID
+    return RELATIVE_PLANNER_TASK_ID
+
+
+def _check_protocol(mode, reward, legacy):
+    planner_task(mode)
+    if reward != CATCH_V2:
+        raise ValueError("planner_reward must be catch_v2")
+    if legacy:
+        raise ValueError("The relative-depth Planner requires grip skills without legacy_baseline")
+
+
+def _require_relative(env):
+    cfg = env.cfg
+    _check_protocol(cfg.vision_mode, getattr(cfg, "planner_reward", None), cfg.allow_legacy_skills)
+    if not isinstance(getattr(env, "_track", None), RelativeTrack):
+        raise ValueError("The relative-depth Planner requires an active RelativeTrack predictor")
+    predictor_for_launch(getattr(cfg, "predictor_path", None), None)
+    predictor = env._track.predictor
+    if predictor.training or any(p.requires_grad or p.grad is not None for p in predictor.parameters()):
+        raise RuntimeError("Relative predictor must be frozen")
+    if env._track.cnn and (env._camera.detector is not env._track.detector
+                           or predictor.image_encoder.training
+                           or env._camera.detector.model is not predictor.image_encoder):
+        raise RuntimeError("The frozen CNN is not the active camera detector")
 
 
 def predictor_for_launch(explicit, checkpoint):
@@ -65,39 +89,33 @@ def _store_predictor(path, cfg, expected_sha):
 
 
 def _environment_identity(env) -> dict:
-    calibration = env.cfg.calibration
-    calibration_hash = None
-    if calibration is not None and Path(calibration).is_file() and env.cfg.vision_mode in ("depth", "ego-depth", "relative-depth"):
-        with Path(calibration).open("rb") as stream:
-            calibration_hash = file_digest(stream, "sha256").hexdigest()
-    vision = {"observation_protocol": "six-30hz-frames-with-distinct-10hz-exposures-v1"}
-    if env.cfg.vision_mode in ("ego-depth", "relative-depth"):
-        from shoumen.perception.ego_depth import EGO
+    from shoumen.perception.ego_depth import EGO
+    from shoumen.perception.ego_fusion import FORECAST_STEPS, fusion_layout
 
-        vision = {"observation_protocol": "ego-depth-ground-frame-intercept-v1",
-                  "action_protocol": "wait-for-intercept-conditional-command-v1",
-                  "ego_depth": json.loads(json.dumps(asdict(EGO)))}
-    if env.cfg.vision_mode == "relative-depth":
-        from shoumen.perception.ego_fusion import FORECAST_STEPS, fusion_layout
-        vision["ego_depth"].pop("plane_m")
-        vision.update(observation_protocol="relative-front-midpoint-imu-gru-v1",
-                      action_protocol="wait-for-relative-forecast-conditional-command-v1",
-                      predictor_sha256=env._track.sha256, predictor_protocol=env._track.protocol,
-                      forecast_steps=list(FORECAST_STEPS), predictor_frozen=True,
-                      predictor_shape=[4, env._track.input_dim], gru_hidden_size=64, encoder_imu_noise_rad=.005)
-        if env._track.fused:
-            vision.update(observation_protocol="relative-front-midpoint-proprio-gru-v2",
-                          fused_sensors=fusion_layout(cnn=env._track.cnn, pooled=env._track.pooled))
-        if env._track.cnn:
-            if env._camera.detector is not env._track.detector:
-                raise RuntimeError("The frozen CNN is not the active camera detector")
-            encoder = env._track.detector.model
-            vision.update(observation_protocol=("relative-depth-pool32-proprio-gru-v4" if encoder.pooled
-                                                else "relative-depth-cnn-proprio-gru-v3"),
-                          cnn_input=[1, *encoder.input_hw], cnn_feature_map=[16, *encoder.output_hw],
-                          cnn_threshold=env._track.detector.threshold, cnn_frozen=True)
-    if getattr(env.cfg, "planner_reward", SHOT_V1) == CATCH_V2:
-        vision.update(catch_identity())
+    _require_relative(env)
+    if sha256(Path(env.cfg.predictor_path).read_bytes()).hexdigest() != env._track.sha256:
+        raise ValueError("Frozen predictor changed after initialization")
+    with Path(env.cfg.calibration).open("rb") as stream:
+        calibration_hash = file_digest(stream, "sha256").hexdigest()
+    if env._track.fused and env._track.calibration_sha256 != calibration_hash:
+        raise ValueError("Predictor calibration_sha256 differs from the active camera")
+    vision = {"ego_depth": json.loads(json.dumps(asdict(EGO)))}
+    vision["ego_depth"].pop("plane_m")
+    vision.update(observation_protocol="relative-front-midpoint-imu-gru-v1",
+                  action_protocol="wait-for-relative-forecast-conditional-command-v1",
+                  predictor_sha256=env._track.sha256, predictor_protocol=env._track.protocol,
+                  forecast_steps=list(FORECAST_STEPS), predictor_frozen=True,
+                  predictor_shape=[4, env._track.input_dim], gru_hidden_size=64, encoder_imu_noise_rad=.005)
+    if env._track.fused:
+        vision.update(observation_protocol="relative-front-midpoint-proprio-gru-v2",
+                      fused_sensors=fusion_layout(cnn=env._track.cnn, pooled=env._track.pooled))
+    if env._track.cnn:
+        encoder = env._track.detector.model
+        vision.update(observation_protocol=("relative-depth-pool32-proprio-gru-v4" if encoder.pooled
+                                            else "relative-depth-cnn-proprio-gru-v3"),
+                      cnn_input=[1, *encoder.input_hw], cnn_feature_map=[16, *encoder.output_hw],
+                      cnn_threshold=env._track.detector.threshold, cnn_frozen=True)
+    vision.update(catch_identity())
     return {
         "task": planner_task(env.cfg.vision_mode), "vision_mode": env.cfg.vision_mode, "calibration_sha256": calibration_hash,
         "low_level_sha256": {name: info["sha256"] for name, info in env.low_level_metadata.items()},
@@ -119,6 +137,12 @@ def _load_checkpoint(path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(checkpoint, dict) or checkpoint.get("format") != CHECKPOINT_FORMAT:
         raise ValueError(f"{path} is not a {CHECKPOINT_FORMAT} high-level checkpoint")
+    identity = checkpoint.get("identity")
+    if not isinstance(identity, dict):
+        raise ValueError("Planner checkpoint is missing its identity")
+    _check_protocol(identity.get("vision_mode"), identity.get("planner_reward"), identity.get("legacy_baseline"))
+    if not identity.get("predictor_sha256"):
+        raise ValueError("Planner checkpoint is missing its frozen predictor identity")
     return checkpoint
 
 
@@ -132,7 +156,7 @@ def frozen_directory_for_launch(explicit, checkpoint):
 
 
 def _verify_identity(saved, requested):
-    if saved.get("planner_reward", SHOT_V1) != requested.get("planner_reward", SHOT_V1):
+    if saved.get("planner_reward") != CATCH_V2 or requested.get("planner_reward") != CATCH_V2:
         raise ValueError("Planner checkpoint configuration differs: planner_reward")
     differences = [f"{key} (checkpoint {saved.get(key)!r}, requested {value!r})"
                    for key, value in requested.items() if saved.get(key) != value]
@@ -141,15 +165,16 @@ def _verify_identity(saved, requested):
 
 
 def launch_reward(requested, checkpoint):
-    recorded = None if checkpoint is None else _load_checkpoint(checkpoint)["identity"].get("planner_reward", SHOT_V1)
-    if requested is not None and recorded is not None and requested != recorded:
-        raise ValueError("Planner reward differs from this checkpoint. Train a new policy in another output.")
-    return requested or recorded or SHOT_V1
+    if requested not in (None, CATCH_V2):
+        raise ValueError("planner_reward must be catch_v2")
+    if checkpoint is not None:
+        _load_checkpoint(checkpoint)
+    return CATCH_V2
 
 
 def make_env_policy(env, allowed_skills):
-    return make_policy(allowed_skills, ego_depth=env.cfg.vision_mode in ("ego-depth", "relative-depth"),
-                       catch=getattr(env.cfg, "planner_reward", SHOT_V1) == CATCH_V2).to(env.device)
+    _require_relative(env)
+    return make_policy(allowed_skills, ego_depth=True).to(env.device)
 
 
 def _git(*args, required=True) -> bytes:
@@ -249,6 +274,7 @@ def _reconcile_metrics(path, checkpoint):
 
 
 def train(env, app, args, command):
+    _require_relative(env)
     with _lock_output(args.out_dir):
         _train(env, app, args, command)
 
@@ -306,14 +332,10 @@ def _train(env, app, args, command):
 
     # Checkpointed PPO state is exact. The simulator starts fresh episodes on resume.
     launch_seed = (args.seed + updates) % (2 ** 31)
-    predictor = None
-    if env.cfg.vision_mode == "relative-depth":
-        _store_predictor(args.out_dir / "predictor.pt", env.cfg, identity["predictor_sha256"])
-        predictor = env._track.predictor
-        if predictor.training or any(p.requires_grad or p.grad is not None for p in predictor.parameters()):
-            raise RuntimeError("Relative predictor must be frozen")
-        before_predictor = [p.detach().clone() for p in predictor.parameters()]
-        before_buffers = [v.detach().clone() for v in predictor.buffers()]
+    _store_predictor(args.out_dir / "predictor.pt", env.cfg, identity["predictor_sha256"])
+    predictor = env._track.predictor
+    before_predictor = [p.detach().clone() for p in predictor.parameters()]
+    before_buffers = [v.detach().clone() for v in predictor.buffers()]
     _record_launch(run_path, run_id, identity, args.resume, env, launch_seed, command)
     def save(last_metric):
         _save_checkpoint(latest, {
@@ -351,17 +373,16 @@ def _train(env, app, args, command):
             stats = update_policy(policy, optimizer, rollout, config, generator)
             if verifier is not None:
                 diagnostics["first_update_verification"] = verifier.verify()
-                if predictor is not None:
-                    if any(p.grad is not None or not torch.equal(p, old)
-                           for p, old in zip(predictor.parameters(), before_predictor, strict=True)):
-                        raise RuntimeError("The frozen GRU changed during a Planner update")
-                    if any(not torch.equal(v, old) for v, old in zip(predictor.buffers(), before_buffers, strict=True)):
-                        raise RuntimeError("Frozen predictor normalization buffers changed")
-                    if env._track.cnn:
-                        if predictor.image_encoder.training or env._camera.detector.model is not predictor.image_encoder:
-                            raise RuntimeError("CNN must be frozen and active in the camera")
-                        diagnostics["first_update_verification"]["cnn_frozen_and_unchanged"] = True
-                    diagnostics["first_update_verification"]["predictor_frozen_and_unchanged"] = True
+                if any(p.grad is not None or not torch.equal(p, old)
+                       for p, old in zip(predictor.parameters(), before_predictor, strict=True)):
+                    raise RuntimeError("The frozen GRU changed during a Planner update")
+                if any(not torch.equal(v, old) for v, old in zip(predictor.buffers(), before_buffers, strict=True)):
+                    raise RuntimeError("Frozen predictor normalization buffers changed")
+                if env._track.cnn:
+                    if predictor.image_encoder.training or env._camera.detector.model is not predictor.image_encoder:
+                        raise RuntimeError("CNN must be frozen and active in the camera")
+                    diagnostics["first_update_verification"]["cnn_frozen_and_unchanged"] = True
+                diagnostics["first_update_verification"]["predictor_frozen_and_unchanged"] = True
                 verifier = None
             updates += 1
             samples = steps * env.num_envs
@@ -440,32 +461,27 @@ def _update_hud(labels, telemetry):
 
 @torch.inference_mode()
 def play(env, app, args):
+    if getattr(args, "demo", False) or not getattr(args, "checkpoint", None):
+        raise ValueError("Play requires a trained relative-depth checkpoint")
     identity = _environment_identity(env)
-    if args.demo:
-        allowed_skills = SKILLS[args.skills or "all"]
-        policy = None
-    else:
-        checkpoint = _load_checkpoint(args.checkpoint)
-        if args.skills is not None:
-            identity["skills"] = list(SKILLS[args.skills])
-        _verify_identity(checkpoint["identity"], identity)
-        allowed_skills = tuple(checkpoint["identity"]["skills"])
-        policy = make_env_policy(env, allowed_skills).eval()
-        policy.load_state_dict(checkpoint["policy"])
-    print(json.dumps({"mode": "demo" if args.demo else "policy", "identity": identity, "seed": args.seed,
+    checkpoint = _load_checkpoint(args.checkpoint)
+    if args.skills is not None:
+        identity["skills"] = list(SKILLS[args.skills])
+    _verify_identity(checkpoint["identity"], identity)
+    allowed_skills = tuple(checkpoint["identity"]["skills"])
+    policy = make_env_policy(env, allowed_skills).eval()
+    policy.load_state_dict(checkpoint["policy"])
+    print(json.dumps({"mode": "policy", "identity": identity, "seed": args.seed,
                       "randomize": env.cfg.randomize, "skills": allowed_skills,
                       "low_level_directory": str(env.low_level_directory),
-                      "checkpoint": str(args.checkpoint) if args.checkpoint is not None else None}), flush=True)
+                      "checkpoint": str(args.checkpoint)}), flush=True)
     observation, _ = env.reset(seed=args.seed)
     steps = 0
     ended = torch.zeros(2, dtype=torch.long, device=env.device)
     with _play_guides(env, getattr(args, "traces", False)) as guides, _play_hud(args.headless, guides) as hud:
         while app.is_running() and (args.steps is None or steps < args.steps):
             obs = policy_observation(observation, env.num_envs)
-            if policy is None:
-                action = demo_action(obs, allowed_skills, ego_depth=env.cfg.vision_mode == "ego-depth")
-            else:
-                action = policy.act(obs, deterministic=True)[0]
+            action = policy.act(obs, deterministic=True)[0]
             observation, _, terminated, truncated, info = env.step(action)
             steps += 1
             ended[0] += terminated.sum()

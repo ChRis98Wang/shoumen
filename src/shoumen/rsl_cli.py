@@ -13,10 +13,10 @@ import tempfile
 
 import torch
 
-from shoumen.learning.imitation import IMITATION_MODES, LEGACY, VIDEO_V1, imitation_mode_from
+from shoumen.learning.imitation import IMITATION_MODES, KEEPER_V1, LEGACY, imitation_mode_from
 from shoumen.learning.motion import SKILL_NAMES
 from shoumen.learning.reward_profiles import (
-    BEZIER_V2, GRIP_PROFILES, GRIP_V1, MIGRATION_PARENTS, PAPER_V1, REWARD_PROFILES, reward_profile_from,
+    BEZIER_V2, GRIP_PROFILES, GRIP_V1, GRIP_V2, MIGRATION_PARENTS, PAPER_V1, REWARD_PROFILES, reward_profile_from,
 )
 from shoumen.rsl_budget import PAPER_STEPS_PER_SKILL, resolve_target
 from shoumen.sim.gym_env import task_id
@@ -138,7 +138,9 @@ def main(argv=None, *, native_kit=False):
     parser.add_argument("--physics", choices=("newton", "physx", "newton-legacy"),
                         help="Native Isaac Lab Newton XPBD (default), native PhysX, or the original batch trainer.")
     parser.add_argument("--imitation-mode", choices=IMITATION_MODES,
-                        help="Low-level imitation reference. Default: saved mode when resuming, legacy for fresh runs.")
+                        help="Resume the saved reference. New grip_v2 runs require keeper_v1 by default. "
+                             "Pass video_v1 explicitly for the old reference. New grip_v1 runs use video_v1. "
+                             "Other profiles default to legacy.")
     parser.add_argument("--reward-profile", choices=REWARD_PROFILES,
                         help="Training reward profile. Default: saved profile when resuming, paper_v1 for fresh runs.")
     sources = parser.add_mutually_exclusive_group()
@@ -195,12 +197,13 @@ def main(argv=None, *, native_kit=False):
     profile = args["reward_profile"]
     if profile in (BEZIER_V2, *GRIP_PROFILES) and physics != "newton":
         parser.error(f"{profile} requires the native Newton backend")
+    if args["imitation_mode"] == KEEPER_V1 and profile not in (None, GRIP_V2):
+        parser.error("keeper_v1 requires --reward-profile grip_v2")
     if profile in GRIP_PROFILES:
-        if args["imitation_mode"] not in (None, VIDEO_V1):
-            parser.error(f"{profile} requires the video_v1 reference")
+        if args["imitation_mode"] == LEGACY:
+            parser.error(f"{profile} does not support the legacy reference")
         if profile == GRIP_V1 and (args["source"] is not None or args["resume_from"] is not None):
             parser.error("grip_v1 starts a new run and resumes from its own output directory")
-        args["imitation_mode"] = VIDEO_V1
     if physics != "newton-legacy" and not native_kit:
         from shoumen.kit_process import _kit_environment, native_lab_python
         root = Path(__file__).resolve().parents[2]
@@ -210,6 +213,11 @@ def main(argv=None, *, native_kit=False):
         os.execve(str(kit), [str(kit), "-u", str(root / "scripts/train_native.py"),
                             *(sys.argv[1:] if argv is None else argv)], _kit_environment())
     if args["output"] is None:
+        # With an explicit output, the runner reads the saved mode under lock.
+        if profile in GRIP_PROFILES and args["imitation_mode"] is None:
+            from shoumen.rsl_runner import default_grip_mode
+
+            args["imitation_mode"] = default_grip_mode(profile)
         default_run = DEFAULT_RUN if physics == "newton-legacy" else DEFAULT_RUN.parent / f"{physics}_gpu{args['num_envs']}"
         mode = args["imitation_mode"]
         initial = args["resume_from"] or args["source"]

@@ -21,6 +21,7 @@ from shoumen.evaluate_skills import (SKILL_IDS, SKILL_STEPS, SkillCriteria, extr
 from shoumen.learning.bezier import bezier
 from shoumen.learning.imitation import VIDEO_V1, imitation_mode_from, saved_imitation_identity, verify_imitation_identity
 from shoumen.learning.motion import SIDESTEP, SKILL_NAMES, reference
+from shoumen.learning.reward_profiles import GRIP_PROFILES, reward_profile_from
 from shoumen.assets.asset import DEFAULT_URDF
 
 
@@ -101,6 +102,9 @@ def evaluate_skill(skill, *, seed, trials, urdf, randomize, pilot, development):
             digest = file_digest(handle, "sha256").hexdigest()
             handle.seek(0)
             actors[label], metadata[label] = load_policy(handle, skill)
+        if reward_profile_from(metadata[label]) in GRIP_PROFILES:
+            raise ValueError(f"{checkpoint} uses Grip observations. This reference diagnostic only supports "
+                             "436D policies. Use python -m shoumen.evaluate_skills for Grip checkpoints.")
         metadata[label].update(path=str(checkpoint), sha256=digest)
     identity = saved_imitation_identity(metadata["pilot"])
     verify_imitation_identity(metadata["development"], identity, metadata["development"]["path"])

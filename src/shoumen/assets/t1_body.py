@@ -11,15 +11,13 @@ import numpy as np
 import warp as wp
 
 from shoumen.assets.asset import DEFAULT_URDF
+from shoumen.assets.t1_joints import LEGS, LEG_JOINTS, STANDING
 
 if TYPE_CHECKING:
     from shoumen.perception.head_camera import CameraMount
 
-LEGS = ("FL", "FR", "RL", "RR")
-LEG_JOINTS = tuple(f"{leg}_{joint}_Joint" for leg in LEGS for joint in ("HIP_ROLL", "HIP_PITCH", "KNEE"))
 WHEELS = ("RL_FOOT_Joint", "RR_FOOT_Joint")
 FOOT_LINKS = tuple(f"{leg}_FOOT_Link" for leg in LEGS)
-STANDING = (0.0, 0.58, -1.25) * 2 + (0.0, 0.84, -1.66) * 2
 HIP_KNEE_KP = 50.0
 HIP_KNEE_KD = 1.0
 WHEEL_DAMPING_KD = 1.0  # N·m·s/rad

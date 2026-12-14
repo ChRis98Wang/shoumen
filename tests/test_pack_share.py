@@ -45,3 +45,21 @@ class ShareTest(unittest.TestCase):
             for name in ("../secret", "/tmp/file", "bad\nname", "incoming/SHA256SUMS"):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     pack_share.write_zip(Path(root) / "bad.zip", {name: b"skip"})
+
+
+def test_snapshot_refuses_ground_frame_or_mismatched_predictor(tmp_path):
+    import pytest
+    import torch
+
+    path = tmp_path / "latest.pt"
+    predictor = tmp_path / "predictor.pt"
+    predictor.write_bytes(b"wrong predictor")
+    identity = dict(vision_mode="ego-depth", legacy_baseline=False, planner_reward="catch_v2")
+    def check(message):
+        torch.save(dict(format="shoumen-planner-ppo-v1", identity=identity), path)
+        with pytest.raises(ValueError, match=message):
+            pack_share.add_snapshot({}, None, None, None, path, None)
+
+    check("relative-depth")
+    identity.update(vision_mode="relative-depth", predictor_sha256="a"*64)
+    check("predictor differs")

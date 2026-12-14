@@ -20,7 +20,7 @@ from tensordict import TensorDict
 
 from shoumen.learning.grip_v2 import GripRewardV2, score_window
 from shoumen.learning.imitation import (
-    VIDEO_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
+    KEEPER_V1, VIDEO_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
 )
 from shoumen.learning.reward_profiles import (
     BEZIER_V2, GRIP_PROFILES, GRIP_V1, GRIP_V2, MIGRATION_PARENTS, PAPER_V1, policy_observation_dim,
@@ -528,6 +528,11 @@ def _read_source(path, skill, *, resume_physics=None, require_ppo_state=False):
     return checkpoint, payload, resume_physics is not None
 
 
+def default_grip_mode(profile):
+    """A fresh run must use the same motion prior on every workstation."""
+    return {GRIP_V1: VIDEO_V1, GRIP_V2: KEEPER_V1}[profile]
+
+
 def _reward_migration(source, skills, checkpoints, imitation, profile):
     parent = MIGRATION_PARENTS[profile]
     expected = reward_identity(parent)
@@ -542,6 +547,7 @@ def _reward_migration(source, skills, checkpoints, imitation, profile):
         raise ValueError(f"The {profile} reward migration requires one frozen generation for the selected skills")
     if any(checkpoint is None or not checkpoint[2] or checkpoint[0].parent != source for checkpoint in checkpoints):
         raise ValueError(f"The {profile} reward migration requires all native PPO states from --resume-from")
+    verify_imitation_identity(manifest, imitation, manifest_path)
     verify_reward_identity(manifest, expected, manifest_path)
     hashes = {}
     for path in (manifest_path, *(checkpoint[0] for checkpoint in checkpoints)):
@@ -706,26 +712,41 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
 
     payloads = [checkpoint[1] if checkpoint else None for checkpoint in checkpoints]
     if imitation_mode is None:
-        saved = prior if run_path.exists() else next((payload for payload in payloads if payload), {})
-        imitation_mode = VIDEO_V1 if profile in GRIP_PROFILES and not saved else imitation_mode_from(saved)
-    if profile in GRIP_PROFILES and imitation_mode != VIDEO_V1:
-        raise ValueError(f"{profile} requires the video_v1 reference")
+        if not prior and profile in GRIP_PROFILES:
+            imitation_mode = default_grip_mode(profile)
+        else:
+            saved = prior or next((payload for payload in payloads if payload), {})
+            imitation_mode = imitation_mode_from(saved)
+    if imitation_mode == KEEPER_V1 and profile != GRIP_V2:
+        raise ValueError("keeper_v1 requires the grip_v2 reward profile")
+    if profile in GRIP_PROFILES and imitation_mode not in (VIDEO_V1, KEEPER_V1):
+        raise ValueError(f"{profile} does not support the legacy reference")
     imitation = imitation_identity(imitation_mode)
     if run_path.exists():
         verify_imitation_identity(prior, imitation, run_path)
+    local = [checkpoint for checkpoint in checkpoints if checkpoint is not None and checkpoint[0].parent == output]
+    source_imitation = imitation
+    if imitation_mode == KEEPER_V1 and not local:
+        # Only the frozen Grip V1 parent may use the pre-Tracker video controller.
+        # Bind every source file and the manifest to the same verified identity.
+        from shoumen.evaluate_skills import _frozen_identity
+
+        path, parent, _ = checkpoints[0]
+        if reward_profile_from(parent) != GRIP_V1 or imitation_mode_from(parent) != VIDEO_V1:
+            raise ValueError("keeper_v1 requires a frozen grip_v1 video_v1 source")
+        source_imitation = _frozen_identity(parent, path)
     for checkpoint in checkpoints:
         if checkpoint is not None:
-            verify_imitation_identity(checkpoint[1], imitation, checkpoint[0])
+            verify_imitation_identity(checkpoint[1], source_imitation, checkpoint[0])
 
     migration = None
-    local = [checkpoint for checkpoint in checkpoints if checkpoint is not None and checkpoint[0].parent == output]
     if profile in MIGRATION_PARENTS:
         if local:
             if len(local) != len(skills):
                 raise ValueError(f"Incomplete {profile} checkpoint generation in {output}")
             migration = saved_reward_identity(prior)["reward_migration"]
         else:
-            migration = _reward_migration(resume_from, skills, checkpoints, imitation, profile)
+            migration = _reward_migration(resume_from, skills, checkpoints, source_imitation, profile)
     reward_metadata = reward_identity(profile, migration)
     if run_path.exists():
         verify_reward_identity(prior, reward_metadata, run_path)

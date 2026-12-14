@@ -11,11 +11,15 @@ import torch
 from shoumen.kit_process import open_native_kit
 from shoumen.learning.front_pair import GAP_DEFAULT_M, GAP_MAX_M, GAP_MIN_M, GAP_OBS_DIM
 from shoumen.learning.motion import DIVE, JUMP, STAND
-from shoumen.learning.planner import CONTROLS_PER_STEP, OBS_DIM, TASK_ID
+from shoumen.learning.planner import CONTROLS_PER_STEP, INTERCEPT_VALID, OBS_DIM, TASK_ID
+from shoumen.learning.shot_reward import CATCH
+from shoumen.perception.head_camera import rotation_from_xyzw
+from shoumen.perception.relative_memory import level
+from shoumen.perception.relative_track import proprioception
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MILESTONE = ROOT / "runs/smoke/grip_20261210/skills/milestones/update_0000003"
+DEFAULT_MILESTONE = ROOT / "runs/leg50_kd1/paper_newton_gpu4096_grip_v1/milestones/update_0012750"
 SEED = 1044
 
 
@@ -32,9 +36,28 @@ def check_control(task):
     assert all(metadata["obs_dim"] == GAP_OBS_DIM for metadata in env.low_level_metadata.values())
     assert all(not parameter.requires_grad for parameter in env.low_level_actors.parameters())
 
-    # Put visible stationary balls outside the robot's reach, so the command
-    # test does not depend on the timing of a random goal or collision.
-    env.reset_ball(lanes, [(1.60, 0.10, 0.44), (1.80, -0.21, 0.51)])
+    def prime_approaching_ball(command):
+        # Replace the random launch and its first exposure together. At t=0
+        # there is one detection at most, so even a nonzero action must wait.
+        env.reset_ball(lanes, [(2.20, 0.10, 0.44), (2.40, -0.21, 0.51)], velocity=(-1.0, 0., 0.))
+        env._track.reset(lanes)
+        env._capture(lanes)
+        assert not env._get_observations()["policy"][:, INTERCEPT_VALID].any()
+        obs, _, terminated, truncated, info = task.step(command)
+        assert not (terminated | truncated | info["invalid_transition"]).any()
+        assert info["play"]["skill_id"].tolist() == [STAND, STAND]
+        assert obs["policy"][:, INTERCEPT_VALID].all(), "Two approaching detections required"
+        frames = obs["policy"][:, :186].reshape(2, 6, 31)
+        assert frames[:, :, 3].all()
+        # Only the check uses the simulated ball and true toes. Slot 2 is
+        # the latest centre relative to the feet in the gravity-aligned frame.
+        fb = env.body.feedback()
+        rotation = rotation_from_xyzw(fb.base_pose[:, 3:])
+        delta = env.ball_position - env.front_foot_positions.mean(1)
+        truth = level(torch.bmm(delta[:, None], rotation).squeeze(1), fb.rpy[:, :2])
+        error = (frames[:, 1, :3] - truth).norm(dim=1)
+        assert (error < .035).all(), error
+        return error.tolist()
 
     def tensor(values):
         return torch.as_tensor(values, dtype=torch.float32, device=env.device)
@@ -45,6 +68,11 @@ def check_control(task):
     other_command = torch.cat((tensor([[JUMP], [JUMP]]), -curve.flatten().expand(2, -1), tensor([[1], [-1]])), 1)
     expected_gap = tensor([GAP_MIN_M, GAP_MAX_M])
     expected_anchor = core._initial_feet.mean(1)
+    detection_error = prime_approaching_ball(command)
+    start_ticks = env._ticks
+    duration = CATCH.preparation_steps + ACTIVE_STEPS
+    assert duration % CONTROLS_PER_STEP == 0
+    steps = duration // CONTROLS_PER_STEP
     dive_inputs = []
     measured_gaps = []
     exposure_times = []
@@ -55,16 +83,16 @@ def check_control(task):
         if batch.shape == (2, GAP_OBS_DIM):
             feet = env.front_foot_positions
             measured_gaps.append(torch.linalg.vector_norm(feet[:, 0] - feet[:, 1], dim=1))
-        dive_inputs.append(batch.detach().clone())
+            dive_inputs.append(batch.detach().clone())
 
-    def record_exposure(*args, **kwargs):
-        exposure_times.append((args[0], None if args[-1] is None else args[-1].tolist()))
-        return capture(*args, **kwargs)
+    def record_exposure(ids=None):
+        exposure_times.append((env._ticks, None if ids is None else ids.tolist()))
+        return capture(ids)
 
-    capture = env._camera.capture
+    capture = env._capture
     with env.low_level_actors[DIVE - 1].register_forward_pre_hook(record_dive_input), \
-            patch.object(env._camera, "capture", side_effect=record_exposure):
-        for step in range(ACTIVE_STEPS // CONTROLS_PER_STEP):
+            patch.object(env, "_capture", side_effect=record_exposure):
+        for step in range(steps):
             observation, reward, terminated, truncated, info = task.step(command if step == 0 else other_command)
             assert not (terminated | truncated | info["invalid_transition"]).any(), (
                 f"Dive stopped during planner step {step + 1}. Terminated {terminated.tolist()}, "
@@ -75,58 +103,58 @@ def check_control(task):
             assert info["play"]["skill_id"].tolist() == [DIVE, DIVE]
             torch.testing.assert_close(info["play"]["command_gap_m"], expected_gap)
             torch.testing.assert_close(observation["policy"][:, -2], expected_gap)
-            torch.testing.assert_close(observation["policy"][:, -1], env.front_foot_distance)
+            torch.testing.assert_close(observation["policy"][:, -1], proprioception(core._sensors)[2])
             torch.testing.assert_close(env._coefficients, curve.flatten().expand(2, -1))
 
-            frames = observation["policy"][:, :186].reshape(2, 6, 31)[:, -CONTROLS_PER_STEP:, :4]
+            frames = observation["policy"][:, :186].reshape(2, 6, 31)
+            assert not frames[:, :, 18].any()  # absolute yaw is never passed to the planner
             visible = frames[:, :, 3].bool()
-            assert not visible[:, :-1].any()
+            assert torch.equal(visible[:, 3:], visible[:, -1:].expand(-1, 3))
             assert not frames[:, :, :3][~visible].any()
             visible_slots.append(visible.tolist())
-            if step == 0:
-                assert visible[:, -1].all()
-                ball_g = env._ball_in_g()
-                assert ((frames[:, -1, :3] - ball_g).norm(dim=1) < 0.035).all()
-                detection_error = (frames[:, -1, :3] - ball_g).norm(dim=1).tolist()
 
-        assert len(dive_inputs) == len(measured_gaps) == ACTIVE_STEPS
-        low_input = torch.stack(dive_inputs)
-        measured_active_gap = torch.stack(measured_gaps)
+        assert len(dive_inputs) == len(measured_gaps) == duration
+        all_inputs = torch.stack(dive_inputs)
+        low_input = all_inputs[CATCH.preparation_steps:]
+        measured_active_gap = torch.stack(measured_gaps)[CATCH.preparation_steps:]
         assert low_input.shape == (15, 2, GAP_OBS_DIM)
-        torch.testing.assert_close(low_input[:, :, -2], expected_gap.expand(ACTIVE_STEPS, -1))
-        # The first actor window uses the settled reset sample. Newton's
-        # reset write and forward kinematics can shift the live toes by micrometres.
-        torch.testing.assert_close(low_input[0, :, -1], measured_active_gap[0], atol=2e-5, rtol=0)
-        torch.testing.assert_close(low_input[1:, :, -1], measured_active_gap[1:], atol=3e-6, rtol=0)
+        torch.testing.assert_close(all_inputs[:, :, -2], expected_gap.expand(duration, -1))
+        torch.testing.assert_close(all_inputs[:, :, -1], torch.stack(measured_gaps), atol=2e-5, rtol=0)
         phases = torch.arange(ACTIVE_STEPS, dtype=torch.float32, device=env.device) / ACTIVE_STEPS
         torch.testing.assert_close(low_input[:, :, 15], phases[:, None].expand(-1, 2))
+        prep = all_inputs[:CATCH.preparation_steps]
+        assert not prep[:, :, 15].any()
+        prep_curves = prep[:, :, :15].reshape(CATCH.preparation_steps, 2, 5, 3)
+        torch.testing.assert_close(prep_curves, expected_anchor[:, None].expand_as(prep_curves))
         curves = low_input[:, :, :15].reshape(ACTIVE_STEPS, 2, 5, 3)
         torch.testing.assert_close(curves, core._points.expand_as(curves))
         torch.testing.assert_close(curves[0, :, 0], expected_anchor, atol=1e-6, rtol=0)
         relative = curves[0] - expected_anchor[:, None]
         torch.testing.assert_close(relative[0], relative[1], atol=2e-6, rtol=0)
-        assert env._ticks == 500
-        torch.testing.assert_close(tensor([time for time, _ in exposure_times]), tensor([.1, .2, .3, .4, .5]))
-        assert all(rows is None for _, rows in exposure_times)
+        stride = round(env.step_dt * PHYSICS_HZ)
+        assert env._ticks == start_ticks + steps * stride
+        assert exposure_times == [(start_ticks + i * stride, None) for i in range(1, steps + 1)]
 
         # Trigger the real high-level time limit for lane 0 only. Lane 1
         # should finish its normal next three control windows without reset.
         env.episode_length_buf[0] = env.max_episode_length - 1
         lane1_points = core._points[1].clone()
-        lane1_history = env._ball_history[1, -3:].clone()
+        lane1_history = env._track.stamp[1, 1:].clone()
         lane1_launch_ticks = env._launch_ticks[1].item()
         observation, _, terminated, truncated, info = task.step(other_command)
         assert terminated.tolist() == [False, False]
         assert truncated.tolist() == [True, False]
         assert core.skill_ids.tolist() == [STAND, DIVE]
-        assert env.episode_length_buf.tolist() == [0, 6]
-        assert core._frame.tolist() == [0, 18]
+        assert env.episode_length_buf.tolist() == [0, steps + 2]
+        assert core._frame.tolist() == [0, (steps + 2) * CONTROLS_PER_STEP]
         assert env._launch_ticks.tolist() == [0, lane1_launch_ticks + round(env.step_dt * PHYSICS_HZ)]
         torch.testing.assert_close(core._points[1], lane1_points, atol=0, rtol=0)
-        torch.testing.assert_close(env._ball_history[1, :3], lane1_history, atol=0, rtol=0)
+        torch.testing.assert_close(env._track.stamp[1, :-1], lane1_history, atol=0, rtol=0)
+        assert not env._track.stamp[0, :-1].isfinite().any()
+        assert not observation["policy"][0, INTERCEPT_VALID]
         torch.testing.assert_close(observation["policy"][1], info["terminal_observation"][1], atol=3e-6, rtol=0)
         torch.testing.assert_close(observation["policy"][:, -2], tensor([GAP_DEFAULT_M, GAP_MAX_M]))
-        assert exposure_times[-2:] == [(0.6, None), (0.6, [0])]
+        assert exposure_times[-2:] == [(env._ticks, None), (env._ticks, [0])]
 
     # Exercise the exact action representation returned by Gym with no
     # conversion by the test, in a fresh episode without a previous command.
@@ -138,6 +166,7 @@ def check_control(task):
     assert sampled["skill"].shape == (2,) and sampled["bezier"].shape == (2, 4, 3)
     assert sampled["gap"].shape == (2, 1)
     assert (sampled["skill"] != STAND).any()
+    prime_approaching_ball(sampled)
     observation, reward, terminated, truncated, info = task.step(sampled)
     assert not (terminated | truncated | info["invalid_transition"]).any()
     assert observation["policy"].shape == (2, OBS_DIM) and reward.isfinite().all()
@@ -160,8 +189,9 @@ def check_control(task):
         "max_measured_gap_error_m": (low_input[:, :, -1] - measured_active_gap).abs().max().item(),
         "midpoint_anchors_m": expected_anchor.tolist(),
         "max_relative_curve_difference_m": (relative[0] - relative[1]).abs().max().item(),
-        "commitment_seconds": 0.5,
-        "exposures_seconds_and_rows": exposure_times,
+        "preparation_steps": CATCH.preparation_steps,
+        "commitment_seconds": duration * env.step_dt / CONTROLS_PER_STEP,
+        "exposures_seconds_and_rows": [(tick / PHYSICS_HZ, rows) for tick, rows in exposure_times],
         "visible_slots_by_planner_step": visible_slots,
         "first_ball_error_m": detection_error,
         "partial_timeout": [True, False],
@@ -174,9 +204,12 @@ def check_control(task):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-dir", type=Path, default=DEFAULT_MILESTONE)
+    parser.add_argument("--predictor", type=Path, required=True, help="Frozen relative-depth predictor.pt")
     parser.add_argument("--calibration", type=Path, default=ROOT / "runs/calibration/head_camera.json")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
+    if not args.predictor.is_file():
+        parser.error(f"Missing --predictor file: {args.predictor}")
     with open_native_kit(args.device, True, num_envs=2, physics="newton"):
         import gymnasium as gym
         from isaaclab.cli import load_external_tasks
@@ -186,7 +219,9 @@ def main():
         cfg = parse_env_cfg(TASK_ID, device=args.device, num_envs=2)
         cfg.low_level_dir = str(args.checkpoint_dir.resolve())
         cfg.calibration = str(args.calibration.resolve())
-        cfg.vision_mode = "depth"
+        cfg.predictor_path = str(args.predictor.resolve())
+        cfg.vision_mode = "relative-depth"
+        cfg.planner_reward = "catch_v2"
         cfg.randomize = False
         with closing(gym.make(TASK_ID, cfg=cfg)) as task:
             check_control(task)

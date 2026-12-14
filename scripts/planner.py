@@ -1,4 +1,4 @@
-"""Train or play the Primebot T1 high-level planner in native Newton."""
+"""Train or play the T1 egocentric depth planner in native Newton."""
 
 from argparse import ArgumentParser, ArgumentTypeError
 from importlib.metadata import PackageNotFoundError, version
@@ -33,25 +33,23 @@ def _parse_args(argv):
     parser = ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     train = modes.add_parser("train", help="Train high-level PPO with frozen low-level actors")
-    play = modes.add_parser("play", help="Play a learned planner or explicitly select the visual demo")
+    play = modes.add_parser("play", help="Play a trained egocentric planner")
     for mode, num_envs, headless in ((train, 2048, True), (play, 1, False)):
         mode.add_argument("--num-envs", type=_positive, default=num_envs, help=f"Parallel environments (default {num_envs})")
         mode.add_argument("--device", default="cuda:0", help="Isaac Lab and PyTorch device (default cuda:0)")
         mode.add_argument("--seed", type=_seed, default=1044, help="Rollout and environment seed (default 1044)")
         mode.add_argument("--low-level-dir", type=_path, help="Frozen milestone containing sidestep.pt, dive.pt and jump.pt")
-        mode.add_argument("--vision-mode", choices=("ego-depth", "relative-depth", "depth", "oracle"),
-                          help="ego-depth uses a fixed ground frame (default). relative-depth uses the toe-relative GRU. "
-                               "Use depth for historical RGB-D weights or oracle for ground-truth debugging.")
-        mode.add_argument("--predictor", type=_path, help="Relative GRU checkpoint, including its depth CNN when trained with one")
+        mode.add_argument("--vision-mode", choices=("relative-depth",), default="relative-depth",
+                          help="Predict ball offsets from the front-foot midpoint using depth and proprioception")
+        mode.add_argument("--predictor", type=_path,
+                          help="Frozen relative predictor. Required for new training. Otherwise defaults to predictor.pt beside the checkpoint.")
         mode.add_argument("--require-depth-cnn", action="store_true",
                           help="Require the pixel CNN and 52-channel GRU. Reject earlier predictor protocols.")
         mode.add_argument("--require-depth-32", action="store_true",
                           help="Require 32x32 before the first convolution. Also requires the depth CNN.")
         mode.add_argument("--calibration", type=_path, help="Head camera calibration JSON")
-        mode.add_argument("--planner-reward", choices=("shot_v1", "catch_v2"),
-                          help="Reward and skill handoff. Auto-detect from a checkpoint or default to shot_v1.")
+        mode.add_argument("--planner-reward", choices=("catch_v2",), default="catch_v2")
         mode.add_argument("--nominal", action="store_true", help="Disable environment randomization")
-        mode.add_argument("--legacy-baseline", action="store_true", help="Explicit legacy run allowing 436-input actors without gap control")
         mode.add_argument("--skills", choices=("all", "jump", "jump-sidestep"),
                           help="Allowed save skills. Stand is always available. Learned playback uses the checkpoint mask by default.")
         mode.add_argument("--kit-python", type=Path, help="Python executable of the Isaac Lab 3.0 / Isaac Sim 6.2 Kit installation")
@@ -69,9 +67,7 @@ def _parse_args(argv):
                        help="Save every N updates, at exit, and on a graceful stop (default 250)")
     train.add_argument("--rollout-steps", type=_positive, default=32, help="10 Hz steps per environment per update (default 32)")
 
-    playback = play.add_mutually_exclusive_group(required=True)
-    playback.add_argument("--checkpoint", type=_path, help="Trained high-level checkpoint, for example runs/planner/latest.pt")
-    playback.add_argument("--demo", action="store_true", help="Visual heuristic for a demonstration without high-level weights")
+    play.add_argument("--checkpoint", type=_path, required=True, help="Trained relative-depth high-level checkpoint")
     play.add_argument("--steps", type=_positive, help="Stop after this many 10 Hz steps per environment")
     play.add_argument("--no-traces", dest="traces", action="store_false",
                       help="Hide the 30 Hz trajectory and foot guides during playback")
@@ -81,18 +77,11 @@ def _parse_args(argv):
         args.updates = 1
     if args.require_depth_32:
         args.require_depth_cnn = True
-    if args.vision_mode is None:
+    if args.predictor is None:
         checkpoint = args.resume if args.mode == "train" else args.checkpoint
-        relative = args.require_depth_cnn or args.predictor is not None or (checkpoint and checkpoint.with_name("predictor.pt").is_file())
-        args.vision_mode = "relative-depth" if relative else "ego-depth"
-    if args.vision_mode == "relative-depth":
-        if args.planner_reward not in (None, "catch_v2") or args.legacy_baseline or getattr(args, "demo", False):
-            parser.error("relative-depth uses trained catch_v2 skills and requires learned playback")
-        args.planner_reward = "catch_v2"
-        if args.mode == "train" and args.resume is None and args.predictor is None:
+        if checkpoint is None:
             parser.error("New relative-depth training requires --predictor")
-    elif args.predictor is not None or args.require_depth_cnn:
-        parser.error("--predictor and --require-depth-cnn need relative-depth")
+        args.predictor = checkpoint.with_name("predictor.pt")
     for name in ("checkpoint", "resume", "calibration", "predictor"):
         path = getattr(args, name, None)
         if path is not None and not path.is_file():
@@ -144,12 +133,11 @@ def main(argv=None):
         cfg.seed = args.seed
         cfg.vision_mode = args.vision_mode
         cfg.randomize = not args.nominal
-        cfg.allow_legacy_skills = args.legacy_baseline
+        cfg.allow_legacy_skills = False
         checkpoint = args.resume if args.mode == "train" else args.checkpoint
-        if args.vision_mode == "relative-depth":
-            cfg.predictor_path = predictor_for_launch(args.predictor, checkpoint)
-            cfg.require_depth_cnn = args.require_depth_cnn
-            cfg.require_depth_32 = args.require_depth_32
+        cfg.predictor_path = predictor_for_launch(args.predictor, checkpoint)
+        cfg.require_depth_cnn = args.require_depth_cnn
+        cfg.require_depth_32 = args.require_depth_32
         cfg.low_level_dir = frozen_directory_for_launch(args.low_level_dir, checkpoint)
         cfg.planner_reward = launch_reward(args.planner_reward, checkpoint)
         if args.calibration is not None:

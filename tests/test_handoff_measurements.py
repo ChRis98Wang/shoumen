@@ -7,18 +7,20 @@ from scripts.eval_planner import ready_for_command, summarize
 from shoumen.eval_metrics import heading_stats
 
 
-def test_rgbd_needs_two_exposures_and_ego_needs_a_valid_crossing():
+def test_relative_forecast_and_waiting_required_even_with_visible_ball():
     import torch
-    from shoumen.learning.planner import INTERCEPT_VALID, OBS_DIM
+    from shoumen.learning.planner import INTERCEPT_VALID, LAST_SKILL, OBS_DIM
 
     obs = torch.zeros(3, OBS_DIM)
     obs[1:, INTERCEPT_VALID] = 1
+    obs[:2, LAST_SKILL] = 1
+    obs[2, LAST_SKILL + 2] = 1
     visible = torch.zeros(3, 6, dtype=torch.bool)
     visible[[0, 2], -2:] = True
-    assert ready_for_command("depth", obs, visible).tolist() == [True, False, True]
-    assert ready_for_command("ego-depth", obs, visible).tolist() == [False, True, True]
-    with pytest.raises(ValueError, match="protocol"):
-        ready_for_command("oracle", obs, visible)
+    assert ready_for_command("relative-depth", obs, visible).tolist() == [False, True, False]
+    for mode in ("depth", "ego-depth", "oracle"):
+        with pytest.raises(ValueError, match="protocol"):
+            ready_for_command(mode, obs, visible)
 
 
 def test_first_shot_uses_physical_key_after_preparation_and_first_contact():

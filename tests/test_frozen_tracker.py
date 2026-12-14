@@ -4,7 +4,7 @@ import copy
 import pytest
 
 from shoumen import evaluate_skills as skills
-from shoumen.learning.imitation import VIDEO_V1, imitation_identity, verify_imitation_identity
+from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1, imitation_identity, verify_imitation_identity
 
 
 def checkpoint():
@@ -48,3 +48,25 @@ def test_future_runtime_does_not_inherit_compatibility(monkeypatch):
     monkeypatch.setattr(skills, "imitation_identity", lambda mode: future)
     with pytest.raises(ValueError, match="fingerprints differ"):
         skills._frozen_identity(checkpoint(), "future")
+
+
+def test_keeper_never_inherits_video_controller_compatibility(monkeypatch):
+    keeper = dict(imitation_identity(VIDEO_V1), imitation_mode=KEEPER_V1, imitation_reference_sha256="e" * 64)
+    monkeypatch.setattr(skills, "imitation_identity", lambda mode: keeper)
+    old = dict(checkpoint(), imitation_mode=KEEPER_V1, imitation_reference_sha256="e" * 64)
+    with pytest.raises(ValueError, match="fingerprints differ"):
+        skills._frozen_identity(old, "keeper")
+    with pytest.raises(ValueError, match="requires the grip_v2"):
+        skills._frozen_identity(dict(keeper, reward_profile="grip_v1"), "keeper")
+
+
+@pytest.mark.parametrize("profile", ["grip_v1", "grip_v2"])
+def test_non_grip_diagnostic_rejects_grip_checkpoints(monkeypatch, tmp_path, profile):
+    from scripts import diagnose_reference
+
+    (tmp_path / "sidestep.pt").touch()
+    monkeypatch.setattr(diagnose_reference, "load_policy", lambda *_: (None, {"reward_profile": profile}))
+    with pytest.raises(ValueError, match="shoumen.evaluate_skills"):
+        diagnose_reference.evaluate_skill(
+            1, seed=0, trials=1, urdf=None, randomize=False, pilot=tmp_path, development=tmp_path,
+        )

@@ -13,7 +13,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from shoumen.learning.imitation import IMITATION_MODES, LEGACY
+from shoumen.learning.imitation import LEGACY, VIDEO_V1
 from shoumen.learning.motion import JUMP
 from shoumen.sim.gym_env import GymSkillEnv
 from shoumen.sim.low_level import ACTIVE_STEPS, action_scale
@@ -124,7 +124,7 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", choices=tuple(CANDIDATES), action="append")
     parser.add_argument("--nominal", action="store_true")
-    parser.add_argument("--imitation-mode", choices=IMITATION_MODES, default=LEGACY)
+    parser.add_argument("--imitation-mode", choices=(LEGACY, VIDEO_V1), default=LEGACY)
     parser.add_argument("--extra-seeds", action="store_true", help="Use the other two development seeds")
     parser.add_argument("--recovery-frames", type=int, default=RECOVERY_FRAMES)
     args = parser.parse_args()

@@ -2,7 +2,7 @@
 
 import math
 
-from shoumen.learning.imitation import VIDEO_V1, imitation_mode_from
+from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1, imitation_mode_from
 
 
 TOLERANCE_M = 0.10
@@ -17,6 +17,15 @@ _VIDEO_INTERCEPTION_EVENTS = {
 
 def _interception_windows(mode):
     windows = {}
+    if mode == KEEPER_V1:
+        from shoumen.learning.bezier_reward import KEY_STEPS
+        from shoumen.learning.motion import SKILL_NAMES
+
+        for skill, step in enumerate(KEY_STEPS[1:], start=1):
+            windows[SKILL_NAMES[skill]] = {
+                "event": "keeper_intercept", "event_phase": step / SKILL_STEPS,
+                "step": step, "window_end_phase": step / SKILL_STEPS,
+            }
     if mode == VIDEO_V1:
         for skill, (event, phase) in _VIDEO_INTERCEPTION_EVENTS.items():
             step = min(range(1, SKILL_STEPS + 1), key=lambda index: abs(index / SKILL_STEPS - phase))

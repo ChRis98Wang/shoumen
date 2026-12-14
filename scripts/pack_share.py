@@ -98,8 +98,13 @@ def read_pt(path):
 
 
 def add_trio(files, directory, profile, migration=None):
+    from shoumen.learning.imitation import KEEPER_V1, saved_imitation_identity, verify_imitation_identity
+
     group = server.checkpoint_files(directory)
     manifest = server.read_json(directory / "manifest.json", "trio")
+    identity = saved_imitation_identity(manifest)
+    if identity.get("imitation_mode") == KEEPER_V1 and profile != "grip_v2":
+        raise ValueError("keeper_v1 requires a grip_v2 checkpoint")
     u = manifest["updates"]
     if manifest["reward_profile"] != profile or not manifest["all_skills_at_update"]:
         raise ValueError(f"Expected a single {profile} update at {directory}")
@@ -109,6 +114,7 @@ def add_trio(files, directory, profile, migration=None):
     for name in server.SKILLS:
         payload = read_pt(group[f"{server.CHECKPOINT_DIR}/{name}.pt"])
         meta = payload["infos"]
+        verify_imitation_identity(meta, identity, directory / f"{name}.pt")
         if (meta["reward_profile"] != profile or meta["updates"] != u or meta["obs_dim"] != 438
                 or any(meta[k] != manifest["skills"][name][k] for k in ("seed", "sample_steps", "updates"))):
             raise ValueError(f"Inconsistent {name} snapshot")
@@ -129,15 +135,28 @@ def add_trio(files, directory, profile, migration=None):
 
 def add_snapshot(files, low, frozen, parent, planner, calibration):
     """Check original links first. Rebind hashes only after relocating the exact same tensors."""
+    from shoumen.learning.imitation import saved_imitation_identity, verify_imitation_identity
+
     high = read_pt(planner)
     ident = high["identity"]
-    if high["format"] != "shoumen-planner-ppo-v1" or ident["vision_mode"] != "ego-depth":
-        raise ValueError("Expected an ego-depth PPO checkpoint")
+    if (high["format"] != "shoumen-planner-ppo-v1" or ident["vision_mode"] != "relative-depth"
+            or ident.get("planner_reward") != "catch_v2" or ident.get("legacy_baseline") is not False):
+        raise ValueError("Expected a relative-depth catch_v2 PPO checkpoint")
+    predictor = server.required_file(planner.with_name("predictor.pt")).read_bytes()
+    if digest(predictor) != ident.get("predictor_sha256"):
+        raise ValueError("Planner predictor differs")
+    files["incoming/planner/predictor.pt"] = predictor
     camera = server.required_file(calibration).read_bytes()
     if ident["calibration_sha256"] != digest(camera):
         raise ValueError("Planner calibration differs")
     files[server.CALIBRATION_PATH] = camera
     old = server.read_json(low / "manifest.json", "trio")
+    settings = low.parent.parent / "run.json"
+    run = server.read_json(settings, "low-level training settings")
+    verify_imitation_identity(run, saved_imitation_identity(old), settings)
+    keeper = server.keeper_payload(ROOT, old)
+    if keeper is not None:
+        files[server.KEEPER_PATH] = keeper
     original = old["reward_migration"]
     for name in server.SKILLS:
         file = name + ".pt"
@@ -147,12 +166,13 @@ def add_snapshot(files, low, frozen, parent, planner, calibration):
             raise ValueError(f"Migration parent differs: {name}")
     if digest(server.required_file(parent / "manifest.json").read_bytes()) != original["manifest_sha256"]:
         raise ValueError("Migration manifest differs")
-    fdir = add_trio(files, frozen, "grip_v1")
     pdir = add_trio(files, parent, "grip_v1")
     migration = dict(original, source=pdir, manifest_sha256=digest(files[pdir + "/manifest.json"]),
                      checkpoint_sha256={n+".pt": digest(files[f"{pdir}/{n}.pt"]) for n in server.SKILLS})
-    add_trio(files, low, "grip_v2", migration)
-    run = server.read_json(low.parent.parent / "run.json", "low-level training settings")
+    low_dir = add_trio(files, low, "grip_v2", migration)
+    # A Planner frozen on the very same trio must use its relocated PT hashes.
+    # Do not substitute an arbitrary new low-level milestone for a frozen one.
+    fdir = low_dir if frozen.samefile(low) else add_trio(files, frozen, "grip_v1")
     if run.get("reward_migration") != original or run["reward_profile_sha256"] != old["reward_profile_sha256"]:
         raise ValueError("Run configuration is not the source of this snapshot")
     run.update(urdf=ASSET, resume_from=pdir, reward_migration=migration)

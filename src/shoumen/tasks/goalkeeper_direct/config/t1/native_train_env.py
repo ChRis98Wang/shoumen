@@ -12,7 +12,7 @@ from isaaclab.envs import DirectRLEnv
 from isaaclab_newton.physics import NewtonCfg, XPBDSolverCfg
 from isaaclab_physx.physics import PhysxCfg
 
-from shoumen.learning.imitation import LEGACY
+from shoumen.learning.imitation import KEEPER_V1, LEGACY
 from shoumen.learning.reward_profiles import GRIP_PROFILES, GRIP_V2, PAPER_V1, policy_observation_dim
 from shoumen.sim.gpu_physics import T1GPUStep
 from shoumen.sim.gpu_task import T1GPUEnv
@@ -33,6 +33,8 @@ class GoalkeeperNativeEnv(DirectRLEnv):
             cfg_type = load_env_creator(env_cfg_entry_point) if env_cfg_entry_point else self.default_cfg_type
             cfg = cfg_type()
         cfg = cfg.copy()
+        if cfg.imitation_mode == KEEPER_V1 and cfg.reward_profile != GRIP_V2:
+            raise ValueError("keeper_v1 requires grip_v2")
         if cfg.sim.dt != 1 / PHYSICS_HZ or cfg.episode_length_s != self.episode_seconds:
             raise ValueError(f"Expected 1 kHz T1 physics and a {self.episode_seconds:g} s episode")
         cfg.urdf = Path(cfg.urdf).expanduser().resolve(strict=True)
@@ -60,11 +62,12 @@ class GoalkeeperNativeEnv(DirectRLEnv):
         args = dict(skills=self.cfg.skills or (self.cfg.skill,), seed=self.cfg.seed, randomize=self.cfg.randomize,
                     device=self.device, physics=self.body, imitation_mode=self.cfg.imitation_mode)
         if self.cfg.reward_profile in GRIP_PROFILES:
-            from shoumen.sim.grip_task import T1GripGPUEnv
-            from shoumen.sim.grip_v2 import PreparedGripEnv
+            from shoumen.sim.keeper_grip import make_grip_env
 
-            task = PreparedGripEnv if self.cfg.reward_profile == GRIP_V2 else T1GripGPUEnv
-            self.core = task(self.num_envs, sample_gap_commands=self.cfg.sample_gap_commands, **args)
+            self.core = make_grip_env(
+                self.num_envs, prepared=self.cfg.reward_profile == GRIP_V2,
+                sample_gap_commands=self.cfg.sample_gap_commands, **args,
+            )
         else:
             self.core = T1GPUEnv(self.num_envs, **args)
 

@@ -5,8 +5,7 @@ import torch
 from shoumen.learning.bezier_reward import BezierReward
 from shoumen.learning.grip_v2 import GripRewardV2, score_window
 from shoumen.sim.gpu_physics import T1GPUFeedback, T1GPUStep
-from shoumen.sim.grip_task import T1GripGPUEnv
-from shoumen.sim.grip_v2 import PreparedGripEnv
+from shoumen.sim.keeper_grip import grip_controller_mode, make_grip_env
 from shoumen.sim.low_level import LowLevelEnv, _ControlWindow
 
 
@@ -51,17 +50,18 @@ class GripSkillEnv:
 
     def __init__(self, skill, *, seed, randomize, urdf, imitation_mode, sample_gap_commands=True, prepared=False):
         self.prepared = prepared
-        self.core = LowLevelEnv(skill, seed, randomize, urdf, imitation_mode=imitation_mode)
+        self.imitation_mode = imitation_mode
+        controller = grip_controller_mode(imitation_mode, prepared=prepared)
+        self.core = LowLevelEnv(skill, seed, randomize, urdf, imitation_mode=controller)
         self._sample_gap_commands = sample_gap_commands
         self._seed = seed
 
     def __enter__(self):
         with self.core:
             self.physics = _ScalarPhysics(self.core)
-            task = PreparedGripEnv if self.prepared else T1GripGPUEnv
-            self.task = task(
+            self.task = make_grip_env(
                 1, skills=(self.core.skill,), seed=self._seed, randomize=self.core.randomize, device="cpu",
-                physics=self.physics, imitation_mode=self.core.imitation_mode,
+                physics=self.physics, imitation_mode=self.imitation_mode, prepared=self.prepared,
                 sample_gap_commands=self._sample_gap_commands,
             )
             self._reward = (GripRewardV2 if self.prepared else BezierReward)(1, "cpu")
