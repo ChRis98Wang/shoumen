@@ -101,3 +101,15 @@ for planner_id in (PLANNER_TASK_ID, RELATIVE_PLANNER_TASK_ID):
             "shoumen_ppo_cfg_entry_point": f"{__name__}.agents.shoumen_ppo_cfg:PpoConfig",
         },
     )
+
+# Separate simulation-only registration. The two original IDs stay sensor-only.
+PAPER_PLANNER_TASK_ID = "Shoumen-Goalkeeper-PrivilegedBall-T1-Newton-Direct-v0"
+gym.register(
+    id=PAPER_PLANNER_TASK_ID,
+    entry_point=f"{__name__}.paper_planner_env:PaperPlannerEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.paper_planner_env:PaperPlannerEnvCfg",
+        "shoumen_ppo_cfg_entry_point": f"{__name__}.agents.shoumen_ppo_cfg:PpoConfig",
+    },
+)

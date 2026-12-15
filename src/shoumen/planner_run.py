@@ -22,7 +22,9 @@ import torch
 from shoumen.learning.motion import SKILL_NAMES
 from shoumen.learning.front_pair import GAP_MIN_M, GAP_MAX_M
 from shoumen.learning.rewards import PlannerRewardConfig
-from shoumen.learning.shot_reward import CATCH_V2, catch_identity
+from shoumen.learning.grip_v2 import GRIP
+from shoumen.learning.shot_reward import catch_identity
+from shoumen.planner_modes import PLANNER_REWARDS, PRIVILEGED_BALL, RELATIVE_DEPTH, PAPER_REWARD
 from shoumen.learning.planner import (
     ACTION_DIM, CONTINUOUS_ACTION_DIM, CONTROL_HZ, CONTROLS_PER_STEP, OBS_DIM, PLANNER_HZ, SKILLS,
     UpdateVerification, collect_rollout, make_policy, policy_observation, update_policy,
@@ -37,23 +39,33 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def planner_task(mode):
-    if mode != "relative-depth":
-        raise ValueError("Planner vision_mode must be relative-depth")
-    from shoumen.tasks.goalkeeper_direct.config.t1 import RELATIVE_PLANNER_TASK_ID
+    from shoumen.tasks.goalkeeper_direct.config.t1 import PAPER_PLANNER_TASK_ID, RELATIVE_PLANNER_TASK_ID
+
+    if mode == PRIVILEGED_BALL:
+        return PAPER_PLANNER_TASK_ID
+    if mode != RELATIVE_DEPTH:
+        raise ValueError(f"Invalid Planner vision_mode {mode!r}")
     return RELATIVE_PLANNER_TASK_ID
 
 
 def _check_protocol(mode, reward, legacy):
     planner_task(mode)
-    if reward != CATCH_V2:
-        raise ValueError("planner_reward must be catch_v2")
-    if legacy:
-        raise ValueError("The relative-depth Planner requires grip skills without legacy_baseline")
+    if reward != PLANNER_REWARDS[mode]:
+        raise ValueError(f"{mode} planner_reward must be {PLANNER_REWARDS[mode]}")
+    if legacy is not False:
+        raise ValueError("The Planner requires grip skills without legacy_baseline")
 
 
-def _require_relative(env):
+def _require_environment(env):
     cfg = env.cfg
     _check_protocol(cfg.vision_mode, getattr(cfg, "planner_reward", None), cfg.allow_legacy_skills)
+    if cfg.vision_mode == PRIVILEGED_BALL:
+        if (env._track is not None or env._camera is not None or getattr(cfg, "predictor_path", None)
+                or cfg.calibration or env.catching or not env.gap_conditioned
+                or (cfg.paper_reward_per_control_scale, cfg.retention_bonus, cfg.goal_penalty, cfg.fall_penalty)
+                != (1.0, 0.0, 0.0, 0.0)):
+            raise ValueError("Expected the camera-free paper Planner with frozen Grip skills")
+        return
     if not isinstance(getattr(env, "_track", None), RelativeTrack):
         raise ValueError("The relative-depth Planner requires an active RelativeTrack predictor")
     predictor_for_launch(getattr(cfg, "predictor_path", None), None)
@@ -88,11 +100,10 @@ def _store_predictor(path, cfg, expected_sha):
     Path(temp.name).replace(path)
 
 
-def _environment_identity(env) -> dict:
+def _relative_identity(env) -> dict:
     from shoumen.perception.ego_depth import EGO
     from shoumen.perception.ego_fusion import FORECAST_STEPS, fusion_layout
 
-    _require_relative(env)
     if sha256(Path(env.cfg.predictor_path).read_bytes()).hexdigest() != env._track.sha256:
         raise ValueError("Frozen predictor changed after initialization")
     with Path(env.cfg.calibration).open("rb") as stream:
@@ -115,9 +126,31 @@ def _environment_identity(env) -> dict:
                                             else "relative-depth-cnn-proprio-gru-v3"),
                       cnn_input=[1, *encoder.input_hw], cnn_feature_map=[16, *encoder.output_hw],
                       cnn_threshold=env._track.detector.threshold, cnn_frozen=True)
-    vision.update(catch_identity())
+    return vision | catch_identity() | {"calibration_sha256": calibration_hash}
+
+
+def _paper_identity():
+    root = Path(__file__).parent
+    tasks = root / "tasks/goalkeeper_direct/config/t1"
+    digest = sha256()
+    for path in (root / "learning/rewards.py", root / "learning/observations.py",
+                 root / "learning/front_pair.py", root / "learning/planner.py",
+                 tasks / "planner_env.py", tasks / "planner_pitch.py", tasks / "paper_planner_env.py"):
+        digest.update(path.read_bytes())
     return {
-        "task": planner_task(env.cfg.vision_mode), "vision_mode": env.cfg.vision_mode, "calibration_sha256": calibration_hash,
+        "planner_reward": PAPER_REWARD, "paper_sha256": digest.hexdigest(),
+        "observation_protocol": "sim-initial-frame-xyz-6x30hz-v1",
+        "action_protocol": "single-grip-midpoint-gap-v1", "simulation_only": True,
+        "calibration_sha256": None, "preparation_steps": GRIP.preparation_steps,
+        "ball_history_hz": CONTROL_HZ, "ball_history_length": 6,
+    }
+
+
+def _environment_identity(env) -> dict:
+    _require_environment(env)
+    vision = _paper_identity() if env.cfg.vision_mode == PRIVILEGED_BALL else _relative_identity(env)
+    return {
+        "task": planner_task(env.cfg.vision_mode), "vision_mode": env.cfg.vision_mode,
         "low_level_sha256": {name: info["sha256"] for name, info in env.low_level_metadata.items()},
         "legacy_baseline": env.cfg.allow_legacy_skills,
         "obs_dim": OBS_DIM, "action_dim": ACTION_DIM, "continuous_action_dim": CONTINUOUS_ACTION_DIM,
@@ -141,7 +174,11 @@ def _load_checkpoint(path):
     if not isinstance(identity, dict):
         raise ValueError("Planner checkpoint is missing its identity")
     _check_protocol(identity.get("vision_mode"), identity.get("planner_reward"), identity.get("legacy_baseline"))
-    if not identity.get("predictor_sha256"):
+    if identity["vision_mode"] == PRIVILEGED_BALL:
+        _verify_identity(identity, _paper_identity() | {"task": planner_task(PRIVILEGED_BALL)})
+        if "predictor_sha256" in identity:
+            raise ValueError("A privileged-ball checkpoint cannot contain a predictor")
+    elif not identity.get("predictor_sha256") or identity.get("simulation_only"):
         raise ValueError("Planner checkpoint is missing its frozen predictor identity")
     return checkpoint
 
@@ -156,7 +193,7 @@ def frozen_directory_for_launch(explicit, checkpoint):
 
 
 def _verify_identity(saved, requested):
-    if saved.get("planner_reward") != CATCH_V2 or requested.get("planner_reward") != CATCH_V2:
+    if saved.get("planner_reward") != requested.get("planner_reward"):
         raise ValueError("Planner checkpoint configuration differs: planner_reward")
     differences = [f"{key} (checkpoint {saved.get(key)!r}, requested {value!r})"
                    for key, value in requested.items() if saved.get(key) != value]
@@ -164,16 +201,20 @@ def _verify_identity(saved, requested):
         raise ValueError("Planner checkpoint configuration differs: " + ", ".join(differences))
 
 
-def launch_reward(requested, checkpoint):
-    if requested not in (None, CATCH_V2):
-        raise ValueError("planner_reward must be catch_v2")
-    if checkpoint is not None:
-        _load_checkpoint(checkpoint)
-    return CATCH_V2
+def launch_reward(requested, checkpoint, *, mode=RELATIVE_DEPTH):
+    planner_task(mode)
+    reward = PLANNER_REWARDS[mode]
+    if requested not in (None, reward):
+        raise ValueError(f"planner_reward must be {reward}")
+    if checkpoint is not None and _load_checkpoint(checkpoint)["identity"]["vision_mode"] != mode:
+        raise ValueError("Planner checkpoint configuration differs: vision_mode")
+    return reward
 
 
 def make_env_policy(env, allowed_skills):
-    _require_relative(env)
+    _require_environment(env)
+    # This mask only tests column 158 and STAND. For paper the flag is the
+    # newest global sample, for relative-depth it is the GRU forecast gate.
     return make_policy(allowed_skills, ego_depth=True).to(env.device)
 
 
@@ -198,7 +239,7 @@ def _versions() -> dict:
     return versions
 
 
-def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command):
+def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command, usd_cache=None):
     output = path.parent
     launches = json.loads(path.read_text())["launches"] if path.is_file() else []
     launch_dir = output / "launches" / uuid4().hex
@@ -224,6 +265,8 @@ def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command
         "low_level_directory": str(env.low_level_directory), "low_level": env.low_level_metadata,
         "environment_config": json.loads(json.dumps(env.cfg.to_dict(), default=str), parse_constant=str),
     })
+    if usd_cache is not None:
+        launches[-1]["usd_cache"] = {"directory": str(usd_cache), "asset_hash": (usd_cache / ".asset_hash").read_text().strip()}
     record = {"format": CHECKPOINT_FORMAT, "run_id": run_id, "training": identity, "launches": launches}
     with NamedTemporaryFile(dir=output, mode="w", encoding="utf-8", prefix=".run-", delete=False) as file:
         temporary = Path(file.name)
@@ -274,7 +317,7 @@ def _reconcile_metrics(path, checkpoint):
 
 
 def train(env, app, args, command):
-    _require_relative(env)
+    _require_environment(env)
     with _lock_output(args.out_dir):
         _train(env, app, args, command)
 
@@ -332,11 +375,16 @@ def _train(env, app, args, command):
 
     # Checkpointed PPO state is exact. The simulator starts fresh episodes on resume.
     launch_seed = (args.seed + updates) % (2 ** 31)
-    _store_predictor(args.out_dir / "predictor.pt", env.cfg, identity["predictor_sha256"])
-    predictor = env._track.predictor
-    before_predictor = [p.detach().clone() for p in predictor.parameters()]
-    before_buffers = [v.detach().clone() for v in predictor.buffers()]
-    _record_launch(run_path, run_id, identity, args.resume, env, launch_seed, command)
+    predictor_path = args.out_dir / "predictor.pt"
+    predictor = None
+    if env.cfg.vision_mode == RELATIVE_DEPTH:
+        _store_predictor(predictor_path, env.cfg, identity["predictor_sha256"])
+        predictor = env._track.predictor
+        before_predictor = [p.detach().clone() for p in predictor.parameters()]
+        before_buffers = [v.detach().clone() for v in predictor.buffers()]
+    elif predictor_path.exists():
+        raise ValueError("Choose a separate privileged-ball output directory without predictor.pt")
+    _record_launch(run_path, run_id, identity, args.resume, env, launch_seed, command, getattr(args, "usd_cache", None))
     def save(last_metric):
         _save_checkpoint(latest, {
             "format": CHECKPOINT_FORMAT, "run_id": run_id, "identity": identity,
@@ -373,16 +421,17 @@ def _train(env, app, args, command):
             stats = update_policy(policy, optimizer, rollout, config, generator)
             if verifier is not None:
                 diagnostics["first_update_verification"] = verifier.verify()
-                if any(p.grad is not None or not torch.equal(p, old)
-                       for p, old in zip(predictor.parameters(), before_predictor, strict=True)):
-                    raise RuntimeError("The frozen GRU changed during a Planner update")
-                if any(not torch.equal(v, old) for v, old in zip(predictor.buffers(), before_buffers, strict=True)):
-                    raise RuntimeError("Frozen predictor normalization buffers changed")
-                if env._track.cnn:
-                    if predictor.image_encoder.training or env._camera.detector.model is not predictor.image_encoder:
-                        raise RuntimeError("CNN must be frozen and active in the camera")
-                    diagnostics["first_update_verification"]["cnn_frozen_and_unchanged"] = True
-                diagnostics["first_update_verification"]["predictor_frozen_and_unchanged"] = True
+                if predictor is not None:
+                    if any(p.grad is not None or not torch.equal(p, old)
+                           for p, old in zip(predictor.parameters(), before_predictor, strict=True)):
+                        raise RuntimeError("The frozen GRU changed during a Planner update")
+                    if any(not torch.equal(v, old) for v, old in zip(predictor.buffers(), before_buffers, strict=True)):
+                        raise RuntimeError("Frozen predictor normalization buffers changed")
+                    if env._track.cnn:
+                        if predictor.image_encoder.training or env._camera.detector.model is not predictor.image_encoder:
+                            raise RuntimeError("CNN must be frozen and active in the camera")
+                        diagnostics["first_update_verification"]["cnn_frozen_and_unchanged"] = True
+                    diagnostics["first_update_verification"]["predictor_frozen_and_unchanged"] = True
                 verifier = None
             updates += 1
             samples = steps * env.num_envs
@@ -462,7 +511,7 @@ def _update_hud(labels, telemetry):
 @torch.inference_mode()
 def play(env, app, args):
     if getattr(args, "demo", False) or not getattr(args, "checkpoint", None):
-        raise ValueError("Play requires a trained relative-depth checkpoint")
+        raise ValueError("Play requires a trained Planner checkpoint")
     identity = _environment_identity(env)
     checkpoint = _load_checkpoint(args.checkpoint)
     if args.skills is not None:

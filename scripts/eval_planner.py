@@ -1,4 +1,4 @@
-"""Measure how the saved 10 Hz depth planner hands a shot to the 30 Hz controller.
+"""Measure how the saved 10 Hz planner hands a shot to the 30 Hz controller.
 
 One randomized shot per lane, scored up to its first terminal event. This
 diagnostic does not use an empty goal, so it does not estimate a save rate.
@@ -19,6 +19,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+
+from shoumen.planner_modes import PRIVILEGED_BALL, RELATIVE_DEPTH
+
 NAMES = ("stand", "sidestep", "dive", "jump")
 KEYS = np.array((0, 8, 9, 7), dtype=int)
 
@@ -120,8 +123,12 @@ def summarize(data, preparation=0):
             "scored",
             "invalid",
         )
+        gaps = [abs(r["key_gap_m"] - r["target_gap_m"]) for r in group if r["key_reached"]]
         return dict(
-            episodes=len(group), **{k: sum(r[k] for r in group) for k in metrics}
+            episodes=len(group),
+            key_gap_samples=len(gaps),
+            key_gap_mae_m=sum(gaps) / len(gaps) if gaps else None,
+            **{k: sum(r[k] for r in group) for k in metrics},
         )
 
     shots = [r for r in rows if r["skill"] != "stand"]
@@ -134,12 +141,33 @@ def summarize(data, preparation=0):
 
 
 def ready_for_command(mode, policy_input, detections=None):
-    """Only a current relative forecast and an uncommitted skill permit a command."""
-    if mode != "relative-depth":
+    """The last valid bit denotes a relative forecast or a current simulated ball position."""
+    if mode not in (RELATIVE_DEPTH, PRIVILEGED_BALL):
         raise ValueError(f"Unsupported handoff observation protocol {mode!r}")
     from shoumen.perception.relative_track import forecast_ready
 
     return forecast_ready(policy_input)
+
+
+def _configure_observation(cfg, identity, args, out):
+    """Use the saved observation protocol and return its low-level preparation time."""
+    cfg.vision_mode = identity["vision_mode"]
+    cfg.planner_reward = identity["planner_reward"]
+    if cfg.vision_mode == PRIVILEGED_BALL:
+        if args.predictor is not None or args.calibration is not None:
+            raise ValueError("privileged-ball uses simulator truth without --predictor or --calibration")
+        return identity["preparation_steps"]
+    if cfg.vision_mode != RELATIVE_DEPTH:
+        raise ValueError(f"Unsupported handoff observation protocol {cfg.vision_mode!r}")
+
+    from shoumen.planner_run import predictor_for_launch
+
+    calibration = args.calibration or ROOT / "runs/calibration/head_camera.json"
+    cfg.calibration = str(calibration.expanduser().resolve(strict=True))
+    path = predictor_for_launch(args.predictor, args.checkpoint)
+    shutil.copyfile(path, out / "predictor.pt")
+    cfg.predictor_path = str(out / "predictor.pt")
+    return identity["catch"]["preparation_steps"]
 
 
 def record(env, app, args, checkpoint):
@@ -225,18 +253,19 @@ def record(env, app, args, checkpoint):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--checkpoint", required=True, type=Path, help="Relative-depth catch_v2 Planner checkpoint"
+        "--checkpoint", required=True, type=Path, help="Relative-depth or privileged-ball Planner checkpoint"
     )
     parser.add_argument(
         "--low-level-dir", type=Path, help="Use the trio expected by this Planner"
     )
     parser.add_argument(
-        "--calibration", type=Path, default=ROOT / "runs/calibration/head_camera.json"
+        "--calibration", type=Path, help="Override the relative-depth head camera calibration"
     )
     parser.add_argument(
         "--num-envs", type=int, default=200, help="Number of one-shot worlds"
     )
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--usd-cache", type=Path, help="Preconverted Isaac Lab USD for privileged-ball CPU evaluation")
     parser.add_argument("--predictor", type=Path, help="Override the frozen relative-depth predictor path")
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument(
@@ -252,17 +281,18 @@ def main():
         )
     if not args.checkpoint.is_file():
         parser.error(f"--checkpoint file does not exist: {args.checkpoint}")
-    args.predictor = args.predictor or args.checkpoint.with_name("predictor.pt")
-    if not args.predictor.is_file():
-        parser.error(f"Missing --predictor file: {args.predictor}")
     command = list(sys.argv)
     sys.argv[:] = sys.argv[:1]
     import torch
-    from shoumen.kit_process import open_native_kit
+    from shoumen.planner_session import planner_session
 
     torch.set_num_threads(1)
-    if torch.device(args.device).type != "cuda" or not torch.cuda.is_available():
-        parser.error("CUDA is required")
+    if args.usd_cache is not None:
+        args.usd_cache = args.usd_cache.expanduser().resolve()
+        if args.device != "cpu" or not (args.usd_cache / ".asset_hash").is_file():
+            parser.error("Use --device cpu and an existing Isaac Lab --usd-cache directory")
+    elif torch.device(args.device).type != "cuda" or not torch.cuda.is_available():
+        parser.error("Use CUDA, or --device cpu --usd-cache for privileged-ball")
     destination = args.out_dir or ROOT / "runs/eval" / datetime.now().strftime(
         "planner_%Y%m%d_%H%M%S_%f"
     )
@@ -270,38 +300,32 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     snapshot = out / "planner.pt"
     shutil.copyfile(args.checkpoint, snapshot)
-    with open_native_kit(
-        args.device, True, num_envs=args.num_envs, physics="newton"
-    ) as app:
+    with planner_session(args.device, True, args.num_envs, args.usd_cache) as (app, cfg):
         import gymnasium as gym
-        from isaaclab.cli import load_external_tasks
         from isaaclab_tasks.utils import parse_env_cfg
 
-        load_external_tasks()
         from shoumen.planner_run import _load_checkpoint, frozen_directory_for_launch
-        from shoumen.planner_run import planner_task, predictor_for_launch
+        from shoumen.planner_run import planner_task
 
         checkpoint = _load_checkpoint(snapshot)
         identity = checkpoint["identity"]
         if args.seed == identity["seed"]:
             raise ValueError("Use a separate held-out seed")
         task_id = planner_task(identity["vision_mode"])
-        cfg = parse_env_cfg(task_id, device=args.device, num_envs=args.num_envs)
+        if cfg is None:
+            cfg = parse_env_cfg(task_id, device=args.device, num_envs=args.num_envs)
+        elif identity["vision_mode"] != PRIVILEGED_BALL:
+            raise ValueError("Cached USD evaluation is limited to privileged-ball")
         cfg.seed = args.seed
-        cfg.vision_mode = identity["vision_mode"]
-        cfg.planner_reward = identity["planner_reward"]
+        preparation = _configure_observation(cfg, identity, args, out)
         cfg.allow_legacy_skills = False
         cfg.randomize = True
         cfg.low_level_dir = frozen_directory_for_launch(args.low_level_dir, snapshot)
-        cfg.calibration = str(args.calibration.expanduser().resolve(strict=True))
-        path = predictor_for_launch(args.predictor, args.checkpoint)
-        shutil.copyfile(path, out / "predictor.pt")
-        cfg.predictor_path = str(out / "predictor.pt")
         env = gym.make(task_id, cfg=cfg).unwrapped
         try:
             with torch.no_grad():
                 data = record(env, app, args, checkpoint)
-            rows, stats = summarize(data, identity["catch"]["preparation_steps"])
+            rows, stats = summarize(data, preparation)
             mask = np.arange(len(data["end"]))[:, None] >= np.array(
                 [r["control_steps"] for r in rows]
             )
@@ -309,6 +333,8 @@ def main():
                 values[mask] = 0
             report = dict(
                 protocol=f"{identity['vision_mode']}-handoff-v1",
+                ball_source=("simulated position truth" if identity["vision_mode"] == PRIVILEGED_BALL
+                             else "relative-depth camera"),
                 command=command,
                 policy_sha256=sha(snapshot),
                 planner_update=checkpoint["updates"],

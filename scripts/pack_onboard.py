@@ -53,8 +53,10 @@ def _inference_pair(saved, track, actor):
 
 def pack(checkpoint, output):
     predictor = checkpoint.with_name("predictor.pt")
-    track = RelativeTrack(1, "cpu", predictor)
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if saved.get("identity", {}).get("simulation_only") or saved.get("identity", {}).get("vision_mode") == "privileged-ball":
+        raise ValueError("A privileged-ball Planner is simulation-only and cannot be exported")
+    track = RelativeTrack(1, "cpu", predictor)
     actor = _load_actor(saved, track, "cpu")
     if sha256(predictor.read_bytes()).hexdigest() != track.sha256:
         raise ValueError("Predictor changed during export")
