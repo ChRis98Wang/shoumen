@@ -8,7 +8,7 @@ from shoumen.planner_modes import PRIVILEGED_BALL
 
 
 @contextmanager
-def planner_session(device, headless, num_envs, usd_cache=None):
+def planner_session(device, headless, num_envs, usd_cache=None, *, task_id=None):
     if usd_cache is None:
         from shoumen.kit_process import open_native_kit
 
@@ -31,7 +31,7 @@ def planner_session(device, headless, num_envs, usd_cache=None):
         def is_running():
             return True
 
-    cfg = parse_env_cfg(planner_task(PRIVILEGED_BALL), device="cpu", num_envs=num_envs, use_fabric=False)
+    cfg = parse_env_cfg(task_id or planner_task(PRIVILEGED_BALL), device="cpu", num_envs=num_envs, use_fabric=False)
     with TemporaryDirectory(prefix="shoumen-usd-") as cache:
         shutil.copytree(usd_cache, cache, dirs_exist_ok=True)
         cfg.scene.robot.spawn.usd_dir = cache

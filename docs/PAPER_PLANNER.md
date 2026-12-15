@@ -21,7 +21,7 @@ bash scripts/train_paper_planner.sh train
 
 默认目录为 `runs/planner/paper_ball_grip_v2_u13910`，每 25 次更新和正常退出时保存 `latest.pt`。同时记录 `run.json` 与 `metrics.jsonl`。续训恢复策略、价值网络、Adam、采样生成器和计数，仿真从新回合开始。自定义启动时保持 `OUT`、`NUM_ENVS`、`LOW_LEVEL_DIR`、`SEED` 和 `DEVICE` 一致。用 `PPO_SAMPLES` 调整累计预算。CPU 检查使用本地已转换的 `.cache/isaaclab-newton-kit-t1-usd`，可用 `USD_CACHE` 指定缓存目录。
 
-评估从 `latest.pt` 读取协议，默认使用留出种子 482901。查看 `runs/eval/planner_*/report.json` 的技能、提交时机、关键窗足距绝对误差、触球和进球计数。逐球和逐控制步分别在 `shots.csv` 和 `controls.npz`。该诊断没有空门对照。正式扑救率按 [同批 200 球及空门射正分母](../README.md#冻结高层与-200-球消融) 计算。
+评估从 `latest.pt` 读取协议，默认使用留出种子 482901。查看 `runs/eval/planner_*/report.json` 的技能、提交时机、关键窗足距绝对误差、触球和进球计数。逐球和逐控制步分别在 `shots.csv` 和 `controls.npz`。该诊断没有空门对照。正式扑救率按 [同批 200 球及空门射正分母](INTERCEPT.md#合理比较) 计算。
 
 ## 原论文与 T1 的实现
 

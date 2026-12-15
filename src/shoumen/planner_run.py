@@ -239,7 +239,8 @@ def _versions() -> dict:
     return versions
 
 
-def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command, usd_cache=None):
+def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command, usd_cache=None,
+                   *, checkpoint_format=CHECKPOINT_FORMAT, entry_script='scripts/planner.py'):
     output = path.parent
     launches = json.loads(path.read_text())["launches"] if path.is_file() else []
     launch_dir = output / "launches" / uuid4().hex
@@ -253,7 +254,7 @@ def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command
         shutil.copyfile(env.cfg.calibration, launch_dir / "calibration.json")
     with ZipFile(launch_dir / "source.zip", "w", compression=ZIP_DEFLATED) as bundle:
         paths = sorted((ROOT / "src" / "shoumen").rglob("*.py"))
-        for source in (*paths, ROOT / "scripts/planner.py", ROOT / "pyproject.toml"):
+        for source in (*paths, ROOT / entry_script, ROOT / "pyproject.toml"):
             bundle.write(source, source.relative_to(ROOT))
     launches.append({
         "utc": datetime.now(timezone.utc).isoformat(), "command": shlex.join(command),
@@ -267,7 +268,7 @@ def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command
     })
     if usd_cache is not None:
         launches[-1]["usd_cache"] = {"directory": str(usd_cache), "asset_hash": (usd_cache / ".asset_hash").read_text().strip()}
-    record = {"format": CHECKPOINT_FORMAT, "run_id": run_id, "training": identity, "launches": launches}
+    record = {"format": checkpoint_format, "run_id": run_id, "training": identity, "launches": launches}
     with NamedTemporaryFile(dir=output, mode="w", encoding="utf-8", prefix=".run-", delete=False) as file:
         temporary = Path(file.name)
         try:

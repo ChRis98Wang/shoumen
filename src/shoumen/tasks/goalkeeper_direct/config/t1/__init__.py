@@ -1,6 +1,7 @@
 """Register Primebot T1 training, playback, and inspection tasks."""
 
 import gymnasium as gym
+from shoumen.planner_modes import INTERCEPT_TASK_ID
 
 
 PHYSX_TASK_IDS = {}
@@ -110,6 +111,16 @@ gym.register(
     disable_env_checker=True,
     kwargs={
         "env_cfg_entry_point": f"{__name__}.paper_planner_env:PaperPlannerEnvCfg",
+        "shoumen_ppo_cfg_entry_point": f"{__name__}.agents.shoumen_ppo_cfg:PpoConfig",
+    },
+)
+
+gym.register(
+    id=INTERCEPT_TASK_ID,
+    entry_point=f"{__name__}.intercept_env:InterceptEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.intercept_env:InterceptEnvCfg",
         "shoumen_ppo_cfg_entry_point": f"{__name__}.agents.shoumen_ppo_cfg:PpoConfig",
     },
 )

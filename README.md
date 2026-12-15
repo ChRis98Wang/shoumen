@@ -14,3 +14,10 @@
 
 - [机载 ToF、IMU、编码器接入和推理包导出](docs/ONBOARD.md)
 - [Grip V2 动作参考导入、校验和续训](docs/KEEPER.md)
+
+## Intercept V2 实验分支
+
+- [启动特权 Teacher、续训和同批 200 球评估](docs/INTERCEPT.md)
+- [独立足距与落地恢复残差](docs/GRIP_RESIDUAL.md)
+- [只用本机相对观测的学生蒸馏](docs/INTERCEPT_STUDENT.md)
+- [复现六帧球位论文基线](docs/PAPER_PLANNER.md)
