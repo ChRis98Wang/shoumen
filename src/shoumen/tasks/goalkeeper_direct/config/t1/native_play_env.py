@@ -10,6 +10,7 @@ from isaaclab.utils.configclass import configclass
 from shoumen.learning.imitation import KEEPER_V1
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP
 from shoumen.learning.reward_profiles import FIFTY_HZ
+from shoumen.sim.grip_v2 import RETURN_HOLD_STEPS, RETURN_RAMP_STEPS
 from shoumen.sim.low_level import ACTIVE_STEPS, CONTROL_HZ
 
 from . import NEWTON_PLAY_TASK_ID
@@ -18,7 +19,7 @@ from .native_train_env import GoalkeeperNewtonEnv
 
 
 PLAY_SKILLS = (SIDESTEP, DIVE, JUMP)
-RECOVERY_STEPS = CONTROL_HZ
+RECOVERY_STEPS = RETURN_HOLD_STEPS + RETURN_RAMP_STEPS + CONTROL_HZ
 
 
 @configclass

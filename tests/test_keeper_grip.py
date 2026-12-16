@@ -11,7 +11,7 @@ from shoumen.learning.bezier_reward import ACTION_STEPS, KEY_STEPS
 from shoumen.learning.front_pair import GAP_MAX_M, GAP_MIN_M
 from shoumen.learning.grip_v2 import GRIP, GripRewardV2, score_window
 from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1
-from shoumen.learning.motion import JUMP, STAND
+from shoumen.learning.motion import DIVE, JUMP, STAND
 from shoumen.sim.grip_task import T1GripGPUEnv
 from shoumen.sim.grip_v2 import PreparedGripEnv
 from shoumen.sim.keeper_grip import make_grip_env
@@ -38,7 +38,7 @@ def _make(mode, *, prepared=True):
     )
 
 
-def test_keeper_keeps_action_scale_and_curves_without_loading_video(poses, monkeypatch):
+def test_keeper_changes_only_dive_height_without_loading_video(poses, monkeypatch):
     with pytest.raises(ValueError, match="prepared 50 Hz"):
         _make(KEEPER_V1, prepared=False)
     assert type(_make(VIDEO_V1, prepared=False)) is T1GripGPUEnv
@@ -58,7 +58,11 @@ def test_keeper_keeps_action_scale_and_curves_without_loading_video(poses, monke
     assert not env._pose_table.requires_grad
     torch.testing.assert_close(env.reset(seed=31), old.reset(seed=31))
     torch.testing.assert_close(env._action_scale, old._action_scale)
-    torch.testing.assert_close(env._points, old._points)
+    dive = env.skill_ids == DIVE
+    torch.testing.assert_close(env._points[~dive], old._points[~dive])
+    torch.testing.assert_close(env._points[dive, :, :2], old._points[dive, :, :2])
+    torch.testing.assert_close(env._points[dive][:, [0, -1]], old._points[dive][:, [0, -1]])
+    assert not torch.equal(env._points[dive, 1:-1, 2], old._points[dive, 1:-1, 2])
     env._gap_command[:] = torch.tensor([GAP_MIN_M, GAP_MAX_M] * 2)
     obs = env._observation()
     assert obs.shape == (4, 438)
@@ -80,8 +84,11 @@ def test_keeper_active_frames_and_standing_boundaries(side, poses):
         ref = ref.expand(4, -1)
         control = env.begin_control(torch.zeros(4, 12, requires_grad=True))
         window = env.physics.step(control.filtered, control.substeps)
-        # Supply exact pose feedback at each completed window and pin the toes
-        # to the requested midpoint. The actor still sees only its regular input.
+        # At interception the front legs can deviate from the recorded pose to
+        # serve the command. The other joints and body must still match the prior.
+        q = ref[:, :12].clone()
+        at_key = torch.tensor(KEY_STEPS)[env.skill_ids] == age
+        q[at_key, :6] += .2
         base = env._initial.base_pose.clone()
         base[:, 2] += ref[:, 12]
         center = torch.bmm(env._weights[min(age, ACTION_STEPS), :1].expand(4, -1, -1), env._points)
@@ -89,7 +96,7 @@ def test_keeper_active_frames_and_standing_boundaries(side, poses):
         if active:
             feet = feet - feet.mean(1, keepdim=True) + center
         feedback = window.feedback._replace(
-            q=ref[:, :12], rpy=env._initial.rpy + ref[:, 13:], base_pose=base,
+            q=q, rpy=env._initial.rpy + ref[:, 13:], base_pose=base,
             toe_positions=feet @ env.physics.axes.transpose(1, 2) + env.physics.origin[:, None],
         )
         window = window._replace(feedback=feedback, collision=torch.zeros(4, dtype=torch.bool))

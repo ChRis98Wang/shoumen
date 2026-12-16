@@ -134,6 +134,8 @@ def compare(base, alternate, *, checkpoint_mode=None):
     a, source_a = metadata(base)
     b, source_b = metadata(alternate)
     ca, cb = a["config"], b["config"]
+    if ca.get("baseline_curves") != cb.get("baseline_curves"):
+        raise ValueError("Evaluation command curves differ")
     if ca.get("tracker_dr") != cb.get("tracker_dr"):
         raise ValueError("Different Tracker DR presets cannot be labelled as repeats or checkpoint pairs")
     nominal = not cb["randomize"] and not cb["suppress_pulse"]

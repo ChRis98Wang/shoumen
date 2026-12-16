@@ -35,6 +35,8 @@ def arguments():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--nominal", action="store_true", help="Disable dynamics and sensor randomization")
     mode.add_argument("--no-pulse", action="store_true", help="Keep randomization except the 50 ms external wrench")
+    parser.add_argument("--baseline-curves", action="store_true",
+                        help="Use the original branch 50 target curves to compare the same physical commands")
     parser.add_argument("--out-dir", type=Path, help="Use a new directory outside the training run")
     parser.add_argument("--save-traces", action="store_true", help="Keep per-control motion and recovery feedback (.npz)")
     parser.add_argument("--diagnostic-trials-per-side", type=int, default=0, metavar="N",
@@ -73,7 +75,7 @@ def main():
     import torch
     from evaluate_milestone import asset_identity, milestone_hashes, validate_milestone, publish
     from shoumen.eval_metrics import CRITERIA, score_batch, summarize_all
-    from shoumen.eval_native import collect, inputs_hash, trial_plan, validate_trace
+    from shoumen.eval_native import collect, inputs_hash, set_evaluation_curves, trial_plan, validate_trace
     from shoumen.eval_report import EvaluationOutput, NATIVE_PROTOCOL, source_snapshot
     from shoumen.evaluate_skills import SKILL_IDS
     from shoumen.timing import EPISODE_STEPS
@@ -88,6 +90,8 @@ def main():
         raise ValueError("This is a native Newton CUDA evaluation. A working GPU is required.")
     if args.resume:
         record = json.loads((args.out_dir / "config.json").read_text())
+        if not args.baseline_curves:
+            args.baseline_curves = record.get("baseline_curves", False)
         if args.tracker_dr is None and not args.nominal and not args.no_pulse and record.get("tracker_dr"):
             args.tracker_dr = record["tracker_dr"]
         if "--checkpoint-dir" not in sys.argv and not any(s.startswith("--checkpoint-dir=") for s in sys.argv):
@@ -118,7 +122,7 @@ def main():
     protocol = dict(
         version=NATIVE_PROTOCOL, checkpoint_dir=str(directory), update=update, weights=hashes,
         checkpoint_metadata=meta, urdf=str(args.urdf), asset=asset, batch_plan=plan,
-        seed=args.seed, trials_per_side=args.trials_per_side, num_envs=args.num_envs,
+        seed=args.seed, trials_per_side=args.trials_per_side, num_envs=args.num_envs, baseline_curves=args.baseline_curves,
         randomize=not args.nominal, suppress_pulse=args.no_pulse, save_traces=args.save_traces,
         device=args.device, gpu=torch.cuda.get_device_name(args.device), physics="Newton XPBD",
         episode_steps=EPISODE_STEPS, **clock_identity(),
@@ -143,6 +147,7 @@ def main():
                                      imitation_mode=manifest["imitation_mode"], reward_profile=profile,
                                      tracker_dr=args.tracker_dr) as env:
             actors = [actor.to(args.device).requires_grad_(False) for actor in actors]
+            set_evaluation_curves(env.core, args.baseline_curves)
             output.runtime(env)
             for spec in plan[len(batches):]:
                 tag = f"Batch {spec['index']+1}/{len(plan)}"

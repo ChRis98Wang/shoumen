@@ -65,6 +65,7 @@ class T1GripGPUEnv(T1GPUEnv):
             initial_gap_m=self._initial_gap, toe_xyz_m=self._actual_feet,
             heading_rad=measured.rpy[:, 2] - self._initial.rpy[:, 2],
             tracking_error_m=info["tracking_error_m"], active=info["stage"] == ACTIVE, valid=~terminated,
+            imitation_mode=self.imitation_mode,
         )
         info.update(toe_xyz_m=self._actual_feet, **pair.info(), pair_gap_total=pair.total)
         return reward, terminated, truncated, info

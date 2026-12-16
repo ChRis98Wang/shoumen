@@ -175,6 +175,7 @@ def control_reward(
     joint_torque: Tensor,
     skill_active: Tensor | None = None,
     recovery_quality: Tensor | None = None,
+    front_imitation_weight: Tensor | None = None,
     cfg: ControlRewardConfig = ControlRewardConfig(),
 ) -> ControlReward:
     """Evaluate equations (1)–(3) per environment.
@@ -192,6 +193,9 @@ def control_reward(
 
     Only legacy video imitation weights standing by the earlier action
     quality. A missed save keeps full standing credit with Keeper.
+    For active Keeper commands, front_imitation_weight (N,) fades the
+    front-leg joint prior while the midpoint and toe separation take over.
+    Body, hind-leg and standing terms retain their original targets.
     """
     base_height = _height_vector(base_height)
     reference_base_height = _height_vector(reference_base_height)
@@ -236,8 +240,12 @@ def control_reward(
         if (skill_active is None or skill_active.shape != imitation.shape
                 or skill_active.device != imitation.device or skill_active.dtype != torch.bool):
             raise ValueError(f"skill_active must be a boolean (N,) tensor on the input device for {cfg.imitation_mode}")
+        front_distance = cfg.video_front_joint_position_rho * joint_error_squared[:, :6].sum(dim=1)
+        if cfg.imitation_mode == KEEPER_V1 and front_imitation_weight is not None:
+            _check_inputs(toe_position, (("front_imitation_weight", front_imitation_weight, ()),))
+            front_distance = front_distance * front_imitation_weight.clamp(0, 1)
         distance = (
-            cfg.video_front_joint_position_rho * joint_error_squared[:, :6].sum(dim=1)
+            front_distance
             + cfg.video_rear_joint_position_rho * joint_error_squared[:, 6:].sum(dim=1)
             + height_distance
             + cfg.base_orientation_rho * orientation_error_squared[:, ::2].sum(dim=1)

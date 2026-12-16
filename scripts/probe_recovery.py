@@ -1,4 +1,4 @@
-"""Measure a preparation or return-to-stance intervention on a frozen GPU evaluation.
+"""Shorten curve preview or reduce the residual relative to the trained controller.
 
 Run with the Isaac Lab Kit interpreter. This diagnostic never edits a policy,
 never runs an optimizer, and cannot serve as the standard acceptance report.
@@ -51,7 +51,7 @@ class Assist:
 
 
 def scaled_actor(actor, core, skill, index, steps, assist):
-    """Apply the intervention before the usual PD target and low-pass filter."""
+    """The core still applies its own recovery scale after this extra multiplier."""
     lane = core.skill_slices[skill]
 
     def act(obs):
@@ -66,12 +66,12 @@ class Preview:
     steps: int
 
     def __post_init__(self):
-        if not 1 <= self.steps <= PREPARATION_STEPS:
-            raise ValueError(f"Preview only within the {PREPARATION_STEPS} final preparation windows")
+        if not 0 <= self.steps < PREPARATION_STEPS:
+            raise ValueError(f"Keep 0 to {PREPARATION_STEPS - 1} final preparation windows")
 
 
 def preview_actor(actor, core, skill, preview):
-    """Replace the P0 placeholders only when a committed curve is available."""
+    """Hide the early part of the regular preview, including its negative phase."""
     import torch
 
     lane = core.skill_slices[skill]
@@ -80,12 +80,22 @@ def preview_actor(actor, core, skill, preview):
         if obs.ndim != 2 or obs.shape[1] != 438:
             raise ValueError("Curve preview requires the 438-feature grip controller")
         age = core._frame[lane] - core._start[lane]
-        active = (age >= -preview.steps) & (age < 0)
-        control = core._points[lane].flatten(1)
-        points = torch.where(active[:, None], control, obs[:, :15])
-        return actor(torch.cat((points, obs[:, 15:]), dim=1))
+        hide = (age >= -PREPARATION_STEPS) & (age < -preview.steps)
+        # Use only the actor's P0. Never inject new points from the simulator.
+        waiting = torch.cat((obs[:, :3].repeat(1, 5), torch.zeros_like(obs[:, 15:16])), dim=1)
+        command = torch.where(hide[:, None], waiting, obs[:, :16])
+        return actor(torch.cat((command, obs[:, 16:]), dim=1))
 
     return act
+
+
+def intervention_metadata(assist):
+    """Give both the replay configuration and its standalone summary the same units."""
+    if isinstance(assist, Preview):
+        return dict(version="preparation-preview-v2", action="shortened curve and phase preview, tanh(mean)",
+                    assist=asdict(assist), baseline_preview_steps=PREPARATION_STEPS)
+    return dict(version="assisted-recovery-v2", action="additional residual scaling, tanh(mean)",
+                assist=asdict(assist), floors_relative_to="built_in_recovery_scale")
 
 
 def paired_summary(pairs):
@@ -131,18 +141,22 @@ def main():
         "--out-dir", type=Path, required=True, help="New, separate diagnostic directory"
     )
     parser.add_argument(
-        "--hold", type=int, help=f"Full-policy recovery controls (default {ACTION_STEPS})"
+        "--hold", type=int, help=f"Recovery controls before extra scaling (default {ACTION_STEPS})"
     )
     parser.add_argument(
-        "--ramp", type=int, help=f"Controls over which to fade the residual (default {ACTION_STEPS})"
+        "--ramp", type=int, help=f"Controls to reach the extra multipliers (default {ACTION_STEPS})"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--floors", type=float, nargs=3, metavar=("SIDE", "DIVE", "JUMP"))
+    mode.add_argument(
+        "--floors", type=float, nargs=3, metavar=("SIDE", "DIVE", "JUMP"),
+        help="Multiply the built-in recovery scale by these fractions in [0,1]. "
+             "Use 1 to preserve the trained schedule, 0 to fade to stance.",
+    )
     mode.add_argument(
         "--preview-steps",
         type=int,
-        choices=range(1, PREPARATION_STEPS + 1),
-        help="Preview the submitted curve during this many final Keeper preparation steps",
+        choices=range(PREPARATION_STEPS),
+        help=f"Keep this many of the final {PREPARATION_STEPS} preview steps. Use 0 to mask all preview.",
     )
     parser.add_argument("--save-traces", action="store_true")
     args = parser.parse_args()
@@ -172,7 +186,7 @@ def main():
     from evaluate_milestone import asset_identity, milestone_hashes, validate_milestone
 
     from shoumen.eval_metrics import score_batch
-    from shoumen.eval_native import collect, validate_trace
+    from shoumen.eval_native import collect, set_evaluation_curves, validate_trace
     from shoumen.eval_report import EvaluationOutput
     from shoumen.evaluate_skills import SKILL_IDS, SKILL_STEPS
     from shoumen.kit_process import open_native_kit
@@ -205,11 +219,7 @@ def main():
         k: v for k, v in cfg.items() if k not in ("source", "command", "started")
     }
     protocol.update(
-        version="preparation-preview-v1" if preview else "assisted-recovery-v1",
-        action="preview committed curve, tanh(mean)"
-        if preview
-        else "scaled policy residual",
-        assist=asdict(assist),
+        **intervention_metadata(assist),
         reference=str(reference),
         reference_sha256=digest(reference / "report.json"),
         source_sha256=cfg["source"]["sha256"],
@@ -237,6 +247,7 @@ def main():
             reward_profile=meta["reward_profile"],
             tracker_dr=cfg.get("tracker_dr"),
         ) as env:
+            set_evaluation_curves(env.core, cfg.get("baseline_curves", False))
             record.runtime(env)
             if json.loads((output / "runtime.json").read_text()) != report["runtime"]:
                 raise ValueError("Simulation runtime does not match")
@@ -285,7 +296,7 @@ def write_results(output, cfg, assist, pairs, maxima):
     results = {
         "assisted": True,
         "standard_acceptance": False,
-        "assist": asdict(assist),
+        **intervention_metadata(assist),
         "seed": cfg["seed"],
         "update": cfg["update"],
         "groups": paired_summary(pairs),

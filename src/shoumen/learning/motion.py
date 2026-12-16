@@ -45,9 +45,21 @@ _VIDEO_CURVE_OFFSETS = {
            (0.2473, 0.4384, 0.0554), (0.0350, 0.2690, 0.0)],
 }
 
+# Only the dive height profile changes. The original video arc peaked at
+# step 10 and could reach at most 30.9 cm at step 15. These quartic controls
+# start with zero vertical speed, peak at step 14 and give 32.832 cm at 15.
+# The command range now includes the Keeper prior's ~42 cm interception
+# without lifting the entire 0.5 s arc as high as that narrow peak.
+_KEEPER_CURVE_OFFSETS = {
+    **_VIDEO_CURVE_OFFSETS,
+    DIVE: [(x, y, z) for (x, y, _), z in zip(_VIDEO_CURVE_OFFSETS[DIVE], (0., 0.72, 0.23, 0.), strict=True)],
+}
+
 
 def curve_offsets(imitation_mode=LEGACY):
-    if validate_imitation_mode(imitation_mode) in (KEEPER_V1, VIDEO_V1):
+    if validate_imitation_mode(imitation_mode) == KEEPER_V1:
+        return _KEEPER_CURVE_OFFSETS
+    if imitation_mode == VIDEO_V1:
         return _VIDEO_CURVE_OFFSETS
     return _CURVE_OFFSETS
 

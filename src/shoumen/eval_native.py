@@ -58,6 +58,16 @@ def _numpy(tensor):
     return tensor.detach().cpu().numpy().copy()
 
 
+def set_evaluation_curves(core, baseline_curves):
+    """Select command geometry before the first reset, leaving the Keeper prior and scores intact."""
+    from shoumen.learning.front_pair import midpoint_curve_tables
+    from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1
+
+    if core.imitation_mode != KEEPER_V1:
+        raise ValueError("The 50 Hz protocol expects Keeper controllers")
+    core._midpoint_tables = midpoint_curve_tables(core._initial_feet, VIDEO_V1 if baseline_curves else KEEPER_V1)
+
+
 def _initial(env, spec):
     core, body = env.core, env.body
     skills, sides, keep = lane_map(core.skill_slices, spec["count"], env.num_envs)

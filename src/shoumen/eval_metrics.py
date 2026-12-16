@@ -12,6 +12,7 @@ from shoumen.evaluate_skills import (
     summarize_episode, summarize_side,
 )
 from shoumen.learning.bezier_metrics import TOLERANCE_M
+from shoumen.learning.front_pair import ALIGNMENT_TOLERANCE_M, GAP_TOLERANCE_M
 from shoumen.learning.motion import SKILL_NAMES
 from shoumen.timing import KEY_STEPS
 
@@ -156,6 +157,17 @@ RATES = ("skill_completed", "skill_motion_pass", "key_hit", "p4_hit", "all_steps
          "recovered_at_episode_end", "verified_at_end", "stable_last_second", "episode_pass", "strict_pass")
 
 
+def _pair_misses(rows):
+    """Same key and cutoffs as front_key_pose_hit. Failure reasons can overlap."""
+    measured = [r for r in rows if r["gap_error_m"] is not None]
+    gap = [r for r in measured if r["gap_error_m"] > GAP_TOLERANCE_M]
+    wide = sum(r["gap_actual_m"] > r["gap_command_m"] for r in gap)
+    return dict(unmeasured=len(rows) - len(measured), too_wide=wide, too_narrow=len(gap) - wide,
+                misaligned=sum(r["misalignment_m"] > (0.09 if r["skill"] == "sidestep"
+                                                       else ALIGNMENT_TOLERANCE_M) for r in measured),
+                reversed=sum(r["signed_lateral_m"] <= 0 for r in measured))
+
+
 def summarize(rows):
     n = len(rows)
     if n == 0:
@@ -181,6 +193,9 @@ def summarize(rows):
         unmet_at_timeout={k: sum(not r[k] for r in timed_out) for k in
                           ("support_ok", "height_ok", "level_ok", "joints_ok")},
         worst_joint_at_timeout=dict(Counter(bad_joints)),
+        only_joints_at_timeout=sum(not r["joints_ok"] and r["support_ok"] and r["level_ok"] and r["height_ok"]
+                                   for r in timed_out),
+        pair_misses=_pair_misses(rows),
         median_first_verified_s=statistics.median(first) if first else None,
         mean_active_return=statistics.fmean(r["active_return"] for r in rows),
         mean_recovery_return=statistics.fmean(r["recovery_return"] for r in rows),

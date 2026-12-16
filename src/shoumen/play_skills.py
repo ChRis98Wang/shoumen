@@ -20,7 +20,7 @@ from shoumen.learning.reward_profiles import FIFTY_HZ, reward_profile_from, save
 from shoumen.learning.motion import SKILL_NAMES
 
 
-PREPARED_RUN = Path("runs/50hz")
+PREPARED_RUN = Path("runs/50-recovery")
 
 
 def checkpoint_group(directory):

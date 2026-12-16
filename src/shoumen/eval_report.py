@@ -88,10 +88,11 @@ def markdown(report):
             mode += "，关闭 " + "、".join(custom["disable"])
     labels = dict(sidestep="侧移", dive="侧扑", jump="跳跃", left="左", right="右")
     interception = "、".join(map(str, KEY_STEPS[1:]))
+    curves = "50" if config.get("baseline_curves") else "50-recovery"
     lines = [
         f"# T1 第 {config['update']} 轮 · 三技能独立评估", "",
         f"物理 {PHYSICS_HZ} Hz，策略 {CONTROL_HZ} Hz。"
-        f"{mode}，种子 {config['seed']}，共 {group['episodes']:,} 个回合，每个技能每侧 {config['trials_per_side']:,} 个。"
+        f"{mode}，目标曲线 `{curves}`，种子 {config['seed']}，共 {group['episodes']:,} 个回合，每个技能每侧 {config['trials_per_side']:,} 个。"
         "每个环境只计首回合。提前结束仍占一个回合，缺失的动作步均记未命中。", "",
         "## 结果", "",
         f"| 技能 | 方向 | 回合 | 均值误差 cm | 拦截点 | {ACTION_STEPS} 步全中 | 双脚姿态 | 末帧恢复 | 末秒站稳 | 综合通过 | 同时达标 |",
@@ -107,19 +108,32 @@ def markdown(report):
             "stable_last_second", "episode_pass", "strict_pass"))
         lines.append("| " + " | ".join(values) + " |")
     lines += ["", "## 恢复失败排查", "",
-              "| 技能 | 方向 | 摔倒 | 自碰 | 超差 | 无效 | 到时未恢复 | 曾连续站稳后失稳 |",
-              "|---|---|---:|---:|---:|---:|---:|---:|"]
+              "| 技能 | 方向 | 摔倒 | 自碰 | 超差 | 无效 | 到时未恢复 | 仅关节超差 | 曾确认 | 曾确认后失稳 |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in report["table"]:
         f = row["physical_failures"]
         lines.append(f"| {labels[row['skill']]} | {labels[row['side']]} | {f.get('fall', 0)} | "
                      f"{f.get('self_contact', 0)} | {f.get('tracking_error', 0)} | "
                      f"{f.get('simulation_invalid', 0)} | {row['unrecovered_timeouts']} | "
+                     f"{row['only_joints_at_timeout']} | {row['metrics']['verified_once']['hits']} | "
                      f"{row['metrics']['verified_then_lost']['hits']} |")
     bad = group["unmet_at_timeout"]
     lines += [
         "", f"到时未恢复的 {group['unrecovered_timeouts']} 个回合中，四足支撑不足 {bad['support_ok']}，"
         f"高度超差 {bad['height_ok']}，倾斜超差 {bad['level_ok']}，关节超差 {bad['joints_ok']}。"
-        "同一回合可能有多项超差。最后一列包括后来提前失败的回合。", "",
+        f"其中仅关节超差 {group['only_joints_at_timeout']} 个。曾确认后失稳指曾连续站稳 {VERIFY_STEPS} 帧，"
+        f"但最后 {VERIFY_STEPS} 帧未全部站稳或提前失败。", "",
+        "## 关键步双前足诊断", "",
+        "| 技能 | 方向 | 中点与双足同时命中 | 未测到关键步 | 过宽 | 过窄 | 前后或上下错位 | 左右顺序错误 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in report["table"]:
+        pair = row["pair_misses"]
+        lines.append(f"| {labels[row['skill']]} | {labels[row['side']]} | "
+                     f"{row['metrics']['combined_key_hit']['hits']}/{row['episodes']} | {pair['unmeasured']} | "
+                     f"{pair['too_wide']} | {pair['too_narrow']} | {pair['misaligned']} | {pair['reversed']} |")
+    lines += [
+        "", "同一回合可以出现多项超差。未测到关键步的回合计为未命中，单独列出。", "",
         "## 评分口径", "",
         f"- 中点距目标不超过 10 cm 为一次命中。侧移、侧扑、跳跃分别看第 {interception} 个动作步。"
         f"均值误差只对实测的动作步求平均，{ACTION_STEPS} 步全中要求动作完整。",

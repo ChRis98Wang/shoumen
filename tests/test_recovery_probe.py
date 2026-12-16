@@ -1,5 +1,6 @@
-"""Ensure assisted recovery starts after all 25 skill windows and remains a diagnostic."""
+"""Check preview ablations and extra residual scaling on the recovery controller."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -8,36 +9,45 @@ import torch
 from scripts.probe_recovery import (
     Assist,
     Preview,
+    intervention_metadata,
     paired_summary,
     preview_actor,
     scaled_actor,
+    write_results,
 )
 
 
-def test_preview_reads_only_the_final_wait_windows_before_each_skill():
+@pytest.mark.parametrize("steps", [0, 1, 5, 9])
+def test_preview_only_masks_the_early_preparation_windows(steps):
+    ages = torch.arange(-11, 26)
     core = SimpleNamespace(
-        skill_slices={2: slice(1, 6)},
-        _frame=torch.tensor([0, 1, 2, 11, 12, 37]),
-        _start=torch.full((6,), 12),
-        _points=torch.arange(90, dtype=torch.float32).reshape(6, 5, 3),
+        skill_slices={2: slice(1, 1 + len(ages))},
+        _frame=torch.cat((torch.tensor([0]), 12 + ages)),
+        _start=torch.full((1 + len(ages),), 12),
     )
-    actor = preview_actor(lambda x: x, core, 2, Preview(10))
-    original = torch.full((5, 438), -1.0)
-    after = actor(original)
-    torch.testing.assert_close(after[1:3, :15], core._points[2:4].flatten(1))
-    torch.testing.assert_close(after[[0, 3, 4]], original[[0, 3, 4]])
-    torch.testing.assert_close(after[:, 15:], original[:, 15:])
-    assert torch.all(original == -1)
-    core._frame = torch.tensor([0, 0, 0, 0, 0, 0])
+    actor = preview_actor(lambda x: x, core, 2, Preview(steps))
+    original = torch.arange(len(ages) * 438, dtype=torch.float32).reshape(len(ages), 438)
+    original[:, 15] = ages / 25
+    before = original.clone()
+    expected = original.clone()
+    for i in range(1, 11 - steps):
+        expected[i, :15] = original[i, :3].repeat(5)
+        expected[i, 15] = 0
+    torch.testing.assert_close(actor(original), expected)
+    torch.testing.assert_close(original, before)
+    core._frame = torch.zeros_like(core._frame)
     torch.testing.assert_close(actor(original), original)
     with pytest.raises(ValueError, match="438"):
         actor(original[:, :436])
-    for steps in (0, 11):
-        with pytest.raises(ValueError):
-            Preview(steps)
 
 
-def test_preview_first_step_includes_missing_observations_as_misses():
+@pytest.mark.parametrize("steps", [-1, 10, 11])
+def test_preview_must_be_shorter_than_the_trained_preview(steps):
+    with pytest.raises(ValueError):
+        Preview(steps)
+
+
+def diagnostic_pairs():
     common = dict.fromkeys(
         (
             "key_hit",
@@ -63,10 +73,31 @@ def test_preview_first_step_includes_missing_observations_as_misses():
                     dict(row, error_01_m=0.10 if side == "left" else 0.11),
                 )
             )
-    stats = paired_summary(pairs)
+    return pairs
+
+
+def test_preview_first_step_includes_missing_observations_as_misses():
+    stats = paired_summary(diagnostic_pairs())
     assert stats["all"]["first_step_hit"]["n"] == 6
     assert stats["all"]["first_step_hit"]["gained"] == 3
     assert stats["dive_right"]["first_step_hit"]["gained"] == 0
+
+
+@pytest.mark.parametrize("probe, filename", [
+    (Preview(0), "preview.json"),
+    (Assist(25, 25, (0., .5, 1.)), "assisted.json"),
+])
+def test_summary_records_the_intervention_relative_to_the_trained_controller(tmp_path, probe, filename):
+    write_results(tmp_path, {"seed": 482901, "update": 100}, probe, diagnostic_pairs(), [(0., 0., 0.)])
+    result = json.loads((tmp_path / filename).read_text())
+    assert result["standard_acceptance"] is False
+    assert result["version"] == intervention_metadata(probe)["version"]
+    if isinstance(probe, Preview):
+        assert result["baseline_preview_steps"] == 10
+        assert result["assist"]["steps"] == 0
+    else:
+        assert result["floors_relative_to"] == "built_in_recovery_scale"
+        assert result["assist"]["floors"] == [0., .5, 1.]
 
 
 def test_scale_per_lane_preserves_stance_and_all_active_controls():

@@ -77,13 +77,14 @@ def _controller_identity():
         "preparation_steps": PREPARATION_STEPS, "action_steps": ACTION_STEPS, "key_steps": KEY_STEPS,
         "action_scale_rad": VIDEO_ACTION_SCALE_RAD,
         "curve_offsets_m": curve_offsets(VIDEO_V1),
+        "keeper_curve_offsets_m": curve_offsets(KEEPER_V1),
         "curve_scale_m": _CURVE_SCALE,
     }
     controller_digest = sha256(json.dumps(controller_params, sort_keys=True).encode())
     sim = Path(__file__).resolve().parents[1] / "sim"
     # Include physical gains and effort application, including passive rear-wheel damping.
     controller_digest.update((sim.parent / "assets/t1_body.py").read_bytes())
-    for filename in ("gpu_task.py", "low_level.py", "newton_feedback.py"):
+    for filename in ("gpu_task.py", "low_level.py", "newton_feedback.py", "grip_task.py", "grip_v2.py"):
         controller_digest.update((sim / filename).read_bytes())
     return {
         "imitation_reward_sha256": reward_digest,

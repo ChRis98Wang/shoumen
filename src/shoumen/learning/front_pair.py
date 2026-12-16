@@ -29,6 +29,7 @@ OPEN_LEAD_STEPS = round(CONTROL_HZ / 6)
 CLOSE_STEPS = CONTROL_HZ // 10
 SIDESTEP_AFTER_STEPS = round(CONTROL_HZ / 30)
 PAIR_REWARD_WEIGHTS = (13.5 / CONTROL_HZ, 19.5 / CONTROL_HZ, 30.0 / CONTROL_HZ)
+PAIR_CAPTURE_SCALE_M = 0.15
 # Quartic least-squares fit to the mean of both URDF toe centers in
 # video_v1 sidestep poses, sampled uniformly over 301 phases. The axes have
 # maximum fit errors 5.8, 6.1, and 16.2 mm before the floor bound.
@@ -94,12 +95,30 @@ def append_gap_observation(observation: Tensor, command_gap_m: Tensor | float,
     return torch.cat((observation, command.expand(shape).unsqueeze(-1), actual.expand(shape).unsqueeze(-1)), dim=-1)
 
 
+def _key_step(ids):
+    return torch.where(ids == SIDESTEP, KEY_STEPS[SIDESTEP],
+                       torch.where(ids == DIVE, KEY_STEPS[DIVE], KEY_STEPS[JUMP]))
+
+
+def front_imitation_weight(skill_ids: Tensor, action_step: Tensor) -> Tensor:
+    """Fade the Keeper front joint prior as the ordered toe targets take over.
+
+    Count completed controls from zero. The sidestep resumes its stepping
+    motion after its pair window. Dive and jump hold the command through
+    the last active control. Recovery always uses the full standing pose.
+    """
+    key = _key_step(skill_ids)
+    opening = 1 - action_step / (key - OPEN_LEAD_STEPS)
+    release = (action_step - key - SIDESTEP_AFTER_STEPS) / CLOSE_STEPS
+    weight = torch.where(skill_ids == SIDESTEP, torch.maximum(opening, release), opening).clamp(0, 1)
+    return torch.where(uses_front_pair(skill_ids), weight.square() * (3 - 2 * weight), 1.0)
+
+
 def _schedule(skill_ids, phase, command_gap_m, open_gap_m, initial_gap_m):
     ids, phase, command, opened, initial = torch.broadcast_tensors(
         skill_ids, phase, command_gap_m, open_gap_m, initial_gap_m,
     )
-    key = torch.where(ids == SIDESTEP, KEY_STEPS[SIDESTEP],
-                      torch.where(ids == DIVE, KEY_STEPS[DIVE], KEY_STEPS[JUMP]))
+    key = _key_step(ids)
     open_end = key - OPEN_LEAD_STEPS
     hold_end = key - CLOSE_STEPS
     step = phase.clamp(0, 1) * ACTION_STEPS
@@ -156,7 +175,8 @@ class FrontPairReward(NamedTuple):
 
 def front_pair_reward(*, skill_ids: Tensor, phase: Tensor, command_gap_m: Tensor,
                       initial_gap_m: Tensor, toe_xyz_m: Tensor, heading_rad: Tensor,
-                      tracking_error_m: Tensor, active: Tensor, valid: Tensor) -> FrontPairReward:
+                      tracking_error_m: Tensor, active: Tensor, valid: Tensor,
+                      imitation_mode=KEEPER_V1) -> FrontPairReward:
     """Score ordered lateral closure with a simultaneous midpoint-tracking gate."""
     target, step, open_end, hold_end, key = _schedule(
         skill_ids, phase, command_gap_m, command_gap_m.new_tensor(GAP_OPEN_M), initial_gap_m,
@@ -168,11 +188,23 @@ def front_pair_reward(*, skill_ids: Tensor, phase: Tensor, command_gap_m: Tensor
     alignment_scale = torch.where(sidestep, 0.09, ALIGNMENT_TOLERANCE_M)
     alignment = (1 + (misalignment / alignment_scale).square()).reciprocal()
     midpoint = (1 + (tracking_error_m / 0.16).square()).reciprocal()
-    valid = valid & active & uses_front_pair(skill_ids) & (signed_lateral > 0) & (step > 0)
+    valid = valid & active & uses_front_pair(skill_ids) & (step > 0)
     # Sidestep keeps its alternating stance and only gains pair credit around
     # interception. Dive and jump have wider windows and higher credit.
     valid &= ~sidestep | ((step >= open_end) & (step <= key + SIDESTEP_AFTER_STEPS))
-    score = (gap_score * alignment * midpoint * torch.where(sidestep, 0.45, 1.0)).masked_fill(~valid, 0)
+    if imitation_mode == KEEPER_V1:
+        # The tight product is nearly flat when both gap and alignment miss.
+        # Add a wider score on the vector FL - FR relative to (0, target, 0).
+        # Crossed feet earn no positive credit, even at the correct distance.
+        separation_sq = (signed_lateral - target).square() + misalignment.square()
+        capture = (1 + separation_sq / PAIR_CAPTURE_SCALE_M**2).reciprocal()
+        ordered = (0.60 * gap_score * alignment + 0.40 * capture) * midpoint
+        crossed = 0.20 * torch.tanh(signed_lateral / PAIR_CAPTURE_SCALE_M)
+        score = torch.where(signed_lateral > 0, ordered, crossed) * torch.where(sidestep, 0.75, 1.0)
+    else:
+        valid &= signed_lateral > 0
+        score = gap_score * alignment * midpoint * torch.where(sidestep, 0.45, 1.0)
+    score = score.masked_fill(~valid, 0)
     open_weight, hold_weight, close_weight = PAIR_REWARD_WEIGHTS
     return FrontPairReward(
         target, actual, error, signed_lateral, misalignment,

@@ -6,7 +6,7 @@ root="$PWD"
 kit="${SHOUMEN_ISAACSIM_PYTHON:-$root/.runtime/isaaclab-3.0-kit/bin/python}"
 eval_python="${SHOUMEN_EVAL_PYTHON:-$kit}"
 asset="${SHOUMEN_T1_URDF:-$root/.cache/assets/primebot-t1-urdf/urdf/T1-V2.urdf}"
-run="$(realpath -m -- "${1:-runs/50hz}")"
+run="$(realpath -m -- "${1:-runs/50-recovery}")"
 snapshot="${SHOUMEN_RESUME_FROM:-}"
 export SHOUMEN_ISAACSIM_PYTHON="$kit"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1

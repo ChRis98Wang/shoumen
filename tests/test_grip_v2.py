@@ -1,5 +1,6 @@
 """State, recovery and the physical command boundary of T1 at 50 Hz."""
 
+from math import cos, radians
 import unittest
 from unittest.mock import patch
 
@@ -76,15 +77,73 @@ class GripTests(unittest.TestCase):
             )
         torch.testing.assert_close(opening, torch.tensor([0., 1.8, 1.2]))
         landing = self.z.clone()
-        stance = self.z.clone()
-        for t in range(1, GRIP.landing_steps + GRIP.steady_steps + 1):
+        for t in range(1, GRIP.landing_steps + GRIP.steady_steps + 3):
             _, terms = self.step(ACTION_STEPS + t)
             landing += terms["grip_landing_bonus"]
-            stance += terms["grip_stance_bonus"]
-            self.assertTrue(terms["grip_return_bonus"].eq(0).all())
-            self.assertTrue(terms["grip_hold_bonus"].eq(0).all())
+            ramp = min(t / 25, 1.)
+            tail = min(max((t - 25) / 100, 0.), 1.)
+            expected = ramp * ((1 - tail) * 1.2 + tail * 0.42) / CONTROL_HZ
+            dense = terms["grip_stance_bonus"] + terms["grip_return_bonus"]
+            torch.testing.assert_close(dense, self.o * expected)
+            torch.testing.assert_close(terms["grip_hold_bonus"], self.o * tail * 0.36 / CONTROL_HZ)
         torch.testing.assert_close(landing, torch.tensor([1.2, 2.4, 3.9]))
-        torch.testing.assert_close(stance, torch.full((3,), 2.4))
+
+    def test_dense_recovery_distinguishes_other_joints_and_missing_support(self):
+        # All three rows fail on the same joint. Row 1 also has eleven
+        # displaced joints. Row 2 is supported on only two legs.
+        errors = torch.zeros(3, 12)
+        errors[:, 0] = 0.5
+        errors[1] = 0.5
+        loads = torch.ones(3, 4, dtype=torch.bool)
+        loads[2, 2:] = False
+        pose = posture_terms(
+            skill=self.skill, rpy_delta=torch.zeros(3, 3), height_error=self.z,
+            reference=torch.zeros(3, 4), omega=torch.zeros(3, 3),
+            joint_error=errors, loaded=loads,
+        )
+        torch.testing.assert_close(pose["grip_joint_worst"], 0.2 * self.o)
+        torch.testing.assert_close(pose["grip_joint_mean"], torch.tensor([11.2 / 12, 0.2, 11.2 / 12]))
+        torch.testing.assert_close(pose["grip_support"], torch.tensor([1., 1., 0.5]))
+        for age in range(1, ACTION_STEPS + 1):
+            self.step(age)
+        for t in range(1, 201):
+            reward, terms = self.step(ACTION_STEPS + t, recovered=self.off, **pose)
+            self.assertTrue(terms["grip_hold_bonus"].eq(0).all())
+            self.assertTrue(terms["grip_return_bonus"].gt(0).all())
+            if t > GRIP.landing_steps:
+                self.assertGreater(reward[0], reward[1])
+                self.assertGreater(reward[0], reward[2])
+            if t == 125:
+                before = reward.clone()
+            if t > 125:
+                torch.testing.assert_close(reward, before)
+
+    def test_joint_and_stance_quality_are_separate_from_stability_gates(self):
+        def measure(**changes):
+            fields = dict(
+                skill=self.skill, rpy_delta=torch.zeros(3, 3), height_error=self.z,
+                reference=torch.zeros(3, 4), omega=torch.zeros(3, 3),
+                joint_error=torch.zeros(3, 12, requires_grad=True), loaded=torch.ones(3, 4),
+                joint_velocity=torch.zeros(3, 12), target_delta=torch.zeros(3, 12),
+                up_z=self.o,
+            )
+            return posture_terms(**(fields | changes))
+
+        baseline = measure()
+        torch.testing.assert_close(baseline["grip_stance"], self.o)
+        for arg, value, score in (
+            ("up_z", self.o * cos(radians(12)), "grip_upright"),
+            ("height_error", self.o * -0.055, "grip_height"),
+            ("omega", torch.tensor([[0., 1.5, 0.]] * 3), "grip_angular_still"),
+            ("joint_velocity", torch.full((3, 12), 2.), "grip_joint_still"),
+            ("target_delta", torch.full((3, 12), -2.5 / CONTROL_HZ), "grip_target_still"),
+        ):
+            with self.subTest(channel=arg):
+                pose = measure(**{arg: value})
+                torch.testing.assert_close(pose[score], self.o * 0.5)
+                self.assertTrue((pose["grip_stance"] < baseline["grip_stance"]).all())
+                self.assertTrue(all(not v.requires_grad for v in pose.values()))
+                self.assertTrue(all(v.shape == (3,) for v in pose.values()))
 
     def test_stand_and_heading_have_distinct_one_second_bonuses(self):
         for age in range(1, ACTION_STEPS + 1):

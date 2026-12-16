@@ -60,7 +60,9 @@ class FrontPairTests(unittest.TestCase):
             active=torch.tensor([True, True, True, True, False, True]), valid=torch.ones(count, dtype=torch.bool),
         )
         torch.testing.assert_close(result.actual_m, torch.full((count,), GAP_DEFAULT_M))
-        torch.testing.assert_close(result.close_reward, torch.tensor([0.6, 0., 0., 0., 0., 0.]))
+        self.assertAlmostEqual(result.close_reward[0].item(), 0.6)
+        self.assertLess(result.close_reward[1].item(), 0.)
+        self.assertTrue(result.close_reward[2:].eq(0.).all())
         self.assertEqual(result.open_reward.sum(), 0)
         self.assertEqual(result.hold_reward.sum(), 0)
 

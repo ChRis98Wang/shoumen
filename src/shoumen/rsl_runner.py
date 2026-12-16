@@ -18,6 +18,7 @@ from rsl_rl.env import VecEnv
 from rsl_rl.runners import OnPolicyRunner
 from tensordict import TensorDict
 
+from shoumen.learning.front_pair import GAP_OBS_DIM
 from shoumen.learning.grip_v2 import GripRewardV2, score_window
 from shoumen.learning.imitation import (
     KEEPER_V1, VIDEO_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
@@ -27,6 +28,7 @@ from shoumen.learning.reward_profiles import (
     reward_file_digest, reward_identity, reward_profile_from,
     saved_reward_identity, verify_reward_identity,
 )
+from shoumen.learning.symmetry import keeper_symmetry_cfg
 from shoumen.rsl_budget import active_lanes, resolve_target
 from shoumen.rsl_checkpoints import (
     DEFAULT_SAVE_INTERVAL, discard_uncheckpointed_metrics, scheduled_save, stop_at_update_boundary,
@@ -39,7 +41,7 @@ from shoumen.train_gpu import (
 )
 
 
-DEFAULT_OUTPUT = Path("runs/50hz")
+DEFAULT_OUTPUT = Path("runs/50-recovery")
 TRAINER = "rsl_rl"
 
 
@@ -118,7 +120,9 @@ class _Lane:
         algorithm = runner.alg
         if type(algorithm) is not PPO or algorithm.actor.is_recurrent or algorithm.critic.is_recurrent:
             raise ValueError("Shared T1 training requires the native feedforward RSL-RL PPO")
-        if runner.is_distributed or algorithm.rnd or algorithm.symmetry:
+        if algorithm.symmetry and (observations.shape[-1] != GAP_OBS_DIM or algorithm.symmetry.use_data_augmentation):
+            raise ValueError("Keeper mirror loss requires 438 inputs and unmodified PPO samples")
+        if runner.is_distributed or algorithm.rnd:
             raise ValueError("Shared T1 training uses one GPU and the native PPO actor and critic")
         cpu_rng = torch.Generator().manual_seed(_seed_for(seed, skill, "rsl_cpu")).get_state()
         cuda_rng = torch.Generator(device=device).manual_seed(_seed_for(seed, skill, "rsl_cuda")).get_state()
@@ -589,7 +593,7 @@ def _commit_generation(output, lanes, asset, fingerprint, randomize, simulator, 
     _publish_generation(output, committed, recover=False, metrics_logged=metrics_logged)
 
 
-def _get_config(agent_cfg, task_id):
+def _get_config(agent_cfg, task_id, *, reward_profile=FIFTY_HZ):
     if agent_cfg is None:
         from isaaclab_tasks.utils import load_cfg_from_registry
 
@@ -598,17 +602,24 @@ def _get_config(agent_cfg, task_id):
     if hasattr(agent_cfg, "to_dict"):
         from isaaclab_rl.rsl_rl.utils import handle_deprecated_rsl_rl_cfg
 
-        return handle_deprecated_rsl_rl_cfg(agent_cfg, version("rsl_rl_lib")).to_dict()
-    # A caller may have serialized the Isaac Lab config before version migration.
-    for name in ("actor", "critic"):
-        model = agent_cfg[name]
-        if "distribution_cfg" in model:
-            for key in ("stochastic", "init_noise_std", "noise_std_type", "state_dependent_std"):
-                model.pop(key, None)
+        agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, version("rsl_rl_lib")).to_dict()
+    else:
+        # A caller may have serialized the Isaac Lab config before version migration.
+        for name in ("actor", "critic"):
+            model = agent_cfg[name]
+            if "distribution_cfg" in model:
+                for key in ("stochastic", "init_noise_std", "noise_std_type", "state_dependent_std"):
+                    model.pop(key, None)
+    # The registry also serves 436-input tasks. Keep their algorithms unchanged.
+    if task_id == NEWTON_BATCH_TASK_ID and reward_profile == FIFTY_HZ:
+        if agent_cfg["algorithm"].get("symmetry_cfg") is None:
+            agent_cfg["algorithm"]["symmetry_cfg"] = keeper_symmetry_cfg()
     return agent_cfg
 
 
-def _lane_configs(skills, checkpoints, agent_cfg, device, horizon, seed, skill_seeds, milestone_every, task_id):
+def _lane_configs(skills, checkpoints, agent_cfg, device, horizon, seed, skill_seeds, milestone_every, task_id,
+                  *, reward_profile):
+    expected_symmetry = keeper_symmetry_cfg() if reward_profile == FIFTY_HZ else None
     default_cfg = None
     configs = {}
     for skill, checkpoint in zip(skills, checkpoints, strict=True):
@@ -617,7 +628,7 @@ def _lane_configs(skills, checkpoints, agent_cfg, device, horizon, seed, skill_s
             config = deepcopy(metadata["agent_cfg"])
         else:
             if default_cfg is None:
-                default_cfg = _get_config(agent_cfg, task_id)
+                default_cfg = _get_config(agent_cfg, task_id, reward_profile=reward_profile)
             config = deepcopy(default_cfg)
             if checkpoint and not checkpoint[2] and agent_cfg is None:
                 from shoumen.tasks.goalkeeper_direct.config.t1.agents.rsl_rl_ppo_cfg import make_ppo_algorithm_cfg
@@ -625,6 +636,8 @@ def _lane_configs(skills, checkpoints, agent_cfg, device, horizon, seed, skill_s
 
                 config["algorithm"] = make_ppo_algorithm_cfg(PpoConfig(**metadata["ppo_config"])).to_dict()
         name = SKILL_NAMES[skill]
+        if config.get("algorithm", {}).get("symmetry_cfg") != expected_symmetry:
+            raise ValueError(f"Incompatible {name} mirror loss configuration for {reward_profile}")
         configured_seed = skill_seeds[skill] if skill_seeds is not None else seed
         if "seed" in metadata and configured_seed is not None and metadata["seed"] != configured_seed:
             raise ValueError(f"Requested seed must match {name}'s checkpoint")
@@ -779,7 +792,8 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
     if milestone_base is None:
         milestone_base = prior.get("milestone_base", 0)
     task_id = {"newton": NEWTON_BATCH_TASK_ID, "physx": PHYSX_BATCH_TASK_ID, "newton-legacy": GPU_TASK_ID}[physics]
-    configs = _lane_configs(skills, checkpoints, agent_cfg, device, horizon, seed, skill_seeds, milestone_every, task_id)
+    configs = _lane_configs(skills, checkpoints, agent_cfg, device, horizon, seed, skill_seeds, milestone_every, task_id,
+                            reward_profile=profile)
     options = {
         **identity,
         "trainer": TRAINER, "rsl_rl_version": version("rsl_rl_lib"),
@@ -940,6 +954,9 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
                     sim_seconds=sim_seconds, ppo_seconds=ppo_seconds, rollout_seconds=rollout_seconds,
                     wall_time_unix=time(),
                 )
+                if lane.algorithm.symmetry:
+                    row["symmetry_loss"] = loss["symmetry"]
+                    row["loss"] += lane.algorithm.symmetry.mirror_loss_coeff * loss["symmetry"]
                 lane.last_metric, lane.resumed = row, False
             update_seconds = perf_counter() - started
             for lane in active:

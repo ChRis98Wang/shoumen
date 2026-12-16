@@ -188,7 +188,7 @@ function select(k){
  const worst=Object.entries(g.terminal_joint_failures).sort((a,b)=>b[1]-a[1]);
  el('jointEnd').textContent=worst.length?'跑到时限的回合中，有 '+number(g.unmet.joints_ok)+' 次关节未回正。按每次偏差最大的关节统计，'+worst.slice(0,2).map(([j,n])=>jointLabel(j)+' '+number(n)+' 次').join('，')+'。':'没有记录到时限末关节超限的回合。';
  const since=g.fall_after_s===null?'恢复期没有摔倒。':'恢复期摔倒的时间中位数为 '+g.fall_after_s+' 秒，其中 '+g.early_falls+' 次在前 ' + D.early_fall_steps + ' 个恢复步内。';
- el('losses').innerHTML='<div style="height:12px"></div>'+progress('摔倒',f.fall||0,g.n)+progress('自碰',f.self_contact||0,g.n)+progress('到时未恢复',g.timeouts_unrecovered,g.n)+'<p class="tip">'+since+' 曾连续站稳 3 帧但未保持到最后 3 帧的有 '+c.verified_then_lost+' 次。</p>';
+ el('losses').innerHTML='<div style="height:12px"></div>'+progress('摔倒',f.fall||0,g.n)+progress('自碰',f.self_contact||0,g.n)+progress('到时未恢复',g.timeouts_unrecovered,g.n)+'<p class="tip">'+since+' 曾连续站稳 5 帧但未保持到最后 5 帧的有 '+c.verified_then_lost+' 次。</p>';
  el('turn').innerHTML=c.episode_pass?'原标准通过的 '+number(c.episode_pass)+' 次中，<strong>'+number(g.passed_away)+' 次</strong>最终朝向变化超过 90°。朝向变化不超过 '+D.threshold+'° 的有 '+number(g.passed_facing)+' 次。横向位移绝对值中位数为 '+unit(g.passed_drift_cm,' cm')+'。':'没有通过原标准的回合，无法统计通过者的朝向。';
 }
 document.querySelectorAll('[data-group]').forEach(b=>b.addEventListener('click',()=>select(b.dataset.group)));

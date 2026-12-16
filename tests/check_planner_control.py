@@ -19,7 +19,7 @@ from shoumen.perception.relative_track import proprioception
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MILESTONE = ROOT / "runs/50hz"
+DEFAULT_MILESTONE = ROOT / "runs/50-recovery"
 SEED = 1044
 
 
@@ -123,9 +123,10 @@ def check_control(task):
         phases = torch.arange(ACTIVE_STEPS, dtype=torch.float32, device=env.device) / ACTIVE_STEPS
         torch.testing.assert_close(low_input[:, :, 15], phases[:, None].expand(-1, 2))
         prep = all_inputs[:CATCH.preparation_steps]
-        assert not prep[:, :, 15].any()
+        countdown = torch.arange(-CATCH.preparation_steps, 0, device=env.device) / ACTIVE_STEPS
+        torch.testing.assert_close(prep[:, :, 15], countdown[:, None].expand(-1, 2))
         prep_curves = prep[:, :, :15].reshape(CATCH.preparation_steps, 2, 5, 3)
-        torch.testing.assert_close(prep_curves, expected_anchor[:, None].expand_as(prep_curves))
+        torch.testing.assert_close(prep_curves, core._points.expand_as(prep_curves))
         curves = low_input[:, :, :15].reshape(ACTIVE_STEPS, 2, 5, 3)
         torch.testing.assert_close(curves, core._points.expand_as(curves))
         torch.testing.assert_close(curves[0, :, 0], expected_anchor, atol=1e-6, rtol=0)

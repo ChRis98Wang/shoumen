@@ -32,3 +32,6 @@ package-dir = {"" = "src"}
 where = ["src"]
 include = ["shoumen", "shoumen.*"]
 namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

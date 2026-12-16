@@ -7,7 +7,8 @@ import numpy as np
 import torch
 
 from shoumen.assets.t1_body import DEFAULT_URDF
-from shoumen.learning.imitation import LEGACY, VIDEO_V1, validate_imitation_mode
+from shoumen.learning.front_pair import front_imitation_weight
+from shoumen.learning.imitation import KEEPER_V1, LEGACY, VIDEO_V1, validate_imitation_mode
 from shoumen.learning.motion import (
     DIVE, JUMP, MOTION_DURATION, SIDESTEP, STAND, _CURVE_SCALE, curve_offsets,
 )
@@ -213,11 +214,14 @@ class T1GPUEnv:
         self._set_skills((skill,))
         return self.reset(seed=seed)
 
-    def _observation(self):
-        age = self._frame - self._start
+    def _command_observation(self, age):
         active = (0 <= age) & (age < ACTIVE_STEPS)
         points = torch.where(active[:, None, None], self._points, self._points[:, :1])
         phase = age.clamp(0, ACTIVE_STEPS).to(self._stance.dtype) / ACTIVE_STEPS
+        return points, phase
+
+    def _observation(self):
+        points, phase = self._command_observation(self._frame - self._start)
         return skill_observation(points, phase, self._sensors[:, :, :12], self._sensors[:, :, 12:], self._targets)
 
     @torch.no_grad()
@@ -262,9 +266,11 @@ class T1GPUEnv:
         height = measured.base_pose[:, 2]
         omega = measured.base_velocity[:, 3:]
         angular_acceleration = (omega - self._omega) / dt
-        recovery = {}
+        shaping = {}
+        if self.imitation_mode == KEEPER_V1:
+            shaping["front_imitation_weight"] = front_imitation_weight(self.skill_ids, phase_index)
         if self._recovery_quality is not None:
-            recovery["recovery_quality"] = torch.where(stage == RECOVER, self._recovery_quality, 1.0)
+            shaping["recovery_quality"] = torch.where(stage == RECOVER, self._recovery_quality, 1.0)
         reward = control_reward(
             toe_position=toe, desired_toe_position=desired_position,
             toe_velocity=toe_velocity, desired_toe_velocity=desired_velocity,
@@ -273,7 +279,7 @@ class T1GPUEnv:
             base_orientation_rpy=measured.rpy, reference_base_orientation_rpy=self._initial.rpy + ref[:, 13:],
             base_angular_velocity=omega, base_angular_acceleration=angular_acceleration,
             joint_torque=window.torque,
-            cfg=self._reward_cfg, skill_active=active, **recovery,
+            cfg=self._reward_cfg, skill_active=active, **shaping,
         )
         if self._recovery_quality is not None:
             quality_window = active & (phase_index >= QUALITY_FIRST_STEP) & (phase_index <= QUALITY_LAST_STEP)

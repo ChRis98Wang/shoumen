@@ -86,6 +86,8 @@ def test_early_termination_stays_in_denominator_and_autoreset_does_not_leak():
     assert summary["overall"]["metrics"]["step_hits"]["denominator"] == 6*25
     assert summary["overall"]["metrics"]["step_hits"]["hits"] == 128
     assert summary["overall"]["worst_joint_at_timeout"] == {"FL_KNEE": 1}
+    assert summary["overall"]["only_joints_at_timeout"] == 1
+    assert summary["overall"]["pair_misses"]["unmeasured"] == 1
     assert summary["overall"]["unrecovered_timeouts"] == 1
     assert summary["overall"]["metrics"]["episode_pass"]["hits"] == 0  # no physical motion
     assert len(summary["table"]) == 6
@@ -328,3 +330,25 @@ def test_collection_rejects_inconsistent_clocks_before_reset():
     trace["stage"] = trace["stage"][:, :300]
     with TestCase().assertRaisesRegex(ValueError, "50 Hz"):
         validate_trace(cfg, trace)
+
+def test_pair_diagnosis_uses_each_skill_tolerance_and_keeps_joint_failures_separate():
+    cfg, trace = fixture()
+    for i, step in enumerate((13, 13, 15, 15, 12, 12)):
+        k = 10 + step - 1
+        trace["pair_gap_misalignment_m"][i, k] = .065
+        trace["pair_gap_error_m"][i, k] = .04
+        trace["pair_gap_actual_m"][i, k] = .26 if i % 2 else .18
+    trace["pair_gap_signed_lateral_m"][5, 21] = -.18
+    trace["joint_error_rad"][:2, -1, 5] = .26
+    trace["foot_load"][0, -1, 2] = False
+    trace["recovered"][:2, -1] = False
+    trim_after_done(trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    report = summarize_all(rows)
+    assert report["overall"]["only_joints_at_timeout"] == 1
+    assert report["overall"]["pair_misses"] == dict(
+        unmeasured=0, too_narrow=3, too_wide=3, misaligned=4, reversed=1)
+    assert report["skills"]["sidestep"]["pair_misses"]["misaligned"] == 0
+    rendered = markdown(dict(config=dict(update=1, randomize=True, suppress_pulse=False, seed=41,
+                                         trials_per_side=1), **report))
+    assert "其中仅关节超差 1 个" in rendered and "中点与双足同时命中" in rendered

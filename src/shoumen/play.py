@@ -147,7 +147,7 @@ def main(argv=None):
                         help="RealSense D435i rectified depth intrinsics for the 848x480 stream")
     parser.add_argument("--seed", type=int, default=2718)
     parser.add_argument("--full-episode", action="store_true",
-                        help=f"In three-world Play, keep the {EPISODE_STEPS}-control limit instead of looping after 1 s of recovery")
+                        help=f"In three-world Play, keep the {EPISODE_STEPS}-control limit instead of looping after 2.5 s of recovery")
     parser.add_argument("--nominal", action="store_true", help="Disable dynamics randomization")
     parser.add_argument("--no-traces", dest="traces", action="store_false",
                         help="Hide the Bézier, toe and measured path guides")
