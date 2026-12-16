@@ -5,7 +5,7 @@ from dataclasses import fields, replace
 
 import torch
 
-from shoumen.learning.imitation import VIDEO_V1
+from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1
 from shoumen.learning.rewards import ControlRewardConfig, PlannerRewardConfig, control_reward, planner_reward
 from shoumen.soccer.shooting import GoalLine, ShotOutcome, classify_shots
 
@@ -184,6 +184,9 @@ def check_video_imitation(device, dtype):
     torch.testing.assert_close(result.total, 0.7 + 0.3 * result.imitation)
 
     recovery_quality = xyz.new_full((8,), 0.35)
+    keeper = control_reward(**args, skill_active=active, recovery_quality=recovery_quality,
+                            cfg=replace(cfg, imitation_mode=KEEPER_V1))
+    torch.testing.assert_close(keeper.imitation, result.imitation, rtol=0, atol=0)
     recovered = control_reward(**args, skill_active=active, recovery_quality=recovery_quality, cfg=cfg)
     torch.testing.assert_close(recovered.imitation[active], result.imitation[active], rtol=0, atol=0)
     torch.testing.assert_close(recovered.imitation[6], 0.35 * legacy.imitation[6])

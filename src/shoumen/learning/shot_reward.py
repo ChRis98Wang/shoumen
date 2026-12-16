@@ -9,6 +9,7 @@ import torch
 from shoumen.learning.front_pair import GAP_DEFAULT_M
 from shoumen.learning.grip_v2 import GRIP
 from shoumen.learning.planner_catch import CATCH_MIN_BILATERAL_TICKS
+from shoumen.timing import CONTROL_HZ
 
 SHOT_V1 = "shot_v1"
 CATCH_V2 = "catch_v2"
@@ -28,7 +29,7 @@ class CatchSettings:
     final_hold_gain: float = 3.00
     goal_cost: float = 2.50
     fall_cost: float = 3.50
-    paper_scale: float = 1.0 / 480.0
+    paper_scale: float = 1.0 / (16 * CONTROL_HZ)  # Per-control integral, independent of policy rate.
 
 
 CATCH = CatchSettings()

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from shoumen.learning.imitation import LEGACY, VIDEO_V1, validate_imitation_mode
+from shoumen.learning.imitation import KEEPER_V1, LEGACY, VIDEO_V1, validate_imitation_mode
 
 
 def _require_positive(values):
@@ -41,7 +41,7 @@ class ControlRewardConfig:
     acceleration in rad/s², and joint torque in N·m. The quadratic distance
     sums over elements. A Gaussian component gives exp(-1) at its scale.
 
-    Active video imitation uses separate scales for the front and rear
+    Active Keeper and video imitation use separate scales for the front and rear
     joint groups, and for base pitch. Height, roll, and yaw use the same
     scales as the original terms.
     """
@@ -181,18 +181,17 @@ def control_reward(
 
     XYZ and roll/pitch/yaw tensors are (N, 3). Joint tensors are (N, 12) in
     matching order, with the six front-joint angles preceding the six rear
-    angles in video mode. Height tensors can be (N,) or (N, 1). Scalar
+    angles in both Keeper and video mode. Height tensors can be (N,) or (N, 1). Scalar
     results are (N,) and preserve the input device and floating type.
 
-    Video imitation requires a boolean (N,) skill_active mask on the input
+    Keeper and video imitation require a boolean (N,) skill_active mask on the input
     device. The mask identifies the control windows scored against the skill
     reference at the end of the window. Other windows use the weighted
     standing imitation score, as in legacy mode. The individual Gaussian
     component scores use the same diagnostic scales in both modes.
 
-    With video imitation, recovery_quality may supply a floating (N,)
-    multiplier in [0, 1] for standing imitation during recovery. Callers
-    pass one during waiting. Active windows always use the skill score.
+    Only legacy video imitation weights standing by the earlier action
+    quality. A missed save keeps full standing credit with Keeper.
     """
     base_height = _height_vector(base_height)
     reference_base_height = _height_vector(reference_base_height)
@@ -233,10 +232,10 @@ def control_reward(
         + cfg.imitation_height_weight * height
         + cfg.imitation_orientation_weight * orientation
     )
-    if cfg.imitation_mode == VIDEO_V1:
+    if cfg.imitation_mode in (VIDEO_V1, KEEPER_V1):
         if (skill_active is None or skill_active.shape != imitation.shape
                 or skill_active.device != imitation.device or skill_active.dtype != torch.bool):
-            raise ValueError("skill_active must be a boolean (N,) tensor on the input device for video_v1")
+            raise ValueError(f"skill_active must be a boolean (N,) tensor on the input device for {cfg.imitation_mode}")
         distance = (
             cfg.video_front_joint_position_rho * joint_error_squared[:, :6].sum(dim=1)
             + cfg.video_rear_joint_position_rho * joint_error_squared[:, 6:].sum(dim=1)
@@ -245,8 +244,8 @@ def control_reward(
             + cfg.video_base_pitch_rho * orientation_error_squared[:, 1]
         )
         # The reciprocal of the joint distance retains score differences
-        # early in training when the video pose is far from standing.
-        if recovery_quality is not None:
+        # early in training when the reference pose is far from standing.
+        if cfg.imitation_mode == VIDEO_V1 and recovery_quality is not None:
             _check_inputs(toe_position, (("recovery_quality", recovery_quality, ()),))
             imitation = imitation * recovery_quality
         imitation = torch.where(skill_active, (1.0 + distance).reciprocal(), imitation)

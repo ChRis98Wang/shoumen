@@ -16,24 +16,21 @@ import numpy as np
 import torch
 
 from shoumen.learning.bezier_metrics import summarize_bezier_attainment
-from shoumen.learning.bezier_reward import KEY_STEPS
 from shoumen.learning.front_pair import ALIGNMENT_TOLERANCE_M, GAP_TOLERANCE_M
 from shoumen.learning.imitation import (
-    KEEPER_V1, VIDEO_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
+    KEEPER_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
 )
 from shoumen.learning.motion import DIVE, JUMP, MOTION_DURATION, SIDESTEP, SKILL_NAMES
 from shoumen.learning.policy import Policy
 from shoumen.learning.reward_profiles import (
-    GRIP_PROFILES, GRIP_V2, policy_observation_dim, reward_identity, reward_profile_from, saved_reward_identity,
+    FIFTY_HZ, GRIP_PROFILES, policy_observation_dim, reward_identity, reward_profile_from, saved_reward_identity,
     verify_reward_identity,
 )
 from shoumen.assets.asset import DEFAULT_URDF
+from shoumen.timing import ACTION_STEPS as SKILL_STEPS, CONTROL_HZ, EPISODE_STEPS, KEY_STEPS, PHYSICS_HZ
 
 
 SKILL_IDS = (SIDESTEP, DIVE, JUMP)
-CONTROL_HZ = 30
-SKILL_STEPS = round(CONTROL_HZ * MOTION_DURATION)
-EPISODE_STEPS = 300
 PAPER_REFERENCE = {
     "mean_tracking_error_m": 0.11,
     "platform": "Mini Cheetah",
@@ -55,28 +52,13 @@ class SkillCriteria:
     jump_min_airborne_control_windows: int = 1
 
 
-# Tracker DR added switches for feedback noise and delay. The default draws,
-# history layout, action scaling and control law are unchanged. This is a
-# directional compatibility rule for frozen video_v1 skills, including the
-# frozen Grip V1 parent of a Keeper migration. Local resumes stay strict.
-_PRE_TRACKER = "b54304183b15b3ff074c13905535a35a87c2707153c87b6ae15fad3f3d89100c"
-_TRACKER = "9173a506ee2adb9524810eafb677c845e8256419de377ecc32657d9c16741bef"
-
-
 def _frozen_identity(metadata, checkpoint):
+    """Never transfer a 30 Hz controller by matching its observation width alone."""
     mode = imitation_mode_from(metadata)
-    if mode == KEEPER_V1 and reward_profile_from(metadata) != GRIP_V2:
-        raise ValueError(f"keeper_v1 requires the grip_v2 reward profile at {checkpoint}")
+    profile = reward_profile_from(metadata)
+    if (mode == KEEPER_V1) != (profile == FIFTY_HZ):
+        raise ValueError(f"The 50hz reward profile and Keeper prior must be used together at {checkpoint}")
     expected = imitation_identity(mode)
-    if (
-        mode == VIDEO_V1
-        and metadata.get("trainer") == "rsl_rl"
-        and metadata.get("reward_profile") in GRIP_PROFILES
-        and metadata.get("imitation_controller_sha256") == _PRE_TRACKER
-        and expected.get("imitation_controller_sha256") == _TRACKER
-    ):
-        # Do not modify the cached runtime identity or the original checkpoint.
-        expected = {**expected, "imitation_controller_sha256": _PRE_TRACKER}
     verify_imitation_identity(metadata, expected, checkpoint)
     return expected
 
@@ -280,7 +262,7 @@ def episode(env, actor, skill, side, criteria, *, episode_seed):
         if terminated or truncated:
             break
     else:
-        failure = failure or "no_episode_end_at_300_steps"
+        failure = failure or f"no_episode_end_at_{EPISODE_STEPS}_steps"
     if terminated and failure is None:
         failure = "terminated_without_reason"
     if len(samples) > SKILL_STEPS:
@@ -384,6 +366,8 @@ def evaluate(checkpoint_dir, skills, urdf, *, seed, trials, randomize, criteria,
         "base_eval_seed": seed,
         "randomize": randomize,
         "control_hz": CONTROL_HZ,
+        "physics_hz": PHYSICS_HZ,
+        "episode_steps": EPISODE_STEPS,
         "skill_duration_s": MOTION_DURATION,
         "tracking_aggregation": "pooled Euclidean errors on observed skill steps only, including interrupted skills",
         "lateral_coordinate": "Y aligned with the frozen initial robot frame; positive is the robot's left",

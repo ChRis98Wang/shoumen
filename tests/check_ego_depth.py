@@ -9,7 +9,9 @@ import torch
 
 from shoumen.kit_process import open_native_kit
 from shoumen.perception.ego_depth import EGO, EgoBallTrack
+from shoumen.perception.ego_fusion import FORECAST_STEPS
 from shoumen.soccer.shooting import sample_shots
+from shoumen.timing import CONTROL_HZ, PHYSICS_HZ
 
 
 def distribution(values):
@@ -67,7 +69,7 @@ def measure(env, args):
     target = env.body.stance.expand(n, -1)
     for tick in range(161):
         if tick:
-            env.step_physics(target, ticks=10)
+            env.step_physics(target, ticks=PHYSICS_HZ // 100)
         history.append(truth())
         if tick % 10:
             continue
@@ -90,7 +92,7 @@ def measure(env, args):
     weight = (prev[:, 0] - EGO.plane_m) / (prev[:, 0] - cur[:, 0]).clamp_min(1e-6)
     intersection = prev + (cur - prev) * weight[:, None]
     arrived = (tick + weight) / 100
-    eligible = crosses.any(0) & ((env.robot_touch_tick == 0) | (env.robot_touch_tick > arrived * 1000))
+    eligible = crosses.any(0) & ((env.robot_touch_tick == 0) | (env.robot_touch_tick > arrived * PHYSICS_HZ))
     report = dict(seed=args.seed, config=asdict(EGO), shots=n, rolling=shots.rolling.sum().item(),
                   crossed_before_contact=eligible.sum().item())
     for name, camera, rows, false_hits in zip(("nominal", "randomized"), cameras, results, empty):
@@ -120,7 +122,7 @@ def measure(env, args):
                             centre_within_5cm=(error <= 0.05).sum().item(),
                             first_lead_s=distribution(lead),
                             at_least_300ms=int((lead >= .300).sum()),
-                            at_least_233ms=int((lead >= 7/30).sum()),
+                            lead_for_first_intercept=int((lead >= min(FORECAST_STEPS) / CONTROL_HZ).sum()),
                             roll_predictions=int((found & shots.rolling).sum()),
                             flight_predictions=int((found & ~shots.rolling).sum()),
                             first_crossing_error_m=distribution(torch.cat(first)),

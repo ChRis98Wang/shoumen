@@ -5,6 +5,8 @@ from pathlib import Path
 
 import numpy as np
 
+from shoumen.timing import CONTROL_HZ
+
 
 CROWD_PATH = "/World/Robots"
 PROTOTYPES_PATH = f"{CROWD_PATH}/Prototypes"
@@ -248,9 +250,9 @@ def write_crowd_stage(output, urdf, names, poses, valid=None):
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     stage.SetStartTimeCode(0)
-    stage.SetEndTimeCode(30)
-    stage.SetFramesPerSecond(30)
-    stage.SetTimeCodesPerSecond(30)
+    stage.SetEndTimeCode(CONTROL_HZ)
+    stage.SetFramesPerSecond(CONTROL_HZ)
+    stage.SetTimeCodesPerSecond(CONTROL_HZ)
     materials = {}
 
     def color(geometry, rgba):

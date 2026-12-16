@@ -20,7 +20,9 @@ WHEELS = ("RL_FOOT_Joint", "RR_FOOT_Joint")
 FOOT_LINKS = tuple(f"{leg}_FOOT_Link" for leg in LEGS)
 HIP_KNEE_KP = 50.0
 HIP_KNEE_KD = 1.0
-WHEEL_DAMPING_KD = 1.0  # N·m·s/rad
+# The rear wheels have ~8.4e-4 kg m² axial inertia. At 2 ms, 1.0 would make
+# the explicit free-wheel damping factor |1 - dt * Kd / I| exceed one.
+WHEEL_DAMPING_KD = 0.5  # N·m·s/rad
 # Clears the URDF's rear wheel cylinders at the nominal, horizontal pose.
 BASE_HEIGHT_M = 0.395
 

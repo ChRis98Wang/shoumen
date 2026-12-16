@@ -10,8 +10,8 @@ import torch
 
 from scripts import pack_server as server, pack_share as share, restore_share
 from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1, imitation_identity
-from shoumen.learning.keeper_motion import ARCHIVE, PORTABLE, portable_reference, read_keeper_archive
-from shoumen.learning.reward_profiles import GRIP_V1, GRIP_V2, reward_identity
+from shoumen.learning.keeper_motion import ARCHIVE, PORTABLE, portable_reference
+from shoumen.learning.reward_profiles import FIFTY_HZ, reward_identity
 from test_keeper_motion import _fixture
 
 
@@ -40,12 +40,12 @@ def source(tmp_path, monkeypatch):
     monkeypatch.setattr(share, "sources", lambda root: {})
     path = tmp_path / ARCHIVE.name
     _fixture(path)
-    return dict(imitation_identity(VIDEO_V1), imitation_mode=KEEPER_V1,
-                imitation_reference_sha256=read_keeper_archive(path).fingerprint)
+    monkeypatch.setattr("shoumen.learning.keeper_motion.ARCHIVE", path)
+    return {**imitation_identity(KEEPER_V1), **reward_identity(FIFTY_HZ)}
 
 
 def test_server_keeper_opt_in_and_pinned_checkpoint(tmp_path, source):
-    checkpoint = _trio(tmp_path / "low", 3, dict(source, reward_profile=GRIP_V2))
+    checkpoint = _trio(tmp_path / "low", 3, source)
     for case, options in (("plain", {}), ("first", {"with_keeper": True}), ("snapshot", {"checkpoint": checkpoint})):
         output = tmp_path / f"{case}.tar.gz"
         server.pack(output, **options)
@@ -68,13 +68,9 @@ def test_server_keeper_opt_in_and_pinned_checkpoint(tmp_path, source):
 def test_keeper_share_and_restore_check_all_links(tmp_path, source, monkeypatch, same_trio):
     urdf = tmp_path / "robot.urdf"
     urdf.write_text("<robot/>")
-    base = {**imitation_identity(VIDEO_V1), **reward_identity(GRIP_V1)}
-    parent = _trio(tmp_path / "parent", 2, base)
-    migration = dict(base, updates=2, source=str(parent), manifest_sha256=_digest(parent / "manifest.json"),
-                     checkpoint_sha256={p.name: _digest(p) for p in parent.glob("*.pt")})
-    identity = {**source, **reward_identity(GRIP_V2, migration)}
+    identity = source
     low = _trio(tmp_path / "training/milestones/update_0000003", 3, identity)
-    frozen = low if same_trio else _trio(tmp_path / "planner-skill", 1, base)
+    frozen = low if same_trio else _trio(tmp_path / "planner-skill", 1, identity)
     settings = low.parent.parent / "run.json"
     settings.write_text(json.dumps(dict(identity, urdf_sha256=_digest(urdf))))
     planner, calibration = tmp_path / "latest.pt", tmp_path / "camera.json"
@@ -86,7 +82,7 @@ def test_keeper_share_and_restore_check_all_links(tmp_path, source, monkeypatch,
                 low_level_sha256={p.stem: _digest(p) for p in frozen.glob("*.pt")})
     torch.save(dict(format="shoumen-planner-ppo-v1", identity=high, updates=1), planner)
     out = tmp_path / "private.zip"
-    args = dict(low=low, frozen=frozen, parent=parent, planner=planner, calibration=calibration)
+    args = dict(low=low, frozen=frozen, planner=planner, calibration=calibration)
     share.pack(out, **args)
     root = tmp_path / "receiver/shoumen"
     with ZipFile(out) as archive:
@@ -95,7 +91,7 @@ def test_keeper_share_and_restore_check_all_links(tmp_path, source, monkeypatch,
     assert f"{_digest(root / PORTABLE)}  {PORTABLE}" in (root / "incoming/SHA256SUMS").read_text().splitlines()
     exported = share.read_pt(root / share.PLANNER)
     directory = exported["low_level_directory"]
-    assert directory == (server.CHECKPOINT_DIR if same_trio else f"{server.GRIP_V1_MILESTONES}/update_0000001")
+    assert directory == (server.CHECKPOINT_DIR if same_trio else "incoming/planner/frozen")
     assert exported["identity"]["low_level_sha256"] == {
         name: _digest(root / directory / f"{name}.pt") for name in server.SKILLS
     }
@@ -128,3 +124,32 @@ def test_keeper_share_and_restore_check_all_links(tmp_path, source, monkeypatch,
     for file in (settings, root / "incoming/low_run.json"):
         file.write_text(json.dumps(dict(json.loads(file.read_text()), imitation_mode=VIDEO_V1)))
     reject_mixed()
+
+
+def test_standalone_50hz_run_has_no_migration_or_planner(tmp_path, source, monkeypatch):
+    urdf = tmp_path / "robot.urdf"
+    urdf.write_text("<robot/>")
+    low = _trio(tmp_path / "training/milestones/update_0000003", 3, source)
+    settings = low.parent.parent / "run.json"
+    settings.write_text(json.dumps(dict(source, urdf_sha256=_digest(urdf))))
+    out = tmp_path / "low.zip"
+    share.pack(out, low=low)
+    root = tmp_path / "receiver/shoumen"
+    with ZipFile(out) as archive:
+        archive.extractall(root.parent)
+    assert not (root / share.PLANNER).exists()
+    monkeypatch.setattr(restore_share, "ROOT", root)
+    restore_share.restore(root / "new", urdf)
+    restored = json.loads((root / "new/run.json").read_text())
+    assert restored["resume_from"] is None
+    assert "reward_migration" not in restored
+    assert restored["physics_hz"] == 500 and restored["control_hz"] == 50
+    assert restored["reward_profile"] == FIFTY_HZ
+    assert restored["imitation_mode"] == KEEPER_V1
+    for bad in (dict(control_hz=30), dict(physics_hz=1000), dict(reward_migration={})):
+        settings.write_text(json.dumps(dict(source, urdf_sha256=_digest(urdf), **bad)))
+        with pytest.raises(ValueError):
+            share.pack(tmp_path / "bad.zip", low=low)
+        assert not (tmp_path / "bad.zip").exists()
+    with pytest.raises(ValueError, match="parent"):
+        share.pack(tmp_path / "bad.zip", low=low, parent=low)

@@ -4,6 +4,8 @@ import math
 
 import numpy as np
 
+from shoumen.timing import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ
+
 
 GROUND_FRICTION = (0.5, 4.5)  # IROS 2023, §III-C
 # The IROS text also prints (0.5, 4.5) for restitution, including values
@@ -32,7 +34,7 @@ class DynamicsRandomization:
     """
 
     def __init__(self, manager, ground_id, robot, rng: np.random.Generator, enabled=True,
-                 *, dt=0.001, episode_seconds=10.0):
+                 *, dt=1 / PHYSICS_HZ, episode_seconds=EPISODE_STEPS / CONTROL_HZ):
         if not math.isfinite(dt) or dt <= 0 or not math.isfinite(episode_seconds) or episode_seconds <= 0:
             raise ValueError("dt and episode_seconds must be finite and positive")
         model = manager.get_model()
@@ -157,7 +159,7 @@ class DynamicsRandomization:
         return True
 
     def measure(self, q, rpy) -> tuple[np.ndarray, np.ndarray]:
-        """Sample encoder/orientation noise and apply the episode's 30 Hz delay."""
+        """Sample encoder/orientation noise and apply the episode's zero- or one-control-frame delay."""
         q = np.asarray(q, dtype=np.float32)
         rpy = np.asarray(rpy, dtype=np.float32)
         if q.shape != (12,) or rpy.shape != (3,):

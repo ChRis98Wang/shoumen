@@ -22,7 +22,8 @@ import torch
 from shoumen.learning.motion import SKILL_NAMES
 from shoumen.learning.front_pair import GAP_MIN_M, GAP_MAX_M
 from shoumen.learning.rewards import PlannerRewardConfig
-from shoumen.learning.shot_reward import CATCH_V2, catch_identity
+from shoumen.learning.shot_reward import CATCH, CATCH_V2, catch_identity
+from shoumen.timing import PHYSICS_HZ
 from shoumen.learning.planner import (
     ACTION_DIM, CONTINUOUS_ACTION_DIM, CONTROL_HZ, CONTROLS_PER_STEP, OBS_DIM, PLANNER_HZ, SKILLS,
     UpdateVerification, collect_rollout, make_policy, policy_observation, update_policy,
@@ -68,7 +69,7 @@ def _require_relative(env):
 
 def predictor_for_launch(explicit, checkpoint):
     if explicit is None and checkpoint is None:
-        raise ValueError("Pass --predictor with the frozen 13/14/15 GRU")
+        raise ValueError("Pass --predictor with the frozen 50 Hz forecast GRU")
     path = Path(explicit) if explicit is not None else Path(checkpoint).with_name("predictor.pt")
     if not path.is_file():
         raise ValueError("Missing predictor.pt next to the Planner. Supply --predictor.")
@@ -121,12 +122,12 @@ def _environment_identity(env) -> dict:
         "low_level_sha256": {name: info["sha256"] for name, info in env.low_level_metadata.items()},
         "legacy_baseline": env.cfg.allow_legacy_skills,
         "obs_dim": OBS_DIM, "action_dim": ACTION_DIM, "continuous_action_dim": CONTINUOUS_ACTION_DIM,
-        "planner_hz": PLANNER_HZ, "control_hz": CONTROL_HZ,
+        "planner_hz": PLANNER_HZ, "control_hz": CONTROL_HZ, "physics_hz": PHYSICS_HZ,
         **vision,
         "gap_command_m": [GAP_MIN_M, GAP_MAX_M],
-        "retention_protocol": "opposed-front-toes-120deg-100ticks-3controls-v1",
+        "retention_protocol": "opposed-front-toes-120deg-100ms-contact-100ms-stable-v2",
         "paper_reward": getattr(env.cfg, "paper_reward", asdict(PlannerRewardConfig())),
-        "paper_reward_per_control_scale": getattr(env.cfg, "paper_reward_per_control_scale", 1 / 180),
+        "paper_reward_per_control_scale": getattr(env.cfg, "paper_reward_per_control_scale", CATCH.paper_scale),
         "retention_bonus": getattr(env.cfg, "retention_bonus", 1.0),
         "goal_penalty": getattr(env.cfg, "goal_penalty", 2.0),
         "fall_penalty": getattr(env.cfg, "fall_penalty", 1.0),
@@ -141,6 +142,10 @@ def _load_checkpoint(path):
     if not isinstance(identity, dict):
         raise ValueError("Planner checkpoint is missing its identity")
     _check_protocol(identity.get("vision_mode"), identity.get("planner_reward"), identity.get("legacy_baseline"))
+    if (identity.get("planner_hz"), identity.get("control_hz"), identity.get("physics_hz")) != (
+        PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ
+    ):
+        raise ValueError("Planner checkpoint clock mismatch. Use a 10/50/500 Hz checkpoint.")
     if not identity.get("predictor_sha256"):
         raise ValueError("Planner checkpoint is missing its frozen predictor identity")
     return checkpoint

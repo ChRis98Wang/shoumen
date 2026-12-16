@@ -11,10 +11,11 @@ from pathlib import Path
 from shoumen.perception.head_camera import MOUNT_POS_BASE
 from shoumen.assets.t1_body import (
     DEFAULT_URDF, FOOT_LINKS, HIP_KNEE_KD, HIP_KNEE_KP, STANDING,
-    T1Body,
+    T1Body, WHEEL_DAMPING_KD,
 )
+from shoumen.timing import PHYSICS_HZ
 
-DT = 0.001
+DT = 1 / PHYSICS_HZ
 ACTIVE_CONTACT_N = 0.20
 
 
@@ -75,7 +76,7 @@ def check_wheel_damping(sim, robot):
             robot.apply_wheel_damping(state)
             delta = state.body_f.numpy() - before
             expected = np.zeros_like(delta)
-            expected[children, 3:] = -np.asarray(rates)[:, None] * world_axes
+            expected[children, 3:] = -WHEEL_DAMPING_KD * np.asarray(rates)[:, None] * world_axes
             expected[parents, 3:] = -expected[children, 3:]
             np.testing.assert_allclose(delta, expected, rtol=1e-6, atol=1e-6)
 
@@ -216,7 +217,8 @@ def smoke(urdf, steps):
                 leg_joint_count=len(robot.leg_qd), wheel_joint_count=len(robot.wheel_qd),
                 nominal_leg_targets_rad=STANDING,
                 leg_effort_limits_nm=robot.leg_effort_limits.tolist(),
-                leg_pd_gains=(HIP_KNEE_KP, HIP_KNEE_KD), wheel_damping_checks=wheel_damping,
+                leg_pd_gains=(HIP_KNEE_KP, HIP_KNEE_KD), wheel_damping_nm_s_per_rad=WHEEL_DAMPING_KD,
+                wheel_damping_checks=wheel_damping,
                 max_applied_leg_effort_nm=max_effort.tolist(), max_active_wheel_command_nm=max_wheel_command.tolist(),
                 effort_probe_saturated_joints=probe_saturated,
                 saturated_leg_joints=int((max_effort == robot.leg_effort_limits).sum()),
@@ -237,7 +239,7 @@ def smoke(urdf, steps):
 def main():
     parser = ArgumentParser()
     parser.add_argument("--urdf", type=Path, default=DEFAULT_URDF)
-    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--steps", type=int, default=PHYSICS_HZ)
     args = parser.parse_args()
     if args.steps < 2:
         parser.error("--steps must be at least 2")

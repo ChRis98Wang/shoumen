@@ -123,7 +123,7 @@ def run_suite(urdf: Path | None) -> dict:
         Check("native_training_and_resume", "check_training.py", urdf_args, cuda=True),
     ]
     for backend in ("newton_xpbd", "ovphysx"):
-        for step, label in (("0.001", "1ms"), ("0.0005", "0.5ms")):
+        for step, label in (("0.002", "2ms"), ("0.001", "1ms"), ("0.0005", "0.5ms")):
             args = ("--backend", backend, "--dt", step)
             checks.append(Check(f"ball_{backend}_{label}", "isaac_smoke.py", args, ovphysx=backend == "ovphysx"))
 

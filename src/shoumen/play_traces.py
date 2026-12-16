@@ -187,7 +187,7 @@ class LaneTrace:
 
 
 class PlannerGuides:
-    """Sample each 30 Hz control window before a 10 Hz planner autoreset."""
+    """Sample each 50 Hz control window before a 10 Hz planner autoreset."""
 
     def __init__(self, env, lanes):
         self.env = env

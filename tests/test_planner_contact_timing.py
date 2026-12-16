@@ -23,7 +23,7 @@ def test_inactivity_distinguishes_seeing_the_ball_from_choosing_to_wait():
     }
 
 
-def shot(skill="jump", decision=2, front=633, reached=True):
+def shot(skill="jump", decision=2, front=320, reached=True):
     return {
         "lane": 0,
         "skill": skill,
@@ -36,22 +36,22 @@ def shot(skill="jump", decision=2, front=633, reached=True):
 
 def test_different_clocks_and_diagnostic_boundaries():
     rows = [
-        shot(front=583),
-        shot(front=683),
-        shot(front=582, reached=False),
-        shot("dive", front=751),
+        shot(front=295),
+        shot(front=345),
+        shot(front=294, reached=False),
+        shot("dive", front=376),
         shot("sidestep", front=None),
         shot("stand", decision=None, front=50, reached=False),
     ]
     r = contact_timing(
-        rows, preparation=6, planner_hz=10, control_hz=30, physics_hz=1000
+        rows, preparation=10, planner_hz=10, control_hz=50, physics_hz=500
     )
     assert [row["key_tick"] for row in r["committed_offsets"]] == [
-        633,
-        633,
-        633,
-        700,
-        666,
+        320,
+        320,
+        320,
+        350,
+        330,
     ]
     assert r["committed"] == 5 and r["stand_front_contacts"] == 1
     assert r["front"] == {
@@ -67,22 +67,22 @@ def test_different_clocks_and_diagnostic_boundaries():
     assert r["front_by_skill"]["sidestep"]["median_ms"] is None
 
 
-def test_no_implicit_prep_for_legacy_shots():
+def test_no_implicit_prep_for_unprepared_shots():
     r = contact_timing(
-        [shot(decision=0, front=233)],
+        [shot(decision=0, front=120)],
         preparation=0,
         planner_hz=10,
-        control_hz=30,
-        physics_hz=1000,
+        control_hz=50,
+        physics_hz=500,
     )
     assert r["front"]["median_ms"] == 0
     with pytest.raises(ValueError, match="Invalid clock"):
-        contact_timing([], preparation=0, planner_hz=12, control_hz=30, physics_hz=1000)
+        contact_timing([], preparation=0, planner_hz=12, control_hz=50, physics_hz=500)
     with pytest.raises(ValueError, match="decision time"):
         contact_timing(
             [shot(decision=None)],
             preparation=0,
             planner_hz=10,
-            control_hz=30,
-            physics_hz=1000,
+            control_hz=50,
+            physics_hz=500,
         )

@@ -19,7 +19,7 @@ from shoumen.perception.relative_track import proprioception
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MILESTONE = ROOT / "runs/leg50_kd1/paper_newton_gpu4096_grip_v1/milestones/update_0012750"
+DEFAULT_MILESTONE = ROOT / "runs/50hz"
 SEED = 1044
 
 
@@ -117,7 +117,7 @@ def check_control(task):
         all_inputs = torch.stack(dive_inputs)
         low_input = all_inputs[CATCH.preparation_steps:]
         measured_active_gap = torch.stack(measured_gaps)[CATCH.preparation_steps:]
-        assert low_input.shape == (15, 2, GAP_OBS_DIM)
+        assert low_input.shape == (ACTIVE_STEPS, 2, GAP_OBS_DIM)
         torch.testing.assert_close(all_inputs[:, :, -2], expected_gap.expand(duration, -1))
         torch.testing.assert_close(all_inputs[:, :, -1], torch.stack(measured_gaps), atol=2e-5, rtol=0)
         phases = torch.arange(ACTIVE_STEPS, dtype=torch.float32, device=env.device) / ACTIVE_STEPS

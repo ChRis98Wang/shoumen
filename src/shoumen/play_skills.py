@@ -16,20 +16,17 @@ from torch import nn
 from shoumen.evaluate_skills import SKILL_IDS, load_policy
 from shoumen.kit_process import _kit_environment, native_lab_python, open_native_kit
 from shoumen.learning.imitation import imitation_mode_from, saved_imitation_identity, verify_imitation_identity
-from shoumen.learning.reward_profiles import reward_profile_from, saved_reward_identity, verify_reward_identity
+from shoumen.learning.reward_profiles import FIFTY_HZ, reward_profile_from, saved_reward_identity, verify_reward_identity
 from shoumen.learning.motion import SKILL_NAMES
 
 
-DEFAULT_RUN = Path("runs/leg50_kd1/paper_newton_gpu4096")
-GRIP_RUN = Path("runs/leg50_kd1/paper_newton_gpu4096_grip_v1")
-PREPARED_RUN = GRIP_RUN.with_name("paper_newton_gpu4096_grip_v2")
+PREPARED_RUN = Path("runs/50hz")
 
 
 def checkpoint_group(directory):
     """Pin one committed generation before reading the three policy files."""
     if directory is None:
-        incoming = Path("incoming/checkpoint")
-        directory = next((p for p in (PREPARED_RUN, GRIP_RUN, DEFAULT_RUN) if (p / "progress.json").is_file()), incoming)
+        directory = PREPARED_RUN
     directory = Path(directory).expanduser().resolve()
     if not directory.is_dir():
         raise ValueError(f"No three-skill checkpoint directory at {directory}. Choose a run or milestone with --checkpoint-dir.")
@@ -68,6 +65,8 @@ def load_skill_actors(directory, *, fingerprint=False):
             info.update(checkpoint=str(checkpoint), sha256=sha256)
         else:
             policy, info = load_policy(checkpoint, skill)
+        if reward_profile_from(info) != FIFTY_HZ:
+            raise ValueError(f"Expected a 50hz skill checkpoint at {checkpoint}")
         if identity is None:
             identity = saved_imitation_identity(info)
             reward = saved_reward_identity(info)

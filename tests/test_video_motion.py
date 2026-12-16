@@ -15,7 +15,7 @@ RPY = np.array((.015, -.01, .1))
 
 def test_bezier_attainment_windows_match_reference_and_controller():
     attainment = summarize_bezier_attainment({"imitation_mode": "video_v1", "skills": {}})
-    assert attainment["skill_steps"] == ACTIVE_STEPS == 15
+    assert attainment["skill_steps"] == ACTIVE_STEPS == 25
     for skill in (SIDESTEP, DIVE, JUMP):
         window = attainment["interception_windows"][SKILL_NAMES[skill]]
         event, = [key for key in KEYFRAMES[skill] if key.event == window["event"]]

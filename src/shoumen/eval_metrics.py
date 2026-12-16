@@ -6,18 +6,18 @@ import statistics
 
 import numpy as np
 
+from shoumen.eval_report import VERIFY_STEPS
 from shoumen.evaluate_skills import (
     CONTROL_HZ, SKILL_IDS, SKILL_STEPS, Sample, SkillCriteria, front_key_pose_hit,
     summarize_episode, summarize_side,
 )
 from shoumen.learning.bezier_metrics import TOLERANCE_M
-from shoumen.learning.bezier_reward import KEY_STEPS, BezierRewardConfig
 from shoumen.learning.motion import SKILL_NAMES
+from shoumen.timing import KEY_STEPS
 
 FAILURES = (None, "fall", "self_contact", "tracking_error", "simulation_invalid")
 STAGES = ("wait", "skill", "recover")
 CRITERIA = SkillCriteria()
-VERIFY_STEPS = BezierRewardConfig().stable_recovery_steps
 JOINTS = tuple(f"{leg}_{joint}" for leg in ("FL", "FR", "RL", "RR") for joint in ("HIP_ROLL", "HIP_PITCH", "KNEE"))
 ERROR_COLUMNS = tuple(f"error_{step:02d}_m" for step in range(1, SKILL_STEPS + 1))
 

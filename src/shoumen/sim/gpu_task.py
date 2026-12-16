@@ -14,10 +14,13 @@ from shoumen.learning.motion import (
 from shoumen.learning.observations import skill_observation
 from shoumen.learning.rewards import ControlRewardConfig, control_reward
 from shoumen.sim.low_level import (
-    ACTIVE_STEPS, CONTROL_HZ, EPISODE_STEPS, FILTER_HZ, MAX_TRACKING_ERROR_M, PHYSICS_HZ,
+    FILTER_HZ, MAX_TRACKING_ERROR_M,
     QUALITY_FIRST_STEP, QUALITY_LAST_STEP, QUALITY_STEPS, action_scale, reference_table,
 )
 from shoumen.sim.randomization import SENSOR_DELAY_MAX_FRAMES, SENSOR_STD_RAD
+from shoumen.timing import (
+    ACTIVE_STEPS, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, WAIT_MIN_STEPS, WAIT_MAX_STEPS,
+)
 
 
 WAIT, ACTIVE, RECOVER = range(3)
@@ -148,7 +151,8 @@ class T1GPUEnv:
         return sample
 
     def _reset_episodes(self, mask, side=None):
-        start = torch.randint(6, 31, (self.num_envs,), device=self.device, generator=self._rng)
+        start = torch.randint(WAIT_MIN_STEPS, WAIT_MAX_STEPS + 1, (self.num_envs,),
+                              device=self.device, generator=self._rng)
         coefficients = 2 * torch.rand((self.num_envs, 4, 3), device=self.device, dtype=self._stance.dtype,
                                       generator=self._rng) - 1
         if side is not None:
@@ -225,12 +229,10 @@ class T1GPUEnv:
                 or actions.dtype != self._stance.dtype):
             raise ValueError("Expected float32 actions with shape [num_envs, 12] on the simulator device")
         torch._assert_async(actions.abs().le(1.00001).all(), "Expected finite normalized commands in [-1, 1]")
-        target = (self._stance + self._action_scale * actions).clamp(self.physics.lower_limits,
-                                                                   self.physics.upper_limits)
-        # All worlds share the simulator clock. Every 30 control windows cover
-        # 1,000 physics ticks, independent of when a particular row resets.
-        substeps = ((self._control_frame + 1) * PHYSICS_HZ // CONTROL_HZ
-                    - self._control_frame * PHYSICS_HZ // CONTROL_HZ)
+        # Preserve the effective pre-clamp target after any idle mask for diagnostic traces.
+        self._raw_target = self._stance + self._action_scale * actions
+        target = self._raw_target.clamp(self.physics.lower_limits, self.physics.upper_limits)
+        substeps = PHYSICS_STEPS_PER_CONTROL
         dt = substeps / PHYSICS_HZ
         self._filtered.lerp_(target, -math.expm1(-math.tau * FILTER_HZ * dt))
         return ControlWindow(target, self._filtered, substeps)

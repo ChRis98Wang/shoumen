@@ -7,12 +7,18 @@ import gzip
 from hashlib import file_digest
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 
 
-HZ = 30
-LAST_ACTION = 15
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from shoumen.eval_report import matches_protocol
+from shoumen.timing import CONTROL_HZ as HZ, ACTION_STEPS as LAST_ACTION
+
+
+HUNDRED_MS = HZ // 10
+EARLY_FALL_STEPS = round(HZ * 0.267)  # Preserve the earlier 267 ms diagnostic window.
 WINDOWS = np.arange(0, LAST_ACTION + 2*HZ + 1)
 SKILLS = ("sidestep", "dive", "jump")
 SIDES = ("left", "right")
@@ -59,7 +65,7 @@ def motion(cfg, trace):
     if joint_abs.shape[-1] != len(JOINT_NAMES) or not np.isfinite(joint_abs[valid]).all():
         raise ValueError("Expected 12 finite leg errors in every measured window")
     pitch_rate = np.full_like(pitch, np.nan)
-    pitch_rate[:, 3:] = (pitch[:, 3:] - pitch[:, :-3]) * (HZ / 3)
+    pitch_rate[:, HUNDRED_MS:] = (pitch[:, HUNDRED_MS:] - pitch[:, :-HUNDRED_MS]) * (HZ / HUNDRED_MS)
     final = (i, end-1)
     complete = (valid_end == end) & (end >= start)
     terminal_yaw = angle_change(angles[final][:, 2], yaw0)
@@ -168,7 +174,7 @@ def group_summary(rows, series, ids, threshold):
         occurrences = np.bincount(offenders, minlength=len(JOINT_NAMES))
         time.append(dict(
             frame=int(t), n=alive, pitch=median(column("pitch")), z=median(column("z_cm")),
-            pitch_rate=median(column("pitch_rate")) if t >= 3 else None, yaw_abs=median(abs(column("yaw"))),
+            pitch_rate=median(column("pitch_rate")) if t >= HUNDRED_MS else None, yaw_abs=median(abs(column("yaw"))),
             front=int(column("front").sum()), rear=int(column("rear").sum()),
             support4=int((column("support") == 4).sum()),
             joints_ok=int((deviations < JOINT_LIMIT_RAD).sum()),
@@ -194,7 +200,7 @@ def group_summary(rows, series, ids, threshold):
     return dict(
         n=total, counts=counts, failures=dict(failures), gap=gap_response(selected), returns=reward_summary(selected),
         failed_in_recovery=sum(bool(r["failure"]) and r["end_stage"] == "recover" for r in selected),
-        early_falls=sum(r["recovery_steps"] <= 8 for r in actions),
+        early_falls=sum(r["recovery_steps"] <= EARLY_FALL_STEPS for r in actions),
         fall_after_s=median([r["recovery_steps"]/HZ for r in actions]),
         passed_yaw_deg=median(yaw[passed]), passed_drift_cm=median(drift[passed]),
         passed_away=int((passed & (yaw > 90.)).sum()), passed_facing=int((passed & within).sum()),
@@ -236,8 +242,9 @@ def diagnostic_csv(folder, rows, series, threshold):
             facing = bool(abs(yaw) <= threshold)
             writer.writerow((r["batch"], r["lane"], r["skill"], r["side"], r["trial"], r["episode_pass"],
                              r["stable_last_second"], number(yaw), number(series["final_lateral_cm"][i]),
-                             number(series["pitch"][i, 15]), number(series["z_cm"][i, 15]),
-                             number(series["pitch"][i, 18]), number(series["pitch_rate"][i, 15]), facing,
+                             number(series["pitch"][i, LAST_ACTION]), number(series["z_cm"][i, LAST_ACTION]),
+                             number(series["pitch"][i, LAST_ACTION + HUNDRED_MS]),
+                             number(series["pitch_rate"][i, LAST_ACTION]), facing,
                              facing and r["episode_pass"] and r["stable_last_second"],
                              number(series["start_offset_cm"][i])))
 
@@ -254,7 +261,7 @@ def main():
     cfg = report["config"]
     if not cfg["save_traces"]:
         parser.error("Motion diagnostics require scripts/eval.py --save-traces")
-    if cfg["control_hz"] != HZ or cfg["version"] != "native-grip-v1":
+    if not matches_protocol(cfg):
         parser.error("Unsupported evaluation protocol")
     if cfg != read(folder/"config.json"):
         raise ValueError("Report and evaluation settings disagree")
@@ -270,6 +277,7 @@ def main():
                 raise ValueError("Summary and trace results disagree")
     diagnostic_csv(folder, rows, series, args.yaw_deg)
     payload = dict(update=cfg["update"], seed=cfg["seed"], threshold=args.yaw_deg, groups=counts,
+                   hz=HZ, physics_hz=cfg["physics_hz"], steps=LAST_ACTION, early_fall_steps=EARLY_FALL_STEPS,
                    mode="nominal" if not cfg["randomize"] else "no_pulse" if cfg["suppress_pulse"] else "randomized")
     if cfg.get("tracker_dr"):
         payload["tracker_dr"] = cfg["tracker_dr"]

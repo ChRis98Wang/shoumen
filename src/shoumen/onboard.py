@@ -7,9 +7,8 @@ import torch
 from torch import nn
 
 from shoumen.assets.t1_joints import STANDING
-from shoumen.learning.bezier_reward import ACTION_STEPS, CONTROL_HZ
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, CONTROLS_PER_STEP, PHYSICS_HZ, PLANNER_HZ, PREPARATION_STEPS
 from shoumen.learning.front_pair import GAP_DEFAULT_M, GAP_MAX_M, GAP_MIN_M, decode_gap
-from shoumen.learning.grip_v2 import GRIP
 from shoumen.perception.depth_cnn import CHANNELS
 from shoumen.perception.ego_depth import EGO
 from shoumen.perception.ego_fusion import FORECAST_STEPS, exposure, fusion_layout
@@ -57,7 +56,8 @@ def _load_actor(saved, track, device):
         vision_mode="relative-depth", planner_reward="catch_v2", legacy_baseline=False,
         action_protocol="wait-for-relative-forecast-conditional-command-v1",
         observation_protocol="relative-depth-pool32-proprio-gru-v4",
-        obs_dim=205, action_dim=14, continuous_action_dim=13, planner_hz=10, control_hz=30,
+        obs_dim=205, action_dim=14, continuous_action_dim=13,
+        planner_hz=PLANNER_HZ, control_hz=CONTROL_HZ, physics_hz=PHYSICS_HZ,
         predictor_shape=[4, 52], forecast_steps=list(FORECAST_STEPS), activation="ELU",
         predictor_sha256=track.sha256, predictor_protocol=track.protocol,
         calibration_sha256=track.calibration_sha256, fused_sensors=fusion_layout(cnn=True, pooled=True),
@@ -66,14 +66,14 @@ def _load_actor(saved, track, device):
     for key, value in expected.items():
         if identity.get(key) != value:
             raise ValueError(f"Incompatible egocentric Planner field: {key}")
-    if identity["catch"]["preparation_steps"] != GRIP.preparation_steps:
+    if identity["catch"]["preparation_steps"] != PREPARATION_STEPS:
         raise ValueError("Mismatched skill preparation clock")
     with torch.random.fork_rng(devices=[]):
         return _Actor(saved["policy"], identity["skills"]).to(device)
 
 
 class EgocentricPlanner:
-    """Call reset once per attempt, push_depth on arrival and control at 30 Hz.
+    """Call reset once per attempt, push_depth on arrival and control at 50 Hz.
 
     Inputs are single-robot arrays in SI units. All times are monotonic seconds
     on the same clock. Serialize callbacks. The only output is a high-level request.
@@ -157,7 +157,7 @@ class EgocentricPlanner:
 
     @torch.inference_mode()
     def control(self, stamp_s, *, q, tilt, target):
-        """Record a completed 30 Hz cycle. Return None between decisions or a [14] tensor.
+        """Record a completed 50 Hz cycle. Return None between decisions or a [14] tensor.
 
         target is the clipped, pre-filter joint target for the completed cycle.
         Only a nonzero skill requests a new action. A wait does not cancel an earlier skill.
@@ -170,14 +170,14 @@ class EgocentricPlanner:
         if not .5 <= dt * CONTROL_HZ < 1.5:
             self._epoch = None
             self.last_observation = None
-            raise ValueError("Expected consecutive 30 Hz control windows. Reset in stance before reuse.")
+            raise ValueError("Expected consecutive 50 Hz control windows. Reset in stance before reuse.")
         row = torch.cat((self._vector(q, 12), self._vector(tilt, 2)))
         target = self._vector(target, 12)
         self._sensors = torch.cat((self._sensors[:, 1:], row[None, None]), 1)
         self._targets = torch.cat((self._targets[:, 1:], target[None, None]), 1)
         self._time_s = now
         self._ticks += 1
-        if self._ticks % 3:
+        if self._ticks % CONTROLS_PER_STEP:
             return None
         age = 0 if self._start is None else self._ticks - self._start
         phase = self.stance.new_tensor([max(0, min(age, ACTION_STEPS)) / ACTION_STEPS])
@@ -195,5 +195,5 @@ class EgocentricPlanner:
             self._skill = action[:, 0].long()
             self._coefficients = action[:, 1:13].clone()
             self._gap = decode_gap(action[:, 13])
-            self._start = self._ticks + GRIP.preparation_steps
+            self._start = self._ticks + PREPARATION_STEPS
         return action[0]

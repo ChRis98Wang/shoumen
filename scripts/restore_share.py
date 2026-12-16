@@ -1,6 +1,5 @@
-"""Prepare a new, writable grip_v2 run from an unpacked Shoumen snapshot."""
+"""Prepare a new, writable 50 Hz run from an unpacked Shoumen snapshot."""
 from argparse import ArgumentParser
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -14,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 def restore(output, urdf):
     from shoumen.learning.imitation import KEEPER_V1, saved_imitation_identity, verify_imitation_identity
+    from shoumen.learning.reward_profiles import FIFTY_HZ, reward_identity, verify_reward_identity
 
     if __package__:
         from .evaluate_milestone import asset_identity, validate_milestone
@@ -27,25 +27,23 @@ def restore(output, urdf):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Choose a new training directory: {output}")
     run = json.loads(settings.read_text())
-    parent = ROOT / run["resume_from"]
     model = asset_identity(urdf)
     manifest = json.loads((source / "manifest.json").read_text())
     identity = saved_imitation_identity(manifest)
     verify_imitation_identity(run, identity, settings)
-    if identity.get("imitation_mode") == KEEPER_V1:
-        from shoumen.learning.keeper_motion import portable_reference
+    if identity.get("imitation_mode") != KEEPER_V1:
+        raise ValueError("Expected 50 Hz Keeper training settings")
+    from shoumen.learning.keeper_motion import portable_reference
 
-        portable_reference(ROOT, expected=identity["imitation_reference_sha256"])
-    validate_milestone(parent, model)
+    portable_reference(ROOT, expected=identity["imitation_reference_sha256"])
+    reward = reward_identity(FIFTY_HZ)
+    verify_reward_identity(manifest, reward, source / "manifest.json")
+    verify_reward_identity(run, reward, settings)
     validate_milestone(source, model)
-    history = manifest["reward_migration"]
-    if (run["reward_profile"] != "grip_v2" or run["reward_migration"] != history
-            or run["urdf_sha256"] != model["urdf_sha256"] or not manifest["all_skills_at_update"]):
-        raise ValueError("Run settings and snapshot do not match")
-    for filename, fingerprint in {"manifest.json": history["manifest_sha256"], **history["checkpoint_sha256"]}.items():
-        if sha256((parent / filename).read_bytes()).hexdigest() != fingerprint:
-            raise ValueError(f"Migration source differs for {filename}")
-    run.update(urdf=str(urdf), resume_from=str(parent.resolve()))
+    if (run.get("resume_from") or run.get("source") or run["urdf_sha256"] != model["urdf_sha256"]
+            or not manifest["all_skills_at_update"]):
+        raise ValueError("Run settings and 50 Hz snapshot do not match")
+    run.update(urdf=str(urdf))
     output.parent.mkdir(exist_ok=True, parents=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
         work = Path(tmp) / "new"
@@ -59,7 +57,7 @@ def restore(output, urdf):
         (work / "run.json").write_text(json.dumps(run, indent=2) + "\n")
         (work / "progress.json").write_text(json.dumps(manifest, indent=2) + "\n")
         work.rename(output)
-    print(f"Restored grip_v2 update {manifest['updates']} into {output}")
+    print(f"Restored 50 Hz update {manifest['updates']} into {output}")
 
 
 if __name__ == "__main__":

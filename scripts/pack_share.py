@@ -97,46 +97,61 @@ def read_pt(path):
     return torch.load(server.required_file(path), map_location="cpu", weights_only=True)
 
 
-def add_trio(files, directory, profile, migration=None):
+def add_trio(files, directory, *, frozen=False):
+    """Check policy identity and clocks before relocating a 50 Hz trio."""
     from shoumen.learning.imitation import KEEPER_V1, saved_imitation_identity, verify_imitation_identity
+    from shoumen.learning.reward_profiles import FIFTY_HZ, reward_identity, verify_reward_identity
 
     group = server.checkpoint_files(directory)
     manifest = server.read_json(directory / "manifest.json", "trio")
     identity = saved_imitation_identity(manifest)
-    if identity.get("imitation_mode") == KEEPER_V1 and profile != "grip_v2":
-        raise ValueError("keeper_v1 requires a grip_v2 checkpoint")
+    if identity.get("imitation_mode") != KEEPER_V1:
+        raise ValueError("50hz snapshots require the Keeper prior")
+    reward = reward_identity(FIFTY_HZ)
+    verify_reward_identity(manifest, reward, directory / "manifest.json")
     u = manifest["updates"]
-    if manifest["reward_profile"] != profile or not manifest["all_skills_at_update"]:
-        raise ValueError(f"Expected a single {profile} update at {directory}")
-    prefix = server.CHECKPOINT_DIR if migration else f"{server.GRIP_V1_MILESTONES}/update_{u:07d}"
+    if not manifest["all_skills_at_update"]:
+        raise ValueError(f"Expected a single 50hz update at {directory}")
+    prefix = "incoming/planner/frozen" if frozen else server.CHECKPOINT_DIR
     if f"{prefix}/manifest.json" in files:
         raise ValueError("Duplicate skill group")
-    for name in server.SKILLS:
+    for skill, name in enumerate(server.SKILLS, 1):
         payload = read_pt(group[f"{server.CHECKPOINT_DIR}/{name}.pt"])
         meta = payload["infos"]
         verify_imitation_identity(meta, identity, directory / f"{name}.pt")
-        if (meta["reward_profile"] != profile or meta["updates"] != u or meta["obs_dim"] != 438
+        verify_reward_identity(meta, reward, directory / f"{name}.pt")
+        if (meta["skill_id"] != skill or meta["updates"] != u or meta["obs_dim"] != 438
                 or any(meta[k] != manifest["skills"][name][k] for k in ("seed", "sample_steps", "updates"))):
             raise ValueError(f"Inconsistent {name} snapshot")
         meta["urdf"] = ASSET
-        if migration:
-            if meta["reward_migration"] != manifest["reward_migration"]:
-                raise ValueError("Mixed migration sources")
-            meta["reward_migration"] = migration
-            meta["origin"]["checkpoint"] = f"{migration['source']}/{name}.pt"
-            if meta.get("last_metric") is not None:
-                meta["last_metric"]["reward_migration"] = migration
         files[f"{prefix}/{name}.pt"] = pt_bytes(payload)
-    if migration:
-        manifest["reward_migration"] = migration
     files[f"{prefix}/manifest.json"] = encode(manifest)
     return prefix
+
+
+def add_low_snapshot(files, low):
+    """A 50 Hz run has no migration parent and does not need a Planner."""
+    from shoumen.learning.imitation import saved_imitation_identity, verify_imitation_identity
+    from shoumen.learning.reward_profiles import saved_reward_identity, verify_reward_identity
+
+    manifest = server.read_json(server.required_file(low / "manifest.json"), "trio")
+    settings = low.parent.parent / "run.json"
+    run = server.read_json(server.required_file(settings), "low-level training settings")
+    verify_imitation_identity(run, saved_imitation_identity(manifest), settings)
+    verify_reward_identity(run, saved_reward_identity(manifest), settings)
+    add_trio(files, low)
+    files[server.KEEPER_PATH] = server.keeper_payload(ROOT, manifest)
+    run.update(urdf=ASSET, resume_from=None, source=None)
+    files["incoming/low_run.json"] = encode(run)
+    return manifest
 
 
 def add_snapshot(files, low, frozen, parent, planner, calibration):
     """Check original links first. Rebind hashes only after relocating the exact same tensors."""
     from shoumen.learning.imitation import saved_imitation_identity, verify_imitation_identity
 
+    if parent is not None:
+        raise ValueError("Do not supply a migration parent for a 50hz snapshot")
     high = read_pt(planner)
     ident = high["identity"]
     if (high["format"] != "shoumen-planner-ppo-v1" or ident["vision_mode"] != "relative-depth"
@@ -150,37 +165,19 @@ def add_snapshot(files, low, frozen, parent, planner, calibration):
     if ident["calibration_sha256"] != digest(camera):
         raise ValueError("Planner calibration differs")
     files[server.CALIBRATION_PATH] = camera
-    old = server.read_json(low / "manifest.json", "trio")
-    settings = low.parent.parent / "run.json"
-    run = server.read_json(settings, "low-level training settings")
-    verify_imitation_identity(run, saved_imitation_identity(old), settings)
-    keeper = server.keeper_payload(ROOT, old)
-    if keeper is not None:
-        files[server.KEEPER_PATH] = keeper
-    original = old["reward_migration"]
+    manifest = add_low_snapshot(files, low)
     for name in server.SKILLS:
-        file = name + ".pt"
-        if digest(server.required_file(frozen / file).read_bytes()) != ident["low_level_sha256"][name]:
+        if digest(server.required_file(frozen / f"{name}.pt").read_bytes()) != ident["low_level_sha256"][name]:
             raise ValueError(f"Planner low-level dependency differs: {name}")
-        if digest(server.required_file(parent / file).read_bytes()) != original["checkpoint_sha256"][file]:
-            raise ValueError(f"Migration parent differs: {name}")
-    if digest(server.required_file(parent / "manifest.json").read_bytes()) != original["manifest_sha256"]:
-        raise ValueError("Migration manifest differs")
-    pdir = add_trio(files, parent, "grip_v1")
-    migration = dict(original, source=pdir, manifest_sha256=digest(files[pdir + "/manifest.json"]),
-                     checkpoint_sha256={n+".pt": digest(files[f"{pdir}/{n}.pt"]) for n in server.SKILLS})
-    low_dir = add_trio(files, low, "grip_v2", migration)
-    # A Planner frozen on the very same trio must use its relocated PT hashes.
-    # Do not substitute an arbitrary new low-level milestone for a frozen one.
-    fdir = low_dir if frozen.samefile(low) else add_trio(files, frozen, "grip_v1")
-    if run.get("reward_migration") != original or run["reward_profile_sha256"] != old["reward_profile_sha256"]:
-        raise ValueError("Run configuration is not the source of this snapshot")
-    run.update(urdf=ASSET, resume_from=pdir, reward_migration=migration)
-    files["incoming/low_run.json"] = encode(run)
+    fdir = server.CHECKPOINT_DIR
+    if not frozen.samefile(low):
+        other = server.read_json(frozen / "manifest.json", "frozen trio")
+        verify_imitation_identity(other, saved_imitation_identity(manifest), frozen / "manifest.json")
+        fdir = add_trio(files, frozen, frozen=True)
     high["low_level_directory"] = fdir
     ident["low_level_sha256"] = {n: digest(files[f"{fdir}/{n}.pt"]) for n in server.SKILLS}
     files[PLANNER] = pt_bytes(high)
-    return old["updates"], high["updates"]
+    return manifest["updates"], high["updates"]
 
 
 def pack(output, *, low=None, frozen=None, parent=None, planner=None, calibration=None, evaluation=None):
@@ -188,16 +185,20 @@ def pack(output, *, low=None, frozen=None, parent=None, planner=None, calibratio
         raise ValueError("Expected a .zip filename")
     files = sources(ROOT)
     if any((low, frozen, parent, planner, calibration, evaluation)):
-        if not all((low, frozen, parent, planner, calibration)):
-            raise ValueError("Provide all model groups and calibration, or none for a source-only ZIP")
-        u, high = add_snapshot(files, low, frozen, parent, planner, calibration)
+        if not low or parent or (any((frozen, planner, calibration)) and not all((frozen, planner, calibration))):
+            raise ValueError("Provide --low alone or with --frozen, --planner and --calibration. No parent is used.")
+        if planner:
+            u, high = add_snapshot(files, low, frozen, parent, planner, calibration)
+            print(f"50 Hz low-level update {u}, planner update {high}")
+        else:
+            u = add_low_snapshot(files, low)["updates"]
+            print(f"50 Hz low-level update {u}")
         if evaluation:
             cfg = server.read_json(evaluation / "config.json", "evaluation")
             if cfg["update"] != u or any(digest((low / k).read_bytes()) != cfg["weights"][k]
                                          for k in ("manifest.json", "sidestep.pt", "dive.pt", "jump.pt")):
                 raise ValueError("Evaluation is for a different low-level checkpoint")
             files[f"results/{u}/index.html"] = server.required_file(evaluation / "index.html").read_bytes()
-        print(f"Low-level update {u}, planner update {high}")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
         staged = Path(tmp) / output.name
@@ -211,7 +212,7 @@ def pack(output, *, low=None, frozen=None, parent=None, planner=None, calibratio
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
-    for flag in ("low", "frozen", "parent", "planner", "calibration", "evaluation"):
+    for flag in ("low", "frozen", "planner", "calibration", "evaluation"):
         parser.add_argument("--" + flag, type=Path)
     parser.add_argument("--output", type=Path, required=True)
     pack(**vars(parser.parse_args()))

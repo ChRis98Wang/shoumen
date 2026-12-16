@@ -10,16 +10,16 @@ import numpy as np
 import torch
 
 from shoumen.learning.observations import skill_observation
-from shoumen.learning.imitation import LEGACY, VIDEO_ACTION_SCALE_RAD, VIDEO_V1, validate_imitation_mode
-from shoumen.learning.motion import DIVE, JUMP, MOTION_DURATION, SIDESTEP, STAND, bezier, decode_curve, reference
+from shoumen.learning.imitation import KEEPER_V1, LEGACY, VIDEO_ACTION_SCALE_RAD, VIDEO_V1, validate_imitation_mode
+from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND, bezier, decode_curve, reference
 from shoumen.sim.randomization import DynamicsRandomization, GAIN_SCALE
 from shoumen.learning.rewards import ControlRewardConfig, control_reward
 from shoumen.assets.t1_body import DEFAULT_URDF, HIP_KNEE_KD, HIP_KNEE_KP, STANDING, T1Body, WHEEL_DAMPING_KD
+from shoumen.timing import (
+    ACTIVE_STEPS, CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL,
+    SETTLING_TICKS, WAIT_MIN_STEPS, WAIT_MAX_STEPS,
+)
 
-CONTROL_HZ = 30
-PHYSICS_HZ = 1000
-ACTIVE_STEPS = round(MOTION_DURATION * CONTROL_HZ)
-EPISODE_STEPS = 300
 # These settings are specific to T1. The paper does not give these values.
 ACTION_SCALE = np.tile((0.42, 0.80, 1.35), 4)
 FILTER_HZ = 4.0
@@ -31,13 +31,26 @@ QUALITY_STEPS = QUALITY_LAST_STEP - QUALITY_FIRST_STEP + 1
 
 def action_scale(imitation_mode=LEGACY):
     """Get symmetric per-joint action amplitudes for the chosen controller."""
-    return np.asarray(VIDEO_ACTION_SCALE_RAD) if validate_imitation_mode(imitation_mode) == VIDEO_V1 else ACTION_SCALE
+    if validate_imitation_mode(imitation_mode) in (KEEPER_V1, VIDEO_V1):
+        return np.asarray(VIDEO_ACTION_SCALE_RAD)
+    return ACTION_SCALE
+
+
+def reference_table(imitation_mode):
+    """Load the current Keeper source or sample a built-in motion at control boundaries."""
+    if validate_imitation_mode(imitation_mode) == KEEPER_V1:
+        from shoumen.learning.keeper_motion import keeper_reference
+
+        # Never bypass the source fingerprint check when another environment is created.
+        table = keeper_reference().table
+        if table.shape != (4, 2, ACTIVE_STEPS + 1, 16):
+            raise ValueError(f"Invalid {CONTROL_HZ} Hz Keeper table shape {table.shape}")
+        return table
+    return _builtin_reference(imitation_mode)
 
 
 @lru_cache(maxsize=2)
-def reference_table(imitation_mode):
-    """Sample absolute joint angles and initial-base offsets at each control boundary."""
-    validate_imitation_mode(imitation_mode)
+def _builtin_reference(imitation_mode):
     if imitation_mode == VIDEO_V1:
         from shoumen.learning.video_motion import sample
     table = np.empty((4, 2, ACTIVE_STEPS + 1, 16))
@@ -84,7 +97,7 @@ class _ControlWindow:
 
 
 class LowLevelEnv:
-    """30 Hz actor over 1 kHz torque-limited PD, with one physics world per process."""
+    """50 Hz actor over 500 Hz torque-limited PD, with one physics world per process."""
 
     def __init__(self, skill, seed=0, randomize=True, urdf=DEFAULT_URDF, *, scene_setup=None,
                  imitation_mode=LEGACY):
@@ -98,7 +111,7 @@ class LowLevelEnv:
         self.stance = np.asarray(STANDING)
         self.imitation_mode = validate_imitation_mode(imitation_mode)
         self._reward_cfg = ControlRewardConfig(imitation_mode=imitation_mode)
-        self._pose_table = reference_table(imitation_mode) if imitation_mode == VIDEO_V1 else None
+        self._pose_table = reference_table(imitation_mode) if imitation_mode in (KEEPER_V1, VIDEO_V1) else None
         self.action_scale = action_scale(imitation_mode)
         self._recovery_quality = 0.0
         self.done = True
@@ -145,7 +158,7 @@ class LowLevelEnv:
         self.foot_ids = {link: i for i, link in enumerate(self.robot.support_link_ids)}
         self.dynamics = DynamicsRandomization(self.manager, self.ground, self.robot, self.rng,
                                               enabled=self.randomize)
-        for _ in range(500):
+        for _ in range(SETTLING_TICKS):
             self.robot.control(self.manager, self.stance)
             self.sim.step(render=False)
         self.initial = self.robot.feedback(self.manager)
@@ -180,7 +193,7 @@ class LowLevelEnv:
         self.tick = self.frame = 0
         self._recovery_quality = 0.0
         self.done = False
-        self.start = int(self.rng.integers(6, 31))
+        self.start = int(self.rng.integers(WAIT_MIN_STEPS, WAIT_MAX_STEPS + 1))
         coefficients = self.rng.uniform(-1, 1, 12)
         if side is not None:
             coefficients[4] = side * max(abs(coefficients[4]), 1e-6)
@@ -213,7 +226,7 @@ class LowLevelEnv:
                                                self.rpy_hist, self.action_hist))).squeeze(0).numpy()
 
     def _contacts(self):
-        """Actual force-bearing contacts this 1 ms tick. Order is FL, FR, RL, RR."""
+        """Actual force-bearing contacts this physics tick. Order is FL, FR, RL, RR."""
         contacts = self.manager.get_contacts()
         count = int(contacts.rigid_contact_count.numpy()[0])
         pairs = zip(contacts.rigid_contact_shape0.numpy()[:count],
@@ -245,7 +258,7 @@ class LowLevelEnv:
 
     @property
     def next_substeps(self):
-        return (self.frame + 1) * PHYSICS_HZ // CONTROL_HZ - self.tick
+        return PHYSICS_STEPS_PER_CONTROL
 
     def begin_control(self, action):
         if self.done:
@@ -302,7 +315,7 @@ class LowLevelEnv:
             ref_rpy = self.initial.rpy + ref[13:]
         z = float(feedback.base_pose[2])
         recovery = {}
-        if self._pose_table is not None:
+        if self.imitation_mode == VIDEO_V1:
             recovery["recovery_quality"] = _batch(self._recovery_quality if stage == "recover" else 1.0)
         reward = control_reward(
             toe_position=_batch(toe), desired_toe_position=_batch(desired),
@@ -314,7 +327,7 @@ class LowLevelEnv:
             joint_torque=_batch(window.torque),
             cfg=self._reward_cfg, skill_active=torch.tensor([active]), **recovery,
         )
-        if self._pose_table is not None and active and QUALITY_FIRST_STEP <= phase_index <= QUALITY_LAST_STEP:
+        if self.imitation_mode == VIDEO_V1 and active and QUALITY_FIRST_STEP <= phase_index <= QUALITY_LAST_STEP:
             self._recovery_quality += float(reward.imitation.item()) / QUALITY_STEPS
         tracking_error = float(np.linalg.norm(toe - desired))
         up_z = math.cos(feedback.rpy[0]) * math.cos(feedback.rpy[1])

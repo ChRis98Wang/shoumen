@@ -4,11 +4,17 @@ import unittest
 
 import torch
 
-from shoumen.learning.planner_catch import CATCH_MAX_RELATIVE_SPEED_MPS, CATCH_MIN_BILATERAL_TICKS, catch_evidence
+from shoumen.learning.planner_catch import (
+    CATCH_MAX_RELATIVE_SPEED_MPS, CATCH_MIN_BILATERAL_TICKS, CATCH_STABLE_CONTROL_SAMPLES, catch_evidence,
+)
 from shoumen.soccer.shooting import BALL
 
 
 class PlannerCatchTests(unittest.TestCase):
+    def test_contact_and_pose_require_100_ms_on_both_clocks(self):
+        self.assertEqual(CATCH_MIN_BILATERAL_TICKS, 50)
+        self.assertEqual(CATCH_STABLE_CONTROL_SAMPLES, 5)
+
     def test_near_slow_upright_with_sustained_contacts_and_ball_in_play(self):
         count = 12
         ball = torch.tensor([0.4, -0.1, BALL.radius], dtype=torch.float64).repeat(count, 1)

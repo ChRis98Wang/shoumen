@@ -12,7 +12,8 @@ import warp as wp
 
 from shoumen.assets.t1_body import DEFAULT_URDF, HIP_KNEE_KD, HIP_KNEE_KP, STANDING, T1Body, WHEEL_DAMPING_KD
 from shoumen.sim import gpu_physics_kernels as kernels
-from shoumen.sim.low_level import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, simulation_cfg
+from shoumen.sim.low_level import simulation_cfg
+from shoumen.timing import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, SETTLING_TICKS
 from shoumen.sim.randomization import (
     COM_BOUND_M, FORCE_BOUND_N, GAIN_SCALE, GROUND_FRICTION, GROUND_RESTITUTION,
     INERTIAL_SCALE, PULSE_DURATION_S, TORQUE_BOUND_NM,
@@ -21,7 +22,7 @@ from shoumen.sim.randomization import (
 
 PHYSICS_DT = 1.0 / PHYSICS_HZ
 PULSE_TICKS = round(PULSE_DURATION_S * PHYSICS_HZ)
-PULSE_LATEST = EPISODE_STEPS * PHYSICS_HZ // CONTROL_HZ - PULSE_TICKS
+PULSE_LATEST = EPISODE_STEPS * PHYSICS_STEPS_PER_CONTROL - PULSE_TICKS
 # The pool is shared across worlds. Newton reports its unclipped contact count,
 # which is checked on-device against this capacity after every control window.
 CONTACT_SLOTS_PER_WORLD = 48
@@ -126,7 +127,7 @@ class _NativeT1:
         self.control.joint_f.zero_()
 
         # Compile/load kernels before capture. A graph per direction gives XPBD
-        # its two native state buffers without copying all bodies each millisecond.
+        # its two native state buffers without copying all bodies each tick.
         self._tick(0)
         self._tick(1)
         self.graphs = []
@@ -231,7 +232,7 @@ class T1GPUPhysics:
             self.upper_limits = torch.tensor(robot.upper_limits, device=device, dtype=torch.float32)
             self._foot_bits = torch.tensor((1, 2, 4, 8), device=device, dtype=torch.int32)
             nominal = _NativeT1(prototype, layout, physics, 1, device, self.stance)
-            nominal.advance(498)  # Two eager kernel warmups already advanced the nominal model.
+            nominal.advance(SETTLING_TICKS - 2)  # Two eager kernel warmups already advanced the nominal model.
             self._settled = _body_state(nominal.state, copy=True)
             reference = nominal.feedback()
             self.initial = T1GPUFeedback(*(value.expand(num_envs, *value.shape[1:]).clone() for value in reference))
@@ -301,13 +302,12 @@ class T1GPUPhysics:
 
     @torch.no_grad()
     def step(self, filtered_targets, substeps):
-        """Advance one 30 Hz window and return actual force-bearing contact flags."""
+        """Advance one 50 Hz window and return actual force-bearing contact flags."""
         if (filtered_targets.shape != (self.num_envs, 12) or filtered_targets.device != self.device
                 or filtered_targets.dtype != self.stance.dtype):
             raise ValueError("filtered_targets must be float32 with shape (num_envs, 12) on the simulation device")
-        min_substeps, fractional_substep = divmod(PHYSICS_HZ, CONTROL_HZ)
-        if substeps not in (min_substeps, min_substeps + bool(fractional_substep)):
-            raise ValueError("substeps must match the 30 Hz control clock at 1 kHz physics")
+        if substeps != PHYSICS_STEPS_PER_CONTROL:
+            raise ValueError(f"Expected {PHYSICS_STEPS_PER_CONTROL} physics ticks per control")
         native = self._native
         with wp.ScopedStream(wp.stream_from_torch(self.device)):
             native.target.copy_(filtered_targets.clamp(self.lower_limits, self.upper_limits))

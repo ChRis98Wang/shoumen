@@ -9,8 +9,9 @@ import json
 import math
 import os
 
+from shoumen.timing import PHYSICS_HZ
 
-DT = 0.001
+DT = 1 / PHYSICS_HZ
 OV_CONTACT_OFFSET = 0.001
 DEFLECTOR_CENTER = (0.71, -0.51, 0.47)
 DEFLECTOR_SIZE = (0.44, 0.035, 0.32)
@@ -210,7 +211,7 @@ def run_smoke(backend: str, dt: float = DT) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("newton_xpbd", "ovphysx"), default="newton_xpbd")
-    parser.add_argument("--dt", choices=(0.001, 0.0005), type=float, default=DT, help="Physics time step in seconds.")
+    parser.add_argument("--dt", choices=(DT, 0.001, 0.0005), type=float, default=DT, help="Physics time step in seconds.")
     args = parser.parse_args()
     if args.backend == "newton_xpbd":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""

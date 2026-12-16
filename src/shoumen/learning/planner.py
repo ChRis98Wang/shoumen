@@ -8,14 +8,12 @@ from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND
 from shoumen.learning.policy import Policy, PpoConfig, compute_gae, ppo_update
 from shoumen.learning.shot_reward import can_submit
 from shoumen.tasks.goalkeeper_direct.config.t1 import PLANNER_TASK_ID as TASK_ID
+from shoumen.timing import CONTROL_HZ, CONTROLS_PER_STEP as CONTROLS_PER_STEP, PLANNER_HZ as PLANNER_HZ
 
 
 OBS_DIM = 205
 CONTINUOUS_ACTION_DIM = 13
 ACTION_DIM = 1 + CONTINUOUS_ACTION_DIM
-CONTROL_HZ = 30
-PLANNER_HZ = 10
-CONTROLS_PER_STEP = CONTROL_HZ // PLANNER_HZ
 SKILLS = {"all": (STAND, SIDESTEP, DIVE, JUMP), "jump": (STAND, JUMP),
           "jump-sidestep": (STAND, SIDESTEP, JUMP)}
 

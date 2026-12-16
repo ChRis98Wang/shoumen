@@ -17,36 +17,16 @@ from shoumen.kit_process import _finish_viewer, _kit_environment, _kit_python
 from shoumen.evaluate_skills import load_policy
 from shoumen.learning.imitation import imitation_mode_from
 from shoumen.learning.motion import SKILL_NAMES
-from shoumen.learning.reward_profiles import reward_profile_from
+from shoumen.learning.reward_profiles import FIFTY_HZ, reward_profile_from
+from shoumen.timing import CONTROL_HZ, EPISODE_STEPS
 from shoumen.assets.asset import DEFAULT_URDF
 from shoumen.sim.gym_env import resolve_skill, scalar_skill_env, task_id
 
 
 def _default_checkpoint(skill):
-    from shoumen.play_skills import GRIP_RUN, PREPARED_RUN, checkpoint_group
+    from shoumen.play_skills import checkpoint_group
 
-    for run in (PREPARED_RUN, GRIP_RUN):
-        if (run / "progress.json").is_file():
-            return checkpoint_group(run)[0] / f"{skill}.pt"
-    experiment = Path("runs/leg50_kd1")
-    for gpu in (experiment / "rsl_rl_gpu8192", experiment / "gpu8192", experiment / "gpu4096"):
-        evaluation = gpu / "latest_evaluation.json"
-        if evaluation.is_file():
-            directory = Path(json.loads(evaluation.read_text(encoding="utf-8"))["directory"])
-            checkpoint = directory / f"{skill}.pt"
-            if checkpoint.is_file():
-                return checkpoint
-        checkpoint = gpu / f"{skill}.pt"
-        if (gpu / "progress.json").is_file() and checkpoint.is_file():
-            return checkpoint
-    day_status = experiment / "day" / "day_status.json"
-    if day_status.is_file():
-        completed = json.loads(day_status.read_text(encoding="utf-8")).get("latest_completed_stage")
-        if completed:
-            checkpoint = Path(completed) / f"{skill}.pt"
-            if checkpoint.is_file():
-                return checkpoint
-    return experiment / "first" / f"{skill}.pt"
+    return checkpoint_group(None)[0] / f"{skill}.pt"
 
 
 def _publish(path, *, poses, names, index, skill, stage, side, samples, trace=None):
@@ -67,6 +47,8 @@ def play(args):
     name = SKILL_NAMES[skill]
     checkpoint = args.checkpoint or _default_checkpoint(name)
     actor, metadata = load_policy(checkpoint, skill)
+    if reward_profile_from(metadata) != FIFTY_HZ:
+        raise ValueError(f"Expected a 50hz skill checkpoint at {checkpoint}")
     profile = d435i_profile(intrinsics=args.camera_intrinsics)
     kit = _kit_python(args.kit_python)
     with ExitStack() as stack:
@@ -102,7 +84,7 @@ def play(args):
         stage, stream, control = work / "t1.usdc", work / "poses.npz", work / "timeline.txt"
         control.write_text("pause\n", encoding="utf-8")
         initial = poses()
-        write_replay(stage, args.urdf, ordered, initial[None], fps=30, camera_profile=profile)
+        write_replay(stage, args.urdf, ordered, initial[None], fps=CONTROL_HZ, camera_profile=profile)
         def publish(values, mode, info=None):
             trace = None
             if args.traces and info is not None:
@@ -165,7 +147,7 @@ def main(argv=None):
                         help="RealSense D435i rectified depth intrinsics for the 848x480 stream")
     parser.add_argument("--seed", type=int, default=2718)
     parser.add_argument("--full-episode", action="store_true",
-                        help="In three-world Play, keep the original 300-control limit instead of looping after 1 s of recovery")
+                        help=f"In three-world Play, keep the {EPISODE_STEPS}-control limit instead of looping after 1 s of recovery")
     parser.add_argument("--nominal", action="store_true", help="Disable dynamics randomization")
     parser.add_argument("--no-traces", dest="traces", action="store_false",
                         help="Hide the Bézier, toe and measured path guides")

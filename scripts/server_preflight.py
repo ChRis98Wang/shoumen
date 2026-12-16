@@ -86,16 +86,20 @@ def smoke_native(device_name, urdf):
 
         from shoumen.learning.motion import SIDESTEP
         from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task
-        from shoumen.train import OBS_DIM
+        from shoumen.learning.front_pair import GAP_OBS_DIM
+        from shoumen.timing import CONTROL_HZ, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
 
         device = check_cuda(device_name)
         with open_native_newton_task(1, skills=(SIDESTEP,), seed=42, randomize=False,
                                      urdf=urdf, device=str(device)) as env, torch.inference_mode():
             env.reset()
             action = torch.zeros(env.action_space.shape, device=device)
-            observation, reward, _, _, _ = env.step(action)
+            observation, reward, _, _, info = env.step(action)
+            if (env.physics_dt != 1 / PHYSICS_HZ or env.step_dt != 1 / CONTROL_HZ
+                    or not info["physics_steps"].eq(PHYSICS_STEPS_PER_CONTROL).all()):
+                raise RuntimeError("Native Newton clock differs from the 500/50 Hz training profile")
             policy = observation["policy"]
-            if policy.shape != (1, OBS_DIM) or policy.device != device:
+            if policy.shape != (1, GAP_OBS_DIM) or policy.device != device:
                 raise RuntimeError(f"Unexpected native Newton observation {tuple(policy.shape)} on {policy.device}")
             if not torch.isfinite(policy).all() or not torch.isfinite(reward).all():
                 raise RuntimeError("Native Newton returned a non-finite observation or reward")

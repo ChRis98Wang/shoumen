@@ -17,6 +17,7 @@ import evaluate_milestone as cli
 from shoumen import evaluate_skills
 from shoumen.learning.bezier_metrics import summarize_bezier_attainment
 from shoumen.learning.imitation import VIDEO_ACTION_SCALE_RAD
+from shoumen.learning.reward_profiles import reward_identity, FIFTY_HZ
 
 
 class EvaluateMilestoneTest(unittest.TestCase):
@@ -67,8 +68,8 @@ class EvaluateMilestoneTest(unittest.TestCase):
                 episode_seed = int(np.random.SeedSequence([2718, skill, index, side_index]).generate_state(1)[0])
                 side_episodes.append(dict(
                     side=side, side_sign=sign, trial_per_side=index + 1, episode_seed=episode_seed,
-                    skill_completed=True, episode_pass=True, measured_skill_steps=15, tracking_error_sum_m=1.5,
-                    expected_skill_steps=15, tracking_error_max_m=0.10, tracking_errors_m=[0.10] * 15,
+                    skill_completed=True, episode_pass=True, measured_skill_steps=25, tracking_error_sum_m=2.5,
+                    expected_skill_steps=25, tracking_error_max_m=0.10, tracking_errors_m=[0.10] * 25,
                     recovered_at_episode_end=True, skill_motion_pass=True, airborne_control_windows=0, failure=None,
                 ))
             episodes.extend(side_episodes)
@@ -85,8 +86,11 @@ class EvaluateMilestoneTest(unittest.TestCase):
         with patch.object(evaluate_skills, "_evaluate_skill", side_effect=self.fake_evaluate_skill):
             return cli.run(self.root, self.output, references=references, urdf=self.urdf, workers=1)
 
-    def test_grip_uses_two_extra_inputs_for_both_checkpoint_and_report(self):
-        self.set_identity({"reward_profile": "grip_v1", "reward_profile_sha256": "a" * 64})
+    def test_keeper_uses_two_extra_inputs_for_both_checkpoint_and_report(self):
+        self.set_identity(dict(**reward_identity(FIFTY_HZ), imitation_mode="keeper_v1",
+                               imitation_reference_sha256="a" * 64, imitation_reward_sha256="b" * 64,
+                               imitation_controller_sha256="c" * 64,
+                               imitation_action_scale_rad=list(VIDEO_ACTION_SCALE_RAD)))
         with self.assertRaisesRegex(ValueError, "disagrees with sidestep.pt"):
             self.run_mocked()
         for entry in self.entries.values():
@@ -108,9 +112,9 @@ class EvaluateMilestoneTest(unittest.TestCase):
         self.assertEqual(result["skills"]["jump"]["checkpoint"], "jump.pt")
         self.assertEqual(result["inputs"]["checkpoint_sha256"]["jump.pt"], cli.digest(self.root / "jump.pt"))
         self.assertEqual(result["inputs"]["asset"]["urdf_sha256"], cli.digest(self.urdf))
-        self.assertTrue(all(row["tracking_step_denominator"] == 120 for row in result["table"]))
+        self.assertTrue(all(row["tracking_step_denominator"] == 200 for row in result["table"]))
         self.assertEqual(result["bezier_attainment"]["overall"]["step_hits"],
-                         {"hits": 720, "denominator": 720, "rate": 1.0, "status": "exact"})
+                         {"hits": 1200, "denominator": 1200, "rate": 1.0, "status": "exact"})
 
         reference = self.root / "reference.json"
         self.output.rename(reference)
@@ -142,7 +146,7 @@ class EvaluateMilestoneTest(unittest.TestCase):
             cli.main([str(self.root), "--output", str(self.output), "--urdf", str(self.urdf)])
         self.assertIn(
             "All three accepted: True\n"
-            "Bézier attainment ≤0.10 m | steps 720/720 | interception n/a | P4 48/48 | all 15 steps 48/48\n",
+            "Bézier attainment ≤0.10 m | steps 1200/1200 | interception n/a | P4 48/48 | all 25 steps 48/48\n",
             capture.getvalue(),
         )
 
@@ -151,7 +155,7 @@ class EvaluateMilestoneTest(unittest.TestCase):
         jump = baseline["skills"]["jump"]
         jump["checkpoint_metadata"].update(updates=10, sample_steps=50)
         left = [episode for episode in jump["episodes"] if episode["side"] == "left"]
-        left[0].update(measured_skill_steps=14, skill_completed=False, recovered_at_episode_end=False,
+        left[0].update(measured_skill_steps=24, skill_completed=False, recovered_at_episode_end=False,
                        skill_motion_pass=False, episode_pass=False)
         for episode in left:
             episode["tracking_error_sum_m"] = 0.15 * episode["measured_skill_steps"]
@@ -183,13 +187,13 @@ class EvaluateMilestoneTest(unittest.TestCase):
         self.assertEqual(left["delta"]["tracking_step_denominator"], 1)
         self.assertEqual(left["delta"]["accepted_episodes"], 1)
         self.assertEqual(right["reference"]["tracking_step_denominator"], 0)
-        self.assertEqual(right["delta"]["tracking_step_denominator"], 120)
+        self.assertEqual(right["delta"]["tracking_step_denominator"], 200)
         self.assertIsNone(right["delta"]["tracking_error_mean_m"])
         with redirect_stdout(StringIO()) as capture:
             cli.print_comparisons(comparisons)
         output = capture.getvalue()
-        self.assertIn("change -0.050 m | steps 119/120 -> 120/120", output)
-        self.assertIn("tracking (m) missing -> 0.100, change unavailable | steps 0/120 -> 120/120", output)
+        self.assertIn("change -0.050 m | steps 199/200 -> 200/200", output)
+        self.assertIn("tracking (m) missing -> 0.100, change unavailable | steps 0/200 -> 200/200", output)
 
     def test_manifest_mismatch_and_short_report_are_rejected(self):
         self.output.write_text("previous report")

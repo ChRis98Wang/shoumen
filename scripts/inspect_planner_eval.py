@@ -12,6 +12,8 @@ if __package__:
 else:
     from eval_planner import KEYS, NAMES, sha, summarize
 
+from shoumen.timing import CONTROL_HZ, PHYSICS_HZ, PLANNER_HZ
+
 
 def command_readiness(rows):
     """Separate missing observations, an unavailable command and the choice to wait."""
@@ -48,8 +50,7 @@ def contact_timing(
 ):
     """Offsets are relative to the scheduled key window, even if it was never reached."""
     if (
-        min(physics_hz, control_hz, planner_hz) <= 0
-        or control_hz % planner_hz
+        (physics_hz, control_hz, planner_hz) != (PHYSICS_HZ, CONTROL_HZ, PLANNER_HZ)
         or window_ms < 0
         or preparation < 0
     ):
@@ -136,6 +137,10 @@ def inspect(directory, window_ms=50):
         if sha(directory / name) != expected:
             raise ValueError(f"Checksum mismatch for {name}")
     identity = report["identity"]
+    if (identity["planner_hz"], identity["control_hz"], report["runtime"]["physics_hz"]) != (
+        PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ
+    ):
+        raise ValueError("Incompatible timing. Re-evaluate with the 50 Hz controller.")
     prep = identity.get("catch", {}).get("preparation_steps", 0)
     with np.load(directory / "controls.npz", allow_pickle=False) as data:
         rows, stats = summarize(dict(data), prep)

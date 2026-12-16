@@ -40,10 +40,10 @@ def bundle(tmp_path):
                         observation_protocol="relative-depth-pool32-proprio-gru-v4",
                         action_protocol="wait-for-relative-forecast-conditional-command-v1",
                         skills=[0, 1, 3], obs_dim=205, action_dim=14, continuous_action_dim=13, activation="ELU",
-                        planner_hz=10, control_hz=30, predictor_shape=[4, 52], forecast_steps=list(FORECAST_STEPS),
+                        planner_hz=10, control_hz=50, physics_hz=500, predictor_shape=[4, 52], forecast_steps=list(FORECAST_STEPS),
                         predictor_sha256=sha256(path.read_bytes()).hexdigest(), predictor_protocol=CNN_PROTOCOL,
                         fused_sensors=layout, calibration_sha256="c"*64, gap_command_m=[.2, .3],
-                        catch=dict(preparation_steps=6))
+                        catch=dict(preparation_steps=10))
         checkpoint = tmp_path / "latest.pt"
         torch.save(dict(format="shoumen-planner-ppo-v1", identity=identity, policy=policy.state_dict()), checkpoint)
         return checkpoint, policy.eval()
@@ -59,9 +59,9 @@ def image(p, stamp, ready, z):
 
 
 def cycle(p, t):
-    for i in range(3):
-        action = p.control(t + (i + 1)/30, q=STANDING, tilt=[.01, .02], target=STANDING)
-        assert (action is None) == (i < 2)
+    for i in range(5):
+        action = p.control(t + (i + 1)/50, q=STANDING, tilt=[.01, .02], target=STANDING)
+        assert (action is None) == (i < 4)
     return action
 
 
@@ -75,9 +75,9 @@ def test_sim_and_onboard_use_identical_local_observations(bundle):
     action = cycle(p, .1)
     sensors = torch.cat((p._sensors, torch.full((1, 6, 1), torch.nan)), -1)
     core = SimpleNamespace(_sensors=sensors, _targets=p._targets, skill_ids=torch.tensor([0]),
-                           _frame=torch.tensor([6]), _start=torch.tensor([91]))
+                           _frame=torch.tensor([10]), _start=torch.tensor([151]))
     # No world pose, true feet, ball state, goal, contact or clock-of-launch provided.
-    env = SimpleNamespace(core=core, _ticks=200, _track=p._track, _coefficients=torch.zeros(1, 12),
+    env = SimpleNamespace(core=core, _ticks=100, _track=p._track, _coefficients=torch.zeros(1, 12),
                           _command_gap=torch.tensor([GAP_DEFAULT_M]))
     obs = RelativePlannerEnv._get_observations(env)["policy"]
     torch.testing.assert_close(obs[0], p.last_observation, atol=0., rtol=0.)
@@ -124,7 +124,7 @@ def test_delayed_frames_lock_expiry_and_reset(bundle):
     assert not cycle(p, t+.4).any()
     assert not cycle(p, t+.5).any()
     assert not p.last_observation[INTERCEPT_VALID]
-    assert p.last_observation[202].item() == pytest.approx(3/15)
+    assert p.last_observation[202].item() == pytest.approx(5/25)
     assert image(p, t+.6, t+.7, 1.2)
     p.reset(t+.65, q=STANDING, tilt=[0., 0.])
     assert not image(p, t+.6, t+.7, 1.2)
@@ -142,7 +142,7 @@ def test_malformed_inputs_do_not_enter_history(bundle):
         image(p, .2, .1, 1.2)
     for bad_tilt in ([0., 0., 1.], [float("nan"), 0.]):
         with pytest.raises(ValueError):
-            p.control(1/30, q=STANDING, tilt=bad_tilt, target=STANDING)
+            p.control(1/50, q=STANDING, tilt=bad_tilt, target=STANDING)
     assert not cycle(p, 0.).any()
     with pytest.raises(ValueError):
         cycle(p, 0.)
@@ -153,7 +153,8 @@ def test_malformed_inputs_do_not_enter_history(bundle):
 @pytest.mark.parametrize("field,value", [
     ("vision_mode", "oracle"), ("vision_mode", "ego-depth"), ("vision_mode", "depth"),
     ("observation_protocol", "ego-depth-ground-frame-intercept-v1"), ("predictor_sha256", "a"*64),
-    ("skills", [1, 2, 3]), ("legacy_baseline", True), ("forecast_steps", [7, 8, 9]),
+    ("skills", [1, 2, 3]), ("legacy_baseline", True), ("forecast_steps", [13, 14, 15]),
+    ("control_hz", 30), ("physics_hz", 1000), ("catch", {"preparation_steps": 6}),
 ])
 def test_reject_incompatible_planners(bundle, field, value):
     path, _ = bundle
@@ -192,14 +193,14 @@ def test_no_submission_after_interruption_or_wrong_tick_rate(bundle):
     assert not cycle(p, 0.).any()
     image(p, .3, .38, 2.)
     image(p, .4, .48, 1.8)
-    with pytest.raises(ValueError, match="30 Hz"):
+    with pytest.raises(ValueError, match="50 Hz"):
         cycle(p, .5)
     assert p.last_observation is None
     with pytest.raises(RuntimeError, match="reset"):
         cycle(p, .6)
     p.reset(.8, q=STANDING, tilt=[0., 0.])
     assert not cycle(p, .8).any()
-    with pytest.raises(ValueError, match="30 Hz"):
+    with pytest.raises(ValueError, match="50 Hz"):
         p.control(.905, q=STANDING, tilt=[0., 0.], target=STANDING)
 
 
@@ -221,6 +222,7 @@ def test_standalone_export_keeps_only_the_actor_and_matched_predictor(bundle, tm
     pack(path, out)
     with ZipFile(out) as archive:
         assert all("/tasks/" not in name and "/sim/" not in name for name in archive.namelist())
+        assert "shoumen/timing.py" in archive.namelist()
         archive.extractall(tmp_path / "unpacked")
     checkpoint = tmp_path / "unpacked/latest.pt"
     exported = torch.load(checkpoint, weights_only=True)

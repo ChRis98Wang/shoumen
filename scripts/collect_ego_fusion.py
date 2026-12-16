@@ -16,6 +16,7 @@ from shoumen.perception.ego_fusion import (
     FORECAST_STEPS, FUSED_PROTOCOL, exposure, fused_history, fusion_layout,
 )
 from shoumen.soccer.shooting import sample_shots
+from shoumen.timing import CONTROL_HZ, CONTROLS_PER_STEP, PHYSICS_STEPS_PER_CONTROL, PLANNER_HZ
 
 
 @torch.no_grad()
@@ -44,13 +45,15 @@ def collect(env, args):
     stance = env.body.stance.expand(n, -1)
     motion = stance.new_tensor([0., .11, -.22] * 2 + [0., -.11, .22] * 2)
     sensor, flags, labels, times, midpoints, tilt, rotation, fk_error = [], [], [], [], [], [], [], []
-    for tick in range(52):
+    # Keep exposures from 0 through 1.2 s and enough future labels for the last launch.
+    last_capture = 12 * CONTROLS_PER_STEP
+    for tick in range(last_capture + max(FORECAST_STEPS) + 1):
         if tick:
-            delta = (torch.sin(phase + tick * 0.30) * nod).unsqueeze(1)
-            env.step_physics(stance + delta * motion, ticks=(tick*1000)//30 - ((tick-1)*1000)//30)
+            delta = (torch.sin(phase + tick * (9.0 / CONTROL_HZ)) * nod).unsqueeze(1)
+            env.step_physics(stance + delta * motion, ticks=PHYSICS_STEPS_PER_CONTROL)
         # Simulator positions are used solely for rendering and scoring.
         labels.append(env.ball_position.clone())
-        if tick % 3 or tick > 36:
+        if tick % CONTROLS_PER_STEP or tick > last_capture:
             continue
         sample = env.body.feedback()
         point, ok = cam.optical_detection(env.body.manager.get_state_0(), sample.base_pose)
@@ -60,7 +63,7 @@ def collect(env, args):
         dq, gyro = env.body.proprioceptive_rates(sample)
         sensor.append(exposure(point, enc, rp, mount, stance, dq, gyro, noise_rng=rates_rng))
         flags.append(ok)
-        times.append(tick/30)
+        times.append(tick / CONTROL_HZ)
         tilt.append(sample.rpy[:, :2].clone())
         R = rotation_from_xyzw(sample.base_pose[:, 3:])
         rotation.append(R)
@@ -78,17 +81,17 @@ def collect(env, args):
     X, Y, use, key, pitches = [], [], [], [], []
     for i in range(2, len(times)):
         # Four *delivered* slots, never a future exposure or a repeated frame.
-        newest = i - (delay * 10).ceil().long()
+        newest = i - (delay * PLANNER_HZ).ceil().long()
         j = newest[:, None] + torch.arange(-3, 1, device=device)
         index = j.clamp_min(0)
         ages = (times[i] - times[index]).float()
         visible = flags[index, ids[:, None]] & (j >= 0)
         X.append(fused_history(sensor[index, ids[:, None]], ages.masked_fill(j < 0, -1.), visible))
-        future = i*3 + torch.tensor(FORECAST_STEPS, device=device)
+        future = i * CONTROLS_PER_STEP + torch.tensor(FORECAST_STEPS, device=device)
         offset = labels[future].transpose(0, 1) - midpoints[i][:, None]
         target = level(offset @ rotation[i], tilt[i][:, None])
         touch = env.robot_touch_tick[:, None]
-        good = ((touch == 0) | (touch > (future*1000)//30)) & (target[..., 0] >= -0.07)
+        good = ((touch == 0) | (touch > future * PHYSICS_STEPS_PER_CONTROL)) & (target[..., 0] >= -0.07)
         Y.append(target)
         use.append(good & target.isfinite().all(-1))
         key.append((target[..., 0] < .50) & good)

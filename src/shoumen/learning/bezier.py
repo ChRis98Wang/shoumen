@@ -2,8 +2,10 @@
 
 import numpy as np
 
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ
 
-MOTION_DURATION = 0.50
+
+MOTION_DURATION = ACTION_STEPS / CONTROL_HZ
 
 
 def bezier(points, phase) -> tuple[np.ndarray, np.ndarray]:

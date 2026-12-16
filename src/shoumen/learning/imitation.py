@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 import re
 
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, KEY_STEPS, PHYSICS_HZ, PREPARATION_STEPS
+
 
 LEGACY = "legacy"
 VIDEO_V1 = "video_v1"
@@ -71,13 +73,17 @@ def _controller_identity():
     with Path(rewards.__file__).open("rb") as stream:
         reward_digest = file_digest(stream, "sha256").hexdigest()
     controller_params = {
+        "physics_hz": PHYSICS_HZ, "control_hz": CONTROL_HZ,
+        "preparation_steps": PREPARATION_STEPS, "action_steps": ACTION_STEPS, "key_steps": KEY_STEPS,
         "action_scale_rad": VIDEO_ACTION_SCALE_RAD,
         "curve_offsets_m": curve_offsets(VIDEO_V1),
         "curve_scale_m": _CURVE_SCALE,
     }
     controller_digest = sha256(json.dumps(controller_params, sort_keys=True).encode())
     sim = Path(__file__).resolve().parents[1] / "sim"
-    for filename in ("gpu_task.py", "low_level.py"):
+    # Include physical gains and effort application, including passive rear-wheel damping.
+    controller_digest.update((sim.parent / "assets/t1_body.py").read_bytes())
+    for filename in ("gpu_task.py", "low_level.py", "newton_feedback.py"):
         controller_digest.update((sim / filename).read_bytes())
     return {
         "imitation_reward_sha256": reward_digest,

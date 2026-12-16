@@ -16,7 +16,7 @@ def run_smoke() -> dict:
     from shoumen.sim.randomization import DynamicsRandomization
     from shoumen.assets.t1_body import T1Body
 
-    dt = 0.001
+    dt = 0.002
     physics = NewtonCfg(solver_cfg=XPBDSolverCfg(iterations=12, enable_restitution=True), use_cuda_graph=False)
     cfg = sim_utils.SimulationCfg(device="cpu", dt=dt, gravity=(0.0, 0.0, 0.0), physics=physics,
                                   create_stage_in_memory=True, save_logs_to_file=False)
@@ -74,7 +74,7 @@ def run_smoke() -> dict:
             momentum_before = momentum()
             expected_impulse = np.zeros(3)
             active_ticks = 0
-            for tick in range(51):
+            for tick in range(26):
                 active = randomized.perturb(tick)
                 forces = manager.get_state_0().body_f.numpy()[robot.base_id].copy()
                 assert not randomized.perturb(tick)
@@ -90,7 +90,7 @@ def run_smoke() -> dict:
                 sim.step(render=False)
                 assert not manager.get_state_0().body_f.numpy()[robot.base_id].any()
             observed_impulse = momentum() - momentum_before
-            assert active_ticks == 50
+            assert active_ticks == 25
             impulse_error = float(np.linalg.norm(observed_impulse - expected_impulse))
             assert impulse_error < 0.008, (observed_impulse, expected_impulse)
 

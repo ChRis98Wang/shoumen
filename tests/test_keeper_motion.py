@@ -10,8 +10,9 @@ from shoumen.assets.t1_joints import LEG_JOINTS, STANDING
 from shoumen.learning.bezier_metrics import _interception_windows
 from shoumen.learning.bezier_reward import KEY_STEPS
 from shoumen.learning.imitation import KEEPER_V1
-from shoumen.learning.keeper_motion import read_keeper_archive
-from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, SKILL_NAMES
+from shoumen.learning.keeper_motion import _sample_poses, read_keeper_archive
+from shoumen.learning.motion import DIVE, JUMP, LEG_VELOCITY_LIMIT, SIDESTEP, SKILL_NAMES
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ
 
 
 def _fixture(path, *, bad=None, change=0.0):
@@ -55,7 +56,8 @@ def test_archive_mapping_timing_and_identity(tmp_path):
     _fixture(path)
     prior = read_keeper_archive(path)
     assert not prior.table.flags.writeable
-    assert prior.table.shape == (4, 2, 16, 16)
+    assert prior.table.shape == (4, 2, 26, 16)
+    assert KEY_STEPS == (0, 13, 15, 12)
     assert np.isfinite(prior.table).all()
     assert len(prior.events) == 5
     np.testing.assert_allclose(prior.table[0, 0, 0, :12], STANDING)
@@ -130,7 +132,7 @@ def test_rejects_corrupted_portable_reference(tmp_path, corrupt):
         data = dict(arrays)
     src.unlink()
     if corrupt == "table":
-        data["table"][1, 0, 8, 0] += 0.01
+        data["table"][1, 0, KEY_STEPS[SIDESTEP], 0] += 0.01
     elif corrupt == "events":
         data["events"][0, 2] -= 1
     elif corrupt == "fingerprint":
@@ -152,3 +154,25 @@ def test_keeper_handoff_rejects_linked_sources(tmp_path):
     (tmp_path / keeper.ARCHIVE.name).symlink_to(src)
     with pytest.raises(ValueError, match="symbolic"):
         keeper.portable_reference(tmp_path)
+
+
+def test_retiming_preserves_whole_body_and_exact_interception():
+    # Both flanks of the key need more than a single control window to complete.
+    poses = np.zeros((ACTION_STEPS + 1, 16))
+    poses[:, :12] = STANDING
+    step = KEY_STEPS[SIDESTEP]
+    poses[step, 1] += 1.
+    poses[step, 12] = .20
+    result = _sample_poses(poses, 0, step, ACTION_STEPS, step)
+    np.testing.assert_array_equal(result[[0, step, -1]], poses[[0, step, -1]])
+    speed = np.abs(np.diff(result.astype(np.float32)[:, :12], axis=0)) * CONTROL_HZ
+    assert speed.max() <= LEG_VELOCITY_LIMIT
+    # The base uses the same clock as the leg. Independent angle clipping breaks this relation.
+    np.testing.assert_allclose(result[:, 12], (result[:, 1] - STANDING[1]) * .20, atol=1e-9)
+
+
+def test_rejects_unreachable_speed_budget():
+    poses = np.zeros((ACTION_STEPS + 1, 16))
+    poses[::2, 1] = 1.
+    with pytest.raises(ValueError, match="speed budget"):
+        _sample_poses(poses, 0, KEY_STEPS[JUMP], ACTION_STEPS, KEY_STEPS[JUMP])

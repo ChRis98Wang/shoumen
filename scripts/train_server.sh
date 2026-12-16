@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Run the three controllers to their paper budget, then evaluate the frozen set.
+# Run the three 50 Hz Keeper controllers to the sample budget, then evaluate the frozen set.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 root="$PWD"
 kit="${SHOUMEN_ISAACSIM_PYTHON:-$root/.runtime/isaaclab-3.0-kit/bin/python}"
 eval_python="${SHOUMEN_EVAL_PYTHON:-$kit}"
 asset="${SHOUMEN_T1_URDF:-$root/.cache/assets/primebot-t1-urdf/urdf/T1-V2.urdf}"
-run="$(realpath -m -- "${1:-runs/leg50_kd1/paper_newton_gpu4096}")"
-snapshot="${SHOUMEN_RESUME_FROM:-$root/incoming/checkpoint}"
+run="$(realpath -m -- "${1:-runs/50hz}")"
+snapshot="${SHOUMEN_RESUME_FROM:-}"
 export SHOUMEN_ISAACSIM_PYTHON="$kit"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 if [[ ! -x "$kit" || ! -x "$eval_python" || ! -r "$asset" || $# -gt 1 ]]; then
@@ -20,17 +20,17 @@ flock -n 9 || { echo "A server workflow is already running for $run" >&2; exit 1
 
 if [[ -f "$run/run.json" ]]; then
     start=()
-elif [[ -f "$snapshot/manifest.json" ]]; then
+elif [[ -n "$snapshot" && -f "$snapshot/manifest.json" ]]; then
     start=(--resume-from "$snapshot")
-elif [[ -e "$snapshot" || -n "${SHOUMEN_RESUME_FROM:-}" ]]; then
+elif [[ -n "$snapshot" ]]; then
     echo "Missing manifest.json in $snapshot" >&2
     exit 2
 else
-    start=(--from-scratch --seed 42)
+    start=(--from-scratch --skill-seeds 41 42 43)
 fi
 echo "Output: $run"
 command=("$kit" -u scripts/train_native.py --physics newton --headless --device cuda:0 --skill all
-         --num-envs 4096 --horizon 24 --urdf "$asset" --milestone-base 0 --milestone-every 250
+         --num-envs 4096 --horizon 40 --urdf "$asset" --milestone-base 0 --milestone-every 250
          --steps-per-skill 1000000000 --output "$run" "${start[@]}")
 
 final_milestone() {

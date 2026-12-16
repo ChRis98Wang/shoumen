@@ -16,6 +16,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from shoumen.assets.asset import DEFAULT_URDF
+from shoumen.timing import EPISODE_STEPS, PHYSICS_HZ
 from shoumen.evaluate_skills import (
     CONTROL_HZ, MOTION_DURATION, SKILL_IDS, SKILL_NAMES, SkillCriteria, evaluate, summarize_side, verify_evaluation_output,
 )
@@ -97,6 +98,7 @@ def validate_milestone(checkpoint_dir, asset):
 
 def validate_report(report, entries=None):
     if (report.get("base_eval_seed") != SEED or report.get("randomize") is not True
+            or report.get("physics_hz") != PHYSICS_HZ or report.get("episode_steps") != EPISODE_STEPS
             or report.get("control_hz") != CONTROL_HZ or report.get("skill_duration_s") != MOTION_DURATION
             or report.get("criteria") != asdict(CRITERIA) or set(report["skills"]) != set(SKILLS)):
         raise ValueError("Expected the three-skill randomized seed-2718 protocol")

@@ -7,9 +7,9 @@ import torch
 
 from isaaclab.utils.configclass import configclass
 
-from shoumen.learning.imitation import LEGACY
+from shoumen.learning.imitation import KEEPER_V1
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP
-from shoumen.learning.reward_profiles import PAPER_V1
+from shoumen.learning.reward_profiles import FIFTY_HZ
 from shoumen.sim.low_level import ACTIVE_STEPS, CONTROL_HZ
 
 from . import NEWTON_PLAY_TASK_ID
@@ -70,7 +70,7 @@ class GoalkeeperNewtonPlayEnv(GoalkeeperNewtonEnv):
 
 
 @contextmanager
-def open_skill_play_task(*, seed, randomize, urdf, device, side, imitation_mode=LEGACY, reward_profile=PAPER_V1,
+def open_skill_play_task(*, seed, randomize, urdf, device, side, imitation_mode=KEEPER_V1, reward_profile=FIFTY_HZ,
                          full_episode=False):
     """Open the playback task in the caller's active Isaac Lab application."""
     from isaaclab_tasks.utils import parse_env_cfg

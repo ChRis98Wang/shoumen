@@ -11,6 +11,8 @@ from tempfile import mkdtemp
 from time import monotonic, sleep
 from uuid import uuid4
 
+from shoumen.timing import CONTROL_HZ
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -203,7 +205,7 @@ def _launch(args, run):
             if args.headless_smoke:
                 command.extend(("--headless", "--steps", "3"))
         else:
-            write_replay(stage, urdf, names, poses[None], fps=30, camera_profile=D435I_PROFILE)
+            write_replay(stage, urdf, names, poses[None], fps=CONTROL_HZ, camera_profile=D435I_PROFILE)
             command = [str(kit), str(Path(__file__).with_name("kit_view.py")),
                        "--stage", str(stage), "--stream", str(stream), "--control", str(control),
                        "--calibration", str(args.calibration.expanduser().resolve()), "--camera", "head",

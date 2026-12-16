@@ -29,8 +29,10 @@ class FrontPairTests(unittest.TestCase):
         for skill in (SIDESTEP, DIVE, JUMP):
             key = KEY_STEPS[skill]
             self.assertAlmostEqual(gap_target_for_phase(skill, 0, GAP_DEFAULT_M), GAP_STANDING_M)
-            for step in (key - 5, key - 3):
+            for step in (key - 8, key - 5):
                 self.assertAlmostEqual(gap_target_for_phase(skill, step / ACTION_STEPS, GAP_DEFAULT_M), GAP_OPEN_M)
+            self.assertLess(gap_target_for_phase(skill, (key - 9) / ACTION_STEPS, GAP_DEFAULT_M), GAP_OPEN_M)
+            self.assertLess(gap_target_for_phase(skill, (key - 4) / ACTION_STEPS, GAP_DEFAULT_M), GAP_OPEN_M)
             self.assertAlmostEqual(gap_target_for_phase(skill, key / ACTION_STEPS, GAP_DEFAULT_M), GAP_DEFAULT_M)
 
     def test_midpoint_anchor_side_and_stand(self):
@@ -58,7 +60,7 @@ class FrontPairTests(unittest.TestCase):
             active=torch.tensor([True, True, True, True, False, True]), valid=torch.ones(count, dtype=torch.bool),
         )
         torch.testing.assert_close(result.actual_m, torch.full((count,), GAP_DEFAULT_M))
-        torch.testing.assert_close(result.close_reward, torch.tensor([1., 0., 0., 0., 0., 0.]))
+        torch.testing.assert_close(result.close_reward, torch.tensor([0.6, 0., 0., 0., 0., 0.]))
         self.assertEqual(result.open_reward.sum(), 0)
         self.assertEqual(result.hold_reward.sum(), 0)
 

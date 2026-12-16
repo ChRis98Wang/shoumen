@@ -4,14 +4,15 @@ import torch
 from torch import nn
 
 from shoumen.perception.depth_cnn import CHANNELS, ENCODER_PROTOCOL, POOL32_PROTOCOL
-from shoumen.perception.relative_memory import history, physical_forecast, relative_measurement
+from shoumen.perception.relative_memory import SKILL_KEY_STEPS, history, physical_forecast, relative_measurement
+from shoumen.timing import PREPARATION_STEPS
 
 FUSED_PROTOCOL = "relative-grip-proprio-v3"
 FUSED_DIM = 36
 RAW_DIM = 33  # 6 geometric/IMU + 12 joint displacements + 12 joint rates + 3 gyro
 RATE_NOISE = (.05, .01)  # joint, gyro (rad/s), simulation assumptions
 RATE_SCALE = (10., 5.)
-FORECAST_STEPS = (13, 14, 15)
+FORECAST_STEPS = tuple(PREPARATION_STEPS + step for step in SKILL_KEY_STEPS)
 
 
 def fusion_layout(*, cnn=False, pooled=False):

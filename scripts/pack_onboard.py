@@ -26,7 +26,7 @@ def _inference_pair(saved, track, actor):
     original = saved["identity"]
     identity = {key: original[key] for key in (
         "vision_mode", "planner_reward", "legacy_baseline", "observation_protocol", "action_protocol",
-        "obs_dim", "action_dim", "continuous_action_dim", "planner_hz", "control_hz", "activation",
+        "obs_dim", "action_dim", "continuous_action_dim", "planner_hz", "control_hz", "physics_hz", "activation",
         "predictor_shape", "forecast_steps", "predictor_protocol", "calibration_sha256", "fused_sensors",
         "gap_command_m", "skills",
     )}
@@ -63,9 +63,9 @@ def pack(checkpoint, output):
              "LICENSE": (ROOT / "LICENSE").read_bytes(),
              **_inference_pair(saved, track, actor)}
     modules = {
-        "": ("onboard",),
+        "": ("onboard", "timing"),
         "assets": ("t1_joints",),
-        "learning": ("bezier", "bezier_reward", "front_pair", "grip_v2", "imitation", "motion", "observations"),
+        "learning": ("bezier", "front_pair", "imitation", "motion", "observations"),
         "soccer": ("shooting",),
         "perception": ("d435i", "depth_cnn", "ego_depth", "ego_fusion", "head_camera", "relative_memory",
                        "relative_track", "tof"),

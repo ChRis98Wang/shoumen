@@ -23,7 +23,7 @@ from shoumen.learning.imitation import (
     KEEPER_V1, VIDEO_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
 )
 from shoumen.learning.reward_profiles import (
-    BEZIER_V2, GRIP_PROFILES, GRIP_V1, GRIP_V2, MIGRATION_PARENTS, PAPER_V1, policy_observation_dim,
+    BEZIER_V2, FIFTY_HZ, GRIP_PROFILES, GRIP_V1, GRIP_V2, MIGRATION_PARENTS, PAPER_V1, policy_observation_dim,
     reward_file_digest, reward_identity, reward_profile_from,
     saved_reward_identity, verify_reward_identity,
 )
@@ -39,7 +39,7 @@ from shoumen.train_gpu import (
 )
 
 
-DEFAULT_OUTPUT = Path("runs/leg50_kd1/rsl_rl_gpu8192")
+DEFAULT_OUTPUT = Path("runs/50hz")
 TRAINER = "rsl_rl"
 
 
@@ -670,7 +670,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
     prior = json.loads(run_path.read_text(encoding="utf-8")) if run_path.exists() else {}
     if prior and prior.get("trainer") != TRAINER:
         raise ValueError(f"Use a separate output directory for RSL-RL, {output} contains {prior.get('trainer')} data")
-    saved_profile = reward_profile_from(prior)
+    saved_profile = reward_profile_from(prior) if prior else FIFTY_HZ
     profile = saved_profile if reward_profile is None else reward_profile_from({"reward_profile": reward_profile})
     if prior and profile != saved_profile:
         raise ValueError(f"Reward profile differs at {run_path}. Use a separate output directory for a new reward.")
@@ -682,6 +682,13 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
             resume_from = Path(prior["resume_from"])
         elif prior.get("source"):
             source = Path(prior["source"])
+    if profile == FIFTY_HZ:
+        if physics != "newton" or source is not None:
+            raise ValueError("50hz requires native Newton and never imports legacy weights")
+        if imitation_mode not in (None, KEEPER_V1):
+            raise ValueError("50hz requires the Keeper prior from the first rollout")
+        if not prior and any((output / f"{SKILL_NAMES[s]}.pt").exists() for s in skills):
+            raise ValueError("Unlabelled weight files in 50hz output. Choose an empty directory.")
     if profile in MIGRATION_PARENTS:
         if physics != "newton" or resume_from is None or source is not None:
             raise ValueError(f"{profile} requires native Newton and a frozen video_v1 parent supplied with --resume-from")
@@ -717,27 +724,22 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         else:
             saved = prior or next((payload for payload in payloads if payload), {})
             imitation_mode = imitation_mode_from(saved)
-    if imitation_mode == KEEPER_V1 and profile != GRIP_V2:
-        raise ValueError("keeper_v1 requires the grip_v2 reward profile")
+    if (profile == FIFTY_HZ) != (imitation_mode == KEEPER_V1):
+        raise ValueError("50hz and keeper_v1 must be used together")
     if profile in GRIP_PROFILES and imitation_mode not in (VIDEO_V1, KEEPER_V1):
         raise ValueError(f"{profile} does not support the legacy reference")
     imitation = imitation_identity(imitation_mode)
     if run_path.exists():
         verify_imitation_identity(prior, imitation, run_path)
     local = [checkpoint for checkpoint in checkpoints if checkpoint is not None and checkpoint[0].parent == output]
-    source_imitation = imitation
-    if imitation_mode == KEEPER_V1 and not local:
-        # Only the frozen Grip V1 parent may use the pre-Tracker video controller.
-        # Bind every source file and the manifest to the same verified identity.
-        from shoumen.evaluate_skills import _frozen_identity
-
-        path, parent, _ = checkpoints[0]
-        if reward_profile_from(parent) != GRIP_V1 or imitation_mode_from(parent) != VIDEO_V1:
-            raise ValueError("keeper_v1 requires a frozen grip_v1 video_v1 source")
-        source_imitation = _frozen_identity(parent, path)
+    if profile == FIFTY_HZ:
+        if local and len(local) != len(skills):
+            raise ValueError(f"Incomplete 50hz checkpoint generation in {output}")
+        if prior and not local and (output / "progress.json").is_file():
+            raise ValueError(f"Missing 50hz checkpoint generation in {output}")
     for checkpoint in checkpoints:
         if checkpoint is not None:
-            verify_imitation_identity(checkpoint[1], source_imitation, checkpoint[0])
+            verify_imitation_identity(checkpoint[1], imitation, checkpoint[0])
 
     migration = None
     if profile in MIGRATION_PARENTS:
@@ -746,7 +748,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
                 raise ValueError(f"Incomplete {profile} checkpoint generation in {output}")
             migration = saved_reward_identity(prior)["reward_migration"]
         else:
-            migration = _reward_migration(resume_from, skills, checkpoints, source_imitation, profile)
+            migration = _reward_migration(resume_from, skills, checkpoints, imitation, profile)
     reward_metadata = reward_identity(profile, migration)
     if run_path.exists():
         verify_reward_identity(prior, reward_metadata, run_path)
@@ -791,7 +793,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
     if profile == GRIP_V2:
         from shoumen.learning.grip_v2 import reward_settings
 
-        options["grip_v2_settings"] = reward_settings()
+        options["skill_settings"] = reward_settings()
     if physics != "newton-legacy":
         options["physics"] = physics
     if prior:
@@ -974,9 +976,9 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
 
 def train_rsl_gpu(skills=TRAINABLE_SKILLS, *, output=DEFAULT_OUTPUT, source=None, resume_from=None,
                   total_updates=None, steps_per_skill=None,
-                  num_envs=8192, horizon=24, device="cuda:0", seed=None, nominal=None, urdf=None,
+                  num_envs=4096, horizon=40, device="cuda:0", seed=None, nominal=None, urdf=None,
                   milestone_base=None, milestone_every=None, env_factory=None, view_skill=None, agent_cfg=None,
-                  physics="newton-legacy", imitation_mode=None, skill_seeds=None, reward_profile=None, tracker_dr=None):
+                  physics="newton", imitation_mode=KEEPER_V1, skill_seeds=None, reward_profile=FIFTY_HZ, tracker_dr=None):
     """Train independent official PPO agents over one CUDA control clock."""
     skills = tuple(skills)
     if not skills or len(skills) != len(set(skills)) or any(skill not in TRAINABLE_SKILLS for skill in skills):

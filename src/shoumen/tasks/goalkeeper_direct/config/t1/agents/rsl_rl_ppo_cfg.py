@@ -5,6 +5,8 @@ from math import exp
 from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
 
+from shoumen.timing import CONTROL_HZ
+
 from .shoumen_ppo_cfg import PpoConfig
 
 
@@ -34,7 +36,7 @@ def make_ppo_algorithm_cfg(config: PpoConfig) -> RslRlPpoAlgorithmCfg:
 
 @configclass
 class ShoumenRslRlPPORunnerCfg(RslRlOnPolicyRunnerCfg):
-    num_steps_per_env = 24
+    num_steps_per_env = 40
     max_iterations = 3023
     save_interval = 32
     experiment_name = "shoumen_t1"
@@ -52,4 +54,6 @@ class ShoumenRslRlPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         ),
     )
     critic = RslRlMLPModelCfg(hidden_dims=[512, 256, 128], activation="elu", obs_normalization=False)
-    algorithm = make_ppo_algorithm_cfg(PpoConfig())
+    # Preserve the old 0.8 s rollout, discount and GAE decay per second.
+    algorithm = make_ppo_algorithm_cfg(PpoConfig(gamma=0.99 ** (30 / CONTROL_HZ),
+                                                 gae_lambda=0.95 ** (30 / CONTROL_HZ)))

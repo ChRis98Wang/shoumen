@@ -1,6 +1,5 @@
 """Native Isaac Lab configurations for the T1 goalkeeper skills."""
 
-import math
 from pathlib import Path
 
 import gymnasium as gym
@@ -15,11 +14,12 @@ from isaaclab_physx.physics import PhysxCfg
 from isaaclab_visualizers.kit import KitVisualizerCfg
 
 from shoumen.assets.asset import DEFAULT_URDF
-from shoumen.learning.imitation import LEGACY
+from shoumen.learning.front_pair import GAP_OBS_DIM
+from shoumen.learning.imitation import KEEPER_V1, LEGACY
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP
-from shoumen.learning.reward_profiles import PAPER_V1
+from shoumen.learning.reward_profiles import FIFTY_HZ, PAPER_V1
 from shoumen.sim.gpu_task import T1GPUEnv
-from shoumen.sim.low_level import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ
+from shoumen.timing import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
 from shoumen.sim.newton_feedback import make_newton_robot_cfg
 from shoumen.sim.physx_feedback import make_ground_cfg, make_robot_cfg
 
@@ -62,11 +62,11 @@ class GoalkeeperNativeEnvCfg(DirectRLEnvCfg):
     sim: SimulationCfg = SimulationCfg(
         device="cuda:0",
         dt=1 / PHYSICS_HZ,
-        render_interval=math.ceil(PHYSICS_HZ / CONTROL_HZ),
+        render_interval=PHYSICS_STEPS_PER_CONTROL,
         use_fabric=False,
         use_newton_actuators=False,
     )
-    decimation: int = math.ceil(PHYSICS_HZ / CONTROL_HZ)
+    decimation: int = PHYSICS_STEPS_PER_CONTROL
     episode_length_s: float = EPISODE_STEPS / CONTROL_HZ
     action_space = gym.spaces.Box(-1.0, 1.0, shape=(T1GPUEnv.action_dim,), dtype=np.float32)
     observation_space: int = T1GPUEnv.obs_dim
@@ -115,6 +115,9 @@ class JumpPhysxEnvCfg(GoalkeeperPhysxEnvCfg):
 
 @configclass
 class GoalkeeperNewtonEnvCfg(GoalkeeperNativeEnvCfg):
+    imitation_mode: str = KEEPER_V1
+    reward_profile: str = FIFTY_HZ
+    observation_space: int = GAP_OBS_DIM
     sim: SimulationCfg = GoalkeeperNativeEnvCfg().sim.replace(
         physics=NewtonCfg(
             solver_cfg=XPBDSolverCfg(iterations=35, enable_restitution=True),

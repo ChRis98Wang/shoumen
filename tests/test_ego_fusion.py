@@ -94,3 +94,45 @@ def test_synchronized_delivery_reset_and_protocol(tmp_path):
     torch.save(pt, file)
     with pytest.raises(ValueError, match="feature layout"):
         RelativeTrack(2, "cpu", file)
+
+
+def test_depth_labels_align_with_prepared_50hz_skill_keys(tmp_path, monkeypatch):
+    """A 1 m/s synthetic target records simulation time as displacement."""
+    from scripts.collect_ego_fusion import collect
+    from shoumen.perception.relative_memory import front_toes
+
+    calibration = tmp_path / "mount.json"
+    calibration.write_text('{"translation_m":[0,0,0],"rotation_xyz_deg":[0,0,0]}')
+    output = tmp_path / "labels.pt"
+    args = SimpleNamespace(calibration=calibration, output=output, images=False, seed=200)
+    q = torch.zeros(1, 12)
+    toes = front_toes(q)
+    base = torch.tensor([[0., 0., 0., 0., 0., 0., 1.]])
+    fb = SimpleNamespace(q=q, rpy=torch.zeros(1, 3), toe_positions=toes, base_pose=base)
+    body = SimpleNamespace(model=None, stance=q[0], manager=SimpleNamespace(get_state_0=lambda: None),
+                           feedback=lambda: fb, proprioceptive_rates=lambda _: (q, torch.zeros(1, 3)))
+    env = SimpleNamespace(num_envs=1, device="cpu", body=body, front_foot_positions=toes,
+                          reset_ball=lambda *args: None, ball_position=toes.mean(1), robot_touch_tick=torch.tensor([330]))
+    elapsed, exposures = [], []
+
+    def advance(target, ticks):
+        assert ticks == 10
+        env.ball_position[:, 0] += ticks / 500
+        elapsed.append(ticks)
+
+    def capture(*args):
+        exposures.append(sum(elapsed))
+        return torch.zeros(1, 3), torch.ones(1, dtype=torch.bool)
+
+    env.step_physics = advance
+    camera = SimpleNamespace(buffer=SimpleNamespace(sampled_delay_s=torch.full((1,), .08)),
+                             reset=lambda *args: None, optical_detection=capture, generator=torch.Generator())
+    monkeypatch.setattr("shoumen.perception.ego_camera.EgoDepthCamera", lambda *args, **kwargs: camera)
+    collect(env, args)
+    data = torch.load(output, weights_only=True)
+    assert exposures == list(range(0, 601, 50))
+    assert sum(elapsed) == 850
+    assert data["forecast_steps"] == (22, 23, 25)
+    torch.testing.assert_close(data["y"][0, 0, :, 0], torch.tensor([.64, .66, .70]))
+    torch.testing.assert_close(data["y"][0, -1, :, 0], torch.tensor([1.64, 1.66, 1.70]))
+    assert data["use"][0, 0].tolist() == [True, False, False]  # Touch at 660 ms invalidates later labels.

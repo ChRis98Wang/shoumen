@@ -5,6 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pytest
+
 from shoumen.play import _default_checkpoint, main
 from shoumen.play_skills import checkpoint_group
 
@@ -48,9 +50,8 @@ def test_play_pins_the_generation_published_in_progress():
 
 def test_single_skill_follows_the_same_prepared_run_as_the_group():
     with TemporaryDirectory() as root:
-        old, new = Path(root) / "v1", Path(root) / "v2"
+        old, new = Path(root) / "grip_v1", Path(root) / "50hz"
         with (
-            patch("shoumen.play_skills.GRIP_RUN", old),
             patch("shoumen.play_skills.PREPARED_RUN", new),
         ):
             for run, update in ((old, 13156), (new, 13250)):
@@ -59,6 +60,10 @@ def test_single_skill_follows_the_same_prepared_run_as_the_group():
                 info = json.dumps({"updates": update, "all_skills_at_update": True})
                 (milestone / "manifest.json").write_text(info)
                 (run / "progress.json").write_text(info)
+                if run == old:
+                    with pytest.raises(ValueError, match="No three-skill checkpoint"):
+                        checkpoint_group(None)
+                    continue
                 assert checkpoint_group(None)[0] == milestone
                 for skill in ("sidestep", "dive", "jump"):
                     assert _default_checkpoint(skill) == milestone / f"{skill}.pt"

@@ -11,6 +11,7 @@ from shoumen.assets.t1_joints import STANDING
 from shoumen.onboard import EgocentricPlanner
 from shoumen.perception.ego_depth import EGO
 from shoumen.perception.head_camera import CameraMount
+from shoumen.timing import CONTROL_HZ, CONTROLS_PER_STEP
 
 
 @torch.inference_mode()
@@ -33,22 +34,22 @@ def replay(checkpoint, calibration, recording, encoded=None):
         planner.reset(0., q=q[0, lane], tilt=tilt[0, lane])
         next_image = 0
         locked = False
-        for tick in range(1, frames * 3 + 1):
-            now = tick / 30
+        for tick in range(1, frames * CONTROLS_PER_STEP + 1):
+            now = tick / CONTROL_HZ
             while next_image < frames and next_image / 10 + float(delays[lane]) <= now:
                 i = next_image
                 next_image += 1
                 image = depth[i, lane].float() if arrived[i, lane] else None
                 planner.push_depth(i/10, i/10 + float(delays[lane]), depth_m=image,
                                    q=q[i, lane], tilt=tilt[i, lane], dq=dq[i, lane], gyro=gyro[i, lane])
-            # No 30 Hz controller trace was archived. Hold the latest body reading
+            # No 50 Hz controller trace was archived. Hold the latest body reading
             # and use a stance command to exercise the interface, never score skills.
-            j = min(tick // 3, frames - 1)
+            j = min(tick // CONTROLS_PER_STEP, frames - 1)
             action = planner.control(now, q=q[j, lane], tilt=tilt[j, lane], target=stance)
             if action is None:
                 continue
             decisions += 1
-            if reference is not None and 2 <= tick//3 < frames:
+            if reference is not None and 2 <= tick // CONTROLS_PER_STEP < frames:
                 windows.append(planner._track.slots(now)[0])
             obs = planner.last_observation
             assert obs.shape == (205,) and action.shape == (14,)

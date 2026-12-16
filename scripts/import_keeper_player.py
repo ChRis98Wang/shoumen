@@ -1,4 +1,4 @@
-"""Import the five 200 Hz clips in a T1 keeper player without running any JavaScript."""
+"""Build the 50 Hz T1 prior from the original 200 Hz player or a verified legacy table."""
 
 import argparse
 from base64 import b64decode
@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from shoumen.learning.keeper_motion import (
-    ARCHIVE, PORTABLE, _angles, _assemble, _clip_name, _read_portable, encode_reference,
+    ARCHIVE, PORTABLE, LegacyKeeperTable, _angles, _assemble, _clip_name, _read_portable,
+    convert_30hz, encode_reference,
 )
 
 
@@ -70,33 +71,65 @@ def read_player(path):
     return _assemble(sha256(raw).hexdigest(), clips)
 
 
-def install(path, root=ROOT):
+def install(path, root=ROOT, *, from_30hz=False):
     dest = root / PORTABLE
     archive = root / ARCHIVE.name
+    checksum = dest.with_name("keeper.sha256")
+    backup = dest.with_name("keeper_30hz.npz")
     if archive.exists() or archive.is_symlink():
         raise ValueError(f"Existing archive at {archive}. Use the archive importer.")
-    if dest.parent.is_symlink() or dest.is_symlink():
+    if dest.parent.is_symlink() or any(file.is_symlink() for file in (dest, checksum, backup)):
         raise ValueError("Unexpected link in Keeper destination")
-    ref = read_player(path)
+    if from_30hz and dest.exists() and dest.samefile(path):
+        try:
+            # A repeated in-place migration must leave the original backup intact.
+            return _read_portable(dest)
+        except LegacyKeeperTable:
+            pass
+    ref = convert_30hz(path) if from_30hz else read_player(path)
     dest.parent.mkdir(exist_ok=True)
+    migrate = False
     if dest.exists():
-        if _read_portable(dest).fingerprint != ref.fingerprint:
+        try:
+            existing = _read_portable(dest)
+        except LegacyKeeperTable:
+            existing = _read_portable(dest, legacy=True)
+            migrate = existing.source_sha256 == ref.source_sha256
+        if not migrate and existing.fingerprint != ref.fingerprint:
             raise ValueError(f"Refusing to replace a different Keeper reference at {dest}")
-    else:
-        with NamedTemporaryFile(dir=dest.parent) as tmp:
-            tmp.write(encode_reference(ref))
-            tmp.flush()
-            if _read_portable(tmp.name).fingerprint != ref.fingerprint:
+    if migrate or not dest.exists():
+        with NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+            temp = Path(tmp.name)
+        try:
+            temp.write_bytes(encode_reference(ref))
+            if _read_portable(temp).fingerprint != ref.fingerprint:
                 raise ValueError("Keeper conversion did not round trip")
-            os.link(tmp.name, dest)
+            if migrate:
+                if backup.exists():
+                    if backup.read_bytes() != dest.read_bytes():
+                        raise ValueError(f"Existing backup differs at {backup}")
+                else:
+                    os.link(dest, backup)
+                os.replace(temp, dest)
+            else:
+                os.link(temp, dest)
+        finally:
+            temp.unlink(missing_ok=True)
+    digest = sha256(dest.read_bytes()).hexdigest()
+    with NamedTemporaryFile(mode="w", dir=dest.parent, delete=False) as tmp:
+        tmp.write(f"{digest}  {PORTABLE}\n")
+    os.replace(tmp.name, checksum)
     return ref
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("player", type=Path)
+    parser.add_argument("source", type=Path, help="Path to T1_Keeper_Player.html or, with --from-30hz, keeper_v1.npz")
+    parser.add_argument("--from-30hz", action="store_true",
+                        help="Use only if original data is unavailable. Save an in-place backup as keeper_30hz.npz")
+    args = parser.parse_args()
     try:
-        reference = install(parser.parse_args().player)
+        reference = install(args.source, from_30hz=args.from_30hz)
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         parser.error(str(exc))
     print(f"{ROOT / PORTABLE}  {reference.fingerprint}")

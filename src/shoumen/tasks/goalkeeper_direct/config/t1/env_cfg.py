@@ -1,6 +1,5 @@
 """Configurations for the single-world CPU XPBD goalkeeper task."""
 
-import math
 from collections.abc import Callable
 from pathlib import Path
 
@@ -15,7 +14,8 @@ from isaaclab.utils.configclass import configclass
 from shoumen.learning.imitation import LEGACY
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP
 from shoumen.assets.asset import DEFAULT_URDF
-from shoumen.sim.low_level import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, simulation_cfg
+from shoumen.sim.low_level import simulation_cfg
+from shoumen.timing import CONTROL_HZ, EPISODE_STEPS, PHYSICS_STEPS_PER_CONTROL
 
 
 @configclass
@@ -25,7 +25,7 @@ class GoalkeeperEnvCfg(DirectRLEnvCfg):
     sim: SimulationCfg = simulation_cfg()
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=1, env_spacing=0.0, replicate_physics=False)
     seed: int | None = 0
-    decimation: int = math.ceil(PHYSICS_HZ / CONTROL_HZ)
+    decimation: int = PHYSICS_STEPS_PER_CONTROL
     episode_length_s: float = EPISODE_STEPS / CONTROL_HZ
     observation_space = 436
     action_space = gym.spaces.Box(-1.0, 1.0, (12,), dtype=np.float32)

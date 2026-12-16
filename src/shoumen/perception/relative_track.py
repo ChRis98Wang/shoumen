@@ -31,7 +31,7 @@ class RelativeTrack:
         self.fused = self.cnn or self.protocol == FUSED_PROTOCOL
         if (pt.get("variant") != "gru" or tuple(pt.get("forecast_steps", ())) != FORECAST_STEPS
                 or self.protocol not in (PROTOCOL, FUSED_PROTOCOL, CNN_PROTOCOL)):
-            raise ValueError("Use a versioned relative GRU trained for 13/14/15 controls")
+            raise ValueError(f"Use a versioned relative GRU trained for {FORECAST_STEPS} controls at 50 Hz")
         self.pooled = self.cnn and (pt.get("detector") or {}).get("protocol") == POOL32_PROTOCOL
         if self.fused and pt.get("layout") != fusion_layout(cnn=self.cnn, pooled=self.pooled):
             raise ValueError("Unexpected synchronized GRU feature layout")
@@ -137,7 +137,7 @@ def forecast_ready(obs):
 
 
 def egocentric_observation(track, now, *, encoders_imu, targets, skill, coefficients, phase, command_gap):
-    """Shared actor/critic input. Only six 30 Hz q/tilt rows and local commands cross this boundary."""
+    """Shared actor/critic input. Only six 50 Hz q/tilt rows and local commands cross this boundary."""
     n = encoders_imu.shape[0]
     if encoders_imu.shape != (n, 6, 14) or targets.shape != (n, 6, 12):
         raise ValueError("Expected six rows of q[12], tilt[2] and target[12]")

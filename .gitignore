@@ -61,3 +61,6 @@ venv/
 *.pem
 *.key
 *.p12
+
+# Local runtime may be a symlink in an isolated checkout.
+/.runtime

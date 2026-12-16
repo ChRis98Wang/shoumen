@@ -13,10 +13,10 @@ from isaaclab_newton.physics import NewtonCfg, XPBDSolverCfg
 from isaaclab_physx.physics import PhysxCfg
 
 from shoumen.learning.imitation import KEEPER_V1, LEGACY
-from shoumen.learning.reward_profiles import GRIP_PROFILES, GRIP_V2, PAPER_V1, policy_observation_dim
+from shoumen.learning.reward_profiles import FIFTY_HZ, GRIP_PROFILES, PAPER_V1, policy_observation_dim
 from shoumen.sim.gpu_physics import T1GPUStep
 from shoumen.sim.gpu_task import T1GPUEnv
-from shoumen.sim.low_level import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ
+from shoumen.timing import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, SETTLING_TICKS
 
 from . import NEWTON_BATCH_TASK_ID, PHYSX_BATCH_TASK_ID
 from .native_train_cfg import GoalkeeperNativeEnvCfg, GoalkeeperNewtonEnvCfg, GoalkeeperPhysxEnvCfg, training_overview
@@ -26,6 +26,7 @@ class GoalkeeperNativeEnv(DirectRLEnv):
     cfg: GoalkeeperNativeEnvCfg
     episode_seconds = EPISODE_STEPS / CONTROL_HZ
     record_evaluation = False
+    physics_diagnostics = None
 
     def __init__(self, cfg: GoalkeeperNativeEnvCfg | None = None, render_mode: str | None = None,
                  *, env_cfg_entry_point: str | None = None, **kwargs):
@@ -33,10 +34,13 @@ class GoalkeeperNativeEnv(DirectRLEnv):
             cfg_type = load_env_creator(env_cfg_entry_point) if env_cfg_entry_point else self.default_cfg_type
             cfg = cfg_type()
         cfg = cfg.copy()
-        if cfg.imitation_mode == KEEPER_V1 and cfg.reward_profile != GRIP_V2:
-            raise ValueError("keeper_v1 requires grip_v2")
+        if (cfg.imitation_mode == KEEPER_V1) != (cfg.reward_profile == FIFTY_HZ):
+            raise ValueError(f"{FIFTY_HZ} and {KEEPER_V1} must be used together")
         if cfg.sim.dt != 1 / PHYSICS_HZ or cfg.episode_length_s != self.episode_seconds:
-            raise ValueError(f"Expected 1 kHz T1 physics and a {self.episode_seconds:g} s episode")
+            raise ValueError(f"Expected {PHYSICS_HZ} Hz T1 physics and a {self.episode_seconds:g} s episode")
+        # Planner subclasses override step_dt and execute five low-level actions per decision.
+        if cfg.decimation != round(self.step_dt * PHYSICS_HZ):
+            raise ValueError("T1 decimation must agree with the configured control interval")
         cfg.urdf = Path(cfg.urdf).expanduser().resolve(strict=True)
         cfg.observation_space = policy_observation_dim({"reward_profile": cfg.reward_profile})
         cfg.scene.robot.spawn.asset_path = str(cfg.urdf)
@@ -53,7 +57,7 @@ class GoalkeeperNativeEnv(DirectRLEnv):
 
     def _init_sim(self, render_mode: str | None = None, **kwargs):
         super()._init_sim(render_mode, **kwargs)
-        # Apply closed-loop joint effort and sample physical contacts every millisecond.
+        # Apply closed-loop joint effort and sample physical contacts every physics tick.
         self.sim.physics_manager.set_decimation(1)
         self._physics_handles_decimation = False
         self.robot = self.scene.articulations["robot"]
@@ -65,7 +69,7 @@ class GoalkeeperNativeEnv(DirectRLEnv):
             from shoumen.sim.keeper_grip import make_grip_env
 
             self.core = make_grip_env(
-                self.num_envs, prepared=self.cfg.reward_profile == GRIP_V2,
+                self.num_envs, prepared=self.cfg.reward_profile == FIFTY_HZ,
                 sample_gap_commands=self.cfg.sample_gap_commands, **args,
             )
         else:
@@ -81,7 +85,7 @@ class GoalkeeperNativeEnv(DirectRLEnv):
                                                   velocity=data.default_joint_vel.torch)
         self.sim.forward()
         target = self.body.stance.expand(self.num_envs, -1)
-        for tick in range(1, PHYSICS_HZ // 2 + 1):
+        for tick in range(1, SETTLING_TICKS + 1):
             self.body.control(target)
             self.scene.write_data_to_sim()
             self.sim.step(render=self.sim.has_gui and tick % self.cfg.sim.render_interval == 0)
@@ -115,28 +119,30 @@ class GoalkeeperNativeEnv(DirectRLEnv):
 
     def step(self, action):
         self.extras = {}
-        nominal_decimation = self.cfg.decimation
-        try:
-            return super().step(action)
-        finally:
-            self.cfg.decimation = nominal_decimation
+        return super().step(action)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self.actions = actions
         self._control = self.core.begin_control(actions)
-        self.cfg.decimation = self._control.substeps
         self._after_tick = False
         self._collision = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._airborne = torch.zeros_like(self._collision)
+        if self.physics_diagnostics is not None:
+            self.physics_diagnostics.begin_control(self.core._raw_target, self._control.substeps, self.body)
 
     def _apply_action(self) -> None:
         if self._after_tick:
             self._read_contacts()
-        self._torque = self.body.control(self._control.filtered)
+        if self.physics_diagnostics is None:
+            self._torque = self.body.control(self._control.filtered)
+        else:
+            self._torque = self.body.control(self._control.filtered, diagnostics=self.physics_diagnostics)
         self._after_tick = True
 
     def _read_contacts(self) -> torch.Tensor:
         contacts = self.body.contacts()
+        if self.physics_diagnostics is not None:
+            self.physics_diagnostics.sample(self.body, contacts)
         self._collision |= contacts.self_contact
         self._airborne |= ~(contacts.loaded.any(dim=1) | contacts.nonfoot_ground)
         return contacts.loaded
@@ -224,8 +230,8 @@ def open_physx_task(num_envs, *, skills, seed, randomize, urdf, device, imitatio
 
 
 @contextmanager
-def open_native_newton_task(num_envs, *, skills, seed, randomize, urdf, device, imitation_mode=LEGACY,
-                            reward_profile=PAPER_V1, tracker_dr=None):
+def open_native_newton_task(num_envs, *, skills, seed, randomize, urdf, device, imitation_mode=KEEPER_V1,
+                            reward_profile=FIFTY_HZ, tracker_dr=None):
     """Open the Gym-registered Newton task in the caller's active Isaac Lab application."""
     with _open_native_task(NEWTON_BATCH_TASK_ID, num_envs, skills, seed, randomize, urdf, device, imitation_mode,
                            reward_profile, tracker_dr) as env:

@@ -70,7 +70,7 @@ def _parse_args(argv):
     play.add_argument("--checkpoint", type=_path, required=True, help="Trained relative-depth high-level checkpoint")
     play.add_argument("--steps", type=_positive, help="Stop after this many 10 Hz steps per environment")
     play.add_argument("--no-traces", dest="traces", action="store_false",
-                      help="Hide the 30 Hz trajectory and foot guides during playback")
+                      help="Hide the 50 Hz trajectory and foot guides during playback")
 
     args = parser.parse_args(argv)
     if args.mode == "train" and args.updates is None and args.ppo_samples is None:

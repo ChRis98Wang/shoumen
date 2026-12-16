@@ -65,7 +65,7 @@ def test_gpu_task_matches_scalar_motion_and_keeps_final_observation(device="cpu"
         torch.testing.assert_close(obs, env.reset(seed=45))
         original_start = env._start.clone()
         original_points = env._points.clone()
-        assert torch.all((6 <= original_start) & (original_start <= 30))
+        assert torch.all((10 <= original_start) & (original_start <= 50))
         env.reset(seed=45)
         torch.testing.assert_close(env._points, original_points)
 
@@ -100,9 +100,9 @@ def test_gpu_task_matches_scalar_motion_and_keeps_final_observation(device="cpu"
         torch.testing.assert_close(final[0, 241:256], before[0, 241:256])
         torch.testing.assert_close(final[2, 241:253], env.physics.last_feedback.q[2])
         torch.testing.assert_close(after[1::2, -12:], env.physics.stance.expand(2, -1))
-        assert env.physics.last_substeps == 33
+        assert env.physics.last_substeps == 10
 
-        dt = 0.033
+        dt = 0.020
         target = np.clip(np.asarray(STANDING) + ACTION_SCALE * action.cpu().numpy(), *LEG_POSITION_LIMITS.T)
         filtered = np.asarray(STANDING) + -math.expm1(-math.tau * FILTER_HZ * dt) * (target - STANDING)
         np.testing.assert_allclose(final[:, -12:].cpu(), target, atol=3e-7)
@@ -135,9 +135,9 @@ def test_gpu_task_matches_scalar_motion_and_keeps_final_observation(device="cpu"
             )
             torch.testing.assert_close(reward[row], expected.total[0], atol=2e-6, rtol=0)
 
-        for expected_ticks in (33, 34):
+        for _ in range(2):
             _, _, _, _, info = env.step(action)
-            assert info["physics_steps"].tolist() == [expected_ticks] * 4
+            assert info["physics_steps"].tolist() == [10] * 4
         assert env.set_skill(3, seed=46).shape == (4, 436)
         assert env.skill_slices == {3: slice(0, 4)}
 
@@ -241,7 +241,7 @@ def test_video_reference_uses_the_same_post_step_boundary_for_cpu_and_batch():
         torch.testing.assert_close(env._recovery_quality[row], torch.tensor(expected_quality))
 
 
-def test_video_recovery_uses_only_five_active_windows_and_resets_independently():
+def test_video_recovery_uses_only_quality_windows_and_resets_independently():
     from shoumen.learning.imitation import VIDEO_V1
 
     physics = _TestPhysics(4, device="cpu")
@@ -281,4 +281,4 @@ if __name__ == "__main__":
     test_gpu_task_matches_scalar_motion_and_keeps_final_observation(device)
     test_nonfinite_physics_resets_only_affected_world(device)
     test_video_reference_uses_the_same_post_step_boundary_for_cpu_and_batch()
-    test_video_recovery_uses_only_five_active_windows_and_resets_independently()
+    test_video_recovery_uses_only_quality_windows_and_resets_independently()

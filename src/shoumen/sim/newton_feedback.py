@@ -356,13 +356,17 @@ class T1NewtonBody:
             value=self.stance.new_zeros((len(ids), len(self._leg_ids))), joint_ids=self._leg_ids, env_ids=ids
         )
 
-    def control(self, target):
-        """Stage one batch of leg effort commands for the pending 1 ms step."""
+    def control(self, target, *, diagnostics=None):
+        """Stage one batch of leg effort commands for the pending 2 ms step."""
         joint_pos, joint_vel = self._joint_values()
-        delta = target.clamp(self.lower_limits, self.upper_limits) - joint_pos[:, self._backend_legs]
-        torque = HIP_KNEE_KP * self._gain[:, 0] * delta - HIP_KNEE_KD * self._gain[:, 1] * joint_vel[:, self._backend_legs]
-        torque = torque.clamp(-self._max_effort, self._max_effort)
+        q_cmd = target.clamp(self.lower_limits, self.upper_limits)
+        delta = q_cmd - joint_pos[:, self._backend_legs]
+        raw_torque = (HIP_KNEE_KP * self._gain[:, 0] * delta
+                      - HIP_KNEE_KD * self._gain[:, 1] * joint_vel[:, self._backend_legs])
+        torque = raw_torque.clamp(-self._max_effort, self._max_effort)
         self.robot.actuators.target_command.set_effort_index(value=torque, joint_ids=self._leg_ids)
+        if diagnostics is not None:
+            diagnostics.command(q_cmd, target != q_cmd, raw_torque != torque)
         if self.randomize:
             active = (self._tick >= self._pulse_start) & (self._tick < self._pulse_start + self._pulse_duration)
             self._staged_pulse.copy_(self._pulse * active[:, None])

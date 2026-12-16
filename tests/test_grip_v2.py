@@ -1,4 +1,4 @@
-"""State, credit gates and the physical command boundary of T1 grip_v2."""
+"""State, recovery and the physical command boundary of T1 at 50 Hz."""
 
 import unittest
 from unittest.mock import patch
@@ -6,7 +6,7 @@ from unittest.mock import patch
 import torch
 
 from shoumen.learning.bezier_reward import ACTIVE, RECOVER, WAIT
-from shoumen.learning.grip_v2 import GRIP, GripRewardV2, posture_terms, score_window
+from shoumen.learning.grip_v2 import BASE, GRIP, GripRewardV2, posture_terms, score_window
 from shoumen.learning.reward_profiles import (
     GRIP_V1,
     GRIP_V2,
@@ -15,6 +15,7 @@ from shoumen.learning.reward_profiles import (
     verify_reward_identity,
 )
 from shoumen.sim.grip_v2 import PreparedGripEnv
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, EPISODE_STEPS, KEY_STEPS
 
 
 class GripTests(unittest.TestCase):
@@ -25,7 +26,7 @@ class GripTests(unittest.TestCase):
         self.off, self.on = self.z.bool(), self.o.bool()
 
     def step(self, age, **kwargs):
-        stage = WAIT if age <= 0 else ACTIVE if age <= 15 else RECOVER
+        stage = WAIT if age <= 0 else ACTIVE if age <= ACTION_STEPS else RECOVER
         info = {
             "stage": torch.full_like(self.skill, stage),
             "grip_age": torch.full_like(self.skill, age),
@@ -37,6 +38,7 @@ class GripTests(unittest.TestCase):
             "grip_landing": self.o,
             "grip_stance": self.o,
             "grip_facing": self.on,
+            "grip_joint_return": self.o,
             "imitation": self.o,
             "smoothing": self.o,
             "tracking": self.o,
@@ -51,53 +53,103 @@ class GripTests(unittest.TestCase):
             self.r, info, self.skill, info["failure"] != 0, done, invalid
         )
 
-    def test_gate_and_per_skill_terms(self):
+    def test_clock_and_per_skill_terms(self):
+        self.assertEqual(CONTROL_HZ, 50)
+        self.assertEqual((ACTION_STEPS, GRIP.preparation_steps, GRIP.opening_steps), (25, 10, 5))
+        self.assertEqual(KEY_STEPS[1:], (13, 15, 12))
+        self.assertEqual((GRIP.landing_steps, GRIP.steady_steps, GRIP.stable_tail_steps), (25, 100, 50))
+        self.assertEqual(BASE.stable_recovery_steps, 5)
         self.assertTrue(self.step(0)[0].eq(0).all())
-        for age in range(1, 16):
+        opening = self.z.clone()
+        for age in range(1, ACTION_STEPS + 1):
             _, terms = self.step(age)
-            if age == 1:
-                self.assertEqual(
-                    terms["grip_opening_bonus"].gt(0).tolist(), [False, True, True]
-                )
+            opening += terms["grip_opening_bonus"]
             self.assertEqual(
-                terms["grip_air_bonus"].gt(0).tolist(), [False, False, age > 7]
+                terms["grip_opening_bonus"].gt(0).tolist(), [False, age <= 5, age <= 5]
+            )
+            self.assertEqual(
+                terms["grip_air_bonus"].gt(0).tolist(), [False, False, age > KEY_STEPS[3]]
             )
             self.assertEqual(
                 terms["grip_joint_key_bonus"].gt(0).tolist(),
-                [age == 8, age == 9, age == 7],
+                [age == key for key in KEY_STEPS[1:]],
             )
-        _, terms = self.step(16)
-        torch.testing.assert_close(
-            terms["grip_landing_bonus"], torch.tensor([0.08, 0.16, 0.26])
-        )
-        for age in range(17, 46):
-            self.step(age, grip_facing=torch.tensor([True, True, False]))
-        _, terms = self.step(46, timeout=self.on)
-        self.assertEqual(terms["grip_tail_bonus"].gt(0).tolist(), [True, True, False])
-        self.assertTrue(self.step(16)[0].eq(0).all())
+        torch.testing.assert_close(opening, torch.tensor([0., 1.8, 1.2]))
+        landing = self.z.clone()
+        stance = self.z.clone()
+        for t in range(1, GRIP.landing_steps + GRIP.steady_steps + 1):
+            _, terms = self.step(ACTION_STEPS + t)
+            landing += terms["grip_landing_bonus"]
+            stance += terms["grip_stance_bonus"]
+            self.assertTrue(terms["grip_return_bonus"].eq(0).all())
+            self.assertTrue(terms["grip_hold_bonus"].eq(0).all())
+        torch.testing.assert_close(landing, torch.tensor([1.2, 2.4, 3.9]))
+        torch.testing.assert_close(stance, torch.full((3,), 2.4))
 
-    def test_missed_key_invalid_and_partial_reset(self):
-        for age in range(1, 16):
+    def test_stand_and_heading_have_distinct_one_second_bonuses(self):
+        for age in range(1, ACTION_STEPS + 1):
+            self.step(age, tracking_error_m=self.o * 0.20)
+        for t in range(1, CONTROL_HZ + 1):
+            # All missed the key. One lane has just 49 valid stand samples,
+            # another is stable for all 50 samples but facing away.
+            _, terms = self.step(
+                ACTION_STEPS + t,
+                recovered=torch.tensor([True, t > 1, True]),
+                grip_facing=torch.tensor([True, True, False]),
+                timeout=self.on if t == CONTROL_HZ else self.off,
+            )
+            if t < CONTROL_HZ:
+                self.assertTrue(terms["grip_tail_bonus"].eq(0).all())
+        torch.testing.assert_close(terms["grip_tail_bonus"], torch.tensor([1.0, 0., 1.0]))
+        torch.testing.assert_close(terms["grip_heading_bonus"], torch.tensor([0.25, 0., 0.]))
+        self.assertTrue(self.step(ACTION_STEPS + 1)[0].eq(0).all())
+
+    def test_missed_key_retains_late_joint_and_hold_reward_until_timeout(self):
+        for age in range(1, ACTION_STEPS + 1):
+            self.step(age, tracking_error_m=self.o * 0.20)
+        end = EPISODE_STEPS - CONTROL_HZ
+        # Two unverified poses, followed by a verified lane facing away.
+        pose = posture_terms(
+            skill=self.skill, rpy_delta=torch.tensor([[0., 0., 3.1]] * 3),
+            height_error=self.z, reference=torch.zeros(3, 4), omega=torch.zeros(3, 3),
+            joint_error=torch.tensor([0.8, 0.26, 0.1])[:, None].expand(-1, 12),
+            loaded=torch.ones(3, 4),
+        )
+        for age in range(ACTION_STEPS + 1, end + 1):
+            reward, terms = self.step(
+                age, recovered=torch.tensor([False, False, True]),
+                timeout=self.on if age == end else self.off, **pose,
+            )
+            if age > ACTION_STEPS + GRIP.landing_steps + GRIP.steady_steps:
+                self.assertTrue((reward > 0).all())
+                self.assertLess(reward[0], reward[1])
+                self.assertLess(reward[1], reward[2])
+                torch.testing.assert_close(
+                    terms["grip_hold_bonus"], torch.tensor([0., 0., GRIP.late_hold_gain])
+                )
+
+    def test_invalid_and_partial_reset(self):
+        for age in range(1, ACTION_STEPS + 1):
             self.step(
                 age,
-                tracking_error_m=torch.tensor([0.11 if age == 8 else 0.01, 0.01, 0.01]),
+                tracking_error_m=torch.tensor([0.11 if age == KEY_STEPS[1] else 0.01, 0.01, 0.01]),
                 invalid=torch.tensor([False, age == 11, False]),
             )
-        for age in range(16, 22):
-            reward, _ = self.step(age)
-            self.assertEqual(reward.gt(0).tolist(), [False, False, True])
+        for t in range(1, 7):
+            reward, _ = self.step(ACTION_STEPS + t)
+            self.assertEqual(reward.gt(0).tolist(), [True, False, True])
         r, _ = self.step(
-            22, failure=self.skill, invalid=torch.tensor([False, False, True])
+            ACTION_STEPS + 7, failure=self.skill, invalid=torch.tensor([False, False, True])
         )
         torch.testing.assert_close(
             r, torch.tensor([-GRIP.fall_cost, -GRIP.self_contact_cost, 0.0])
         )
-        self.assertTrue(self.step(16)[0].eq(0).all())
+        self.assertTrue(self.step(ACTION_STEPS + 1)[0].eq(0).all())
         self.step(0)
-        for age in range(1, 16):
+        for age in range(1, ACTION_STEPS + 1):
             self.step(age)
         self.r.reset(torch.tensor([True, False, False]))
-        self.assertEqual(self.step(16)[0].gt(0).tolist(), [False, True, True])
+        self.assertEqual(self.step(ACTION_STEPS + 1)[0].gt(0).tolist(), [False, True, True])
 
     def test_landing_faces_forward_and_matches_reference(self):
         pitch = torch.tensor([-0.7, -0.7, -0.7])
@@ -128,7 +180,7 @@ class GripTests(unittest.TestCase):
         self.assertEqual(result.sum(1).tolist(), [0.0, 12.0, 12.0])
         self.assertTrue(a.eq(1).all())
 
-    def test_parent_and_fingerprint(self):
+    def test_scratch_profile_and_fingerprint(self):
         v1 = reward_identity(GRIP_V1)
         parent = dict(
             **v1,
@@ -137,7 +189,11 @@ class GripTests(unittest.TestCase):
             manifest_sha256="c" * 64,
             checkpoint_sha256={"jump.pt": "f" * 64},
         )
-        v2 = reward_identity(GRIP_V2, parent)
+        v2 = reward_identity(GRIP_V2)
+        self.assertEqual(v2["reward_profile"], "50hz")
+        self.assertNotIn("reward_migration", v2)
+        with self.assertRaises(ValueError):
+            reward_identity(GRIP_V2, parent)
         self.assertEqual(policy_observation_dim(v2), 438)
         self.assertNotEqual(v2["reward_profile_sha256"], v1["reward_profile_sha256"])
         with self.assertRaises(ValueError):

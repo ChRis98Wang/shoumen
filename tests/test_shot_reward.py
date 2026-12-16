@@ -37,7 +37,7 @@ class ShotTests(unittest.TestCase):
             "ball": torch.zeros(3, 3),
             "committed": self.yes,
             "front_tick": torch.full((3, 2), 3),
-            "bilateral_ticks": torch.full((3,), 50),
+            "bilateral_ticks": torch.full((3,), 25),
             "first_hold": self.no,
             "scored": self.no,
             "fell": self.no,

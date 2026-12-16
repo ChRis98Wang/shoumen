@@ -1,13 +1,15 @@
 """Batched low-level evaluation without Kit. Physics is verified separately."""
 
 import json
+from types import SimpleNamespace
 from unittest import TestCase
 
 import numpy as np
 
 from shoumen.eval_metrics import recovery_stats, score_batch, summarize_all, wilson
-from shoumen.eval_native import lane_map, trial_plan, trim_after_done, validate_trace
-from shoumen.eval_report import EvaluationOutput, markdown
+from shoumen.eval_native import collect, lane_map, trial_plan, trim_after_done, validate_trace
+from shoumen.eval_report import EvaluationOutput, NATIVE_PROTOCOL, markdown, matches_protocol
+from shoumen.learning.reward_profiles import clock_identity
 from shoumen.evaluate_skills import front_key_pose_hit
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP
 
@@ -16,7 +18,7 @@ SLICES = {1: slice(0, 2), 2: slice(2, 4), 3: slice(4, 6)}
 
 
 def fixture():
-    n, t, start = 6, 300, 6
+    n, t, start = 6, 500, 10
     skill, side, _ = lane_map(SLICES, 1, n)
     cfg = dict(lane=np.arange(n), skill=skill, side=side, start=np.full(n, start), points=np.zeros((n, 5, 3)),
                gap=np.full(n, .22), delay=np.zeros(n), height=np.full(n, .36), gain=np.ones((n, 2, 12)))
@@ -30,8 +32,8 @@ def fixture():
                  joint_error_rad=np.zeros((n, t, 12)), foot_load=np.ones((n, t, 4), dtype=bool),
                  pair_gap_actual_m=np.full((n, t), .22), pair_gap_target_m=np.full((n, t), .22),
                  pair_gap_signed_lateral_m=np.full((n, t), .22))
-    trace["stage"][:, start:start+15] = 1
-    trace["stage"][:, start+15:] = 2
+    trace["stage"][:, start:start+25] = 1
+    trace["stage"][:, start+25:] = 2
     trace["toe_xyz_m"][:, :, :, 1] = [.11, -.11]
     trace["truncated"][:, -1] = True
     return cfg, trace
@@ -56,23 +58,24 @@ def test_plan_handles_padding_and_seed_isolation():
 def test_confirmed_standing_needs_consecutive_windows_and_clean_finish():
     assert recovery_stats([], True)["first_verified_s"] is None
     assert not recovery_stats([True, True, False, True, True], True)["verified_once"]
-    once = recovery_stats([False, True, True, True, False], True)
-    assert once["first_verified_s"] == 4 / 30
-    assert once["verified_then_lost"] and once["longest_streak"] == 3
-    assert not recovery_stats([True]*29, True)["stable_last_second"]
-    assert recovery_stats([True]*30, True)["stable_last_second"]
-    assert not recovery_stats([True]*30, False)["verified_at_end"]
+    assert not recovery_stats([True] * 4, True)["verified_once"]
+    once = recovery_stats([False] + [True] * 5 + [False], True)
+    assert once["first_verified_s"] == 6 / 50
+    assert once["verified_then_lost"] and once["longest_streak"] == 5
+    assert not recovery_stats([True]*49, True)["stable_last_second"]
+    assert recovery_stats([True]*50, True)["stable_last_second"]
+    assert not recovery_stats([True]*50, False)["verified_at_end"]
 
 
 def test_early_termination_stays_in_denominator_and_autoreset_does_not_leak():
     cfg, trace = fixture()
-    trace["terminated"][0, 8] = True
-    trace["failure"][0, 8] = 1
-    trace["recovered"][0, 8] = False
-    trace["base_z_m"][0, 8] = .12
+    trace["terminated"][0, 12] = True
+    trace["failure"][0, 12] = 1
+    trace["recovered"][0, 12] = False
+    trace["base_z_m"][0, 12] = .12
     trace["joint_error_rad"][1, -1, 2] = .27
     trace["recovered"][1, -1] = False
-    trace["tracking_error_m"][0, 9:] = 100.
+    trace["tracking_error_m"][0, 13:] = 100.
     trim_after_done(trace)
     validate_trace(cfg, trace)
     rows = score_batch(cfg, trace, trial_plan(6, 1, 6000)[0])
@@ -80,8 +83,8 @@ def test_early_termination_stays_in_denominator_and_autoreset_does_not_leak():
     assert rows[0]["measured_skill_steps"] == 3 and rows[0]["failure"] == "fall"
     assert not rows[0]["key_hit"] and not rows[0]["pair_hit"] and not rows[0]["all_steps_hit"]
     assert rows[0]["recovery_steps"] == 0 and not rows[0]["episode_pass"]
-    assert summary["overall"]["metrics"]["step_hits"]["denominator"] == 6*15
-    assert summary["overall"]["metrics"]["step_hits"]["hits"] == 78
+    assert summary["overall"]["metrics"]["step_hits"]["denominator"] == 6*25
+    assert summary["overall"]["metrics"]["step_hits"]["hits"] == 128
     assert summary["overall"]["worst_joint_at_timeout"] == {"FL_KNEE": 1}
     assert summary["overall"]["unrecovered_timeouts"] == 1
     assert summary["overall"]["metrics"]["episode_pass"]["hits"] == 0  # no physical motion
@@ -92,9 +95,9 @@ def test_early_termination_stays_in_denominator_and_autoreset_does_not_leak():
 def test_dive_jump_and_sidestep_need_real_amplitude():
     cfg, trace = fixture()
     for i, s in enumerate(cfg["side"]):
-        trace["toe_xyz_m"][i, 6:21, :, 1] += s*.14
-        trace["tracking_error_m"][i, 6:21] = .14
-        trace["base_y_m"][i, 6:21] = s*.075
+        trace["toe_xyz_m"][i, 10:35, :, 1] += s*.14
+        trace["tracking_error_m"][i, 10:35] = .14
+        trace["base_y_m"][i, 10:35] = s*.075
     trace["single_step_airborne"][4, 12] = True
     trace["base_z_m"][4:, 12] += .07
     trace["recovered"][4:, 12] = False
@@ -105,7 +108,7 @@ def test_dive_jump_and_sidestep_need_real_amplitude():
     assert sum(r["episode_pass"] for r in rows) == 5
     assert all(not r["strict_pass"] for r in rows)
     assert all(r["pair_hit"] and not r["key_hit"] for r in rows)
-    assert [r["key_step"] for r in rows] == [8, 8, 9, 9, 7, 7]
+    assert [r["key_step"] for r in rows] == [13, 13, 15, 15, 12, 12]
 
 
 def test_pose_tolerances_and_wrong_order():
@@ -153,39 +156,42 @@ def test_resume_checks_saved_trials_and_config(tmp_path):
     with TestCase().assertRaises(ValueError):
         output.completed(plan)
     output.lock.close()
-    assert "同时达标" in markdown(dict(config=protocol, **summarize_all(rows)))
+    summary = markdown(dict(config=protocol, **summarize_all(rows)))
+    for field in ("同时达标", "500 Hz", "50 Hz", "25 步全中", "13、15、12", "连续 5 帧", "到时前 50 帧"):
+        assert field in summary
+    assert "error_25_m" in rows[0] and "error_26_m" not in rows[0]
 
 
 def test_inspection_masks_invalid_and_autoreset_frames():
     from scripts.inspect_eval import analyze, motion
 
     cfg, trace = fixture()
-    trace["rpy_rad"][0, 5, 2] = np.deg2rad(179.)
-    trace["rpy_rad"][0, 6:, 2] = np.deg2rad(-179.)
-    trace["rpy_rad"][0, 20, 1] = np.deg2rad(20.)
+    trace["rpy_rad"][0, 9, 2] = np.deg2rad(179.)
+    trace["rpy_rad"][0, 10:, 2] = np.deg2rad(-179.)
+    trace["rpy_rad"][0, 34, 1] = np.deg2rad(20.)
     trace["base_y_m"][0, -1] = -.15
-    trace["failure"][1, 21] = 1
-    trace["terminated"][1, 21] = True
-    trace["failure"][3, 6] = 4
-    trace["simulation_invalid"][3, 6] = trace["terminated"][3, 6] = True
-    trace["base_z_m"][3, 6] = np.nan
-    trace["joint_error_rad"][3, 6, 0] = np.nan
-    trace["joint_error_rad"][0, 6, 4] = .25
+    trace["failure"][1, 35] = 1
+    trace["terminated"][1, 35] = True
+    trace["failure"][3, 10] = 4
+    trace["simulation_invalid"][3, 10] = trace["terminated"][3, 10] = True
+    trace["base_z_m"][3, 10] = np.nan
+    trace["joint_error_rad"][3, 10, 0] = np.nan
+    trace["joint_error_rad"][0, 10, 4] = .25
     trace["joint_error_rad"][0, -1, 11] = -.32
     trace["recovered"][0, -1] = False
     trim_after_done(trace)
     series = motion(cfg, trace)
     np.testing.assert_allclose(series["final_yaw_deg"][0], 2.)
-    np.testing.assert_allclose(series["pitch_rate"][0, 15], 200.)
+    np.testing.assert_allclose(series["pitch_rate"][0, 25], 200.)
     assert series["final_lateral_cm"][0] == -15.
-    assert series["valid"][1, 16] and not series["valid"][1, 17]
+    assert series["valid"][1, 26] and not series["valid"][1, 27]
     assert np.isnan(series["final_yaw_deg"][3]) and np.isnan(series["z_cm"][3, 1])
     rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
     stats = analyze(rows, series, 30)
-    assert stats["all"]["time"][17]["n"] == 4
-    assert stats["dive_right"]["time"][17]["pitch"] is None
-    assert stats["sidestep_right"]["time"][16]["support4"] == 1
-    assert stats["sidestep_right"]["time"][17]["support4"] == 0
+    assert stats["all"]["time"][27]["n"] == 4
+    assert stats["dive_right"]["time"][27]["pitch"] is None
+    assert stats["sidestep_right"]["time"][26]["support4"] == 1
+    assert stats["sidestep_right"]["time"][27]["support4"] == 0
     assert stats["all"]["time"][1]["n"] == 5
     assert stats["all"]["time"][1]["joints_ok"] == 4
     assert stats["all"]["time"][1]["worst_joint"] == "FR_HIP_PITCH"
@@ -201,7 +207,7 @@ def test_view_separates_last_second_heading_from_terminal_yaw():
 
     cfg, trace = fixture()
     cfg["initial_yaw_rad"] = np.zeros(6)
-    trace["rpy_rad"][0, -25, 2] = np.deg2rad(37.)
+    trace["rpy_rad"][0, -50, 2] = np.deg2rad(37.)
     trim_after_done(trace)
     rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
     rows[0]["strict_pass"] = True
@@ -220,7 +226,7 @@ def test_offline_view_roundtrip_and_corruption(tmp_path, monkeypatch):
     rows = score_batch(cfg, trace, spec)
     out = EvaluationOutput(tmp_path, False)
     protocol = dict(seed=701, trials_per_side=1, update=1, randomize=True, suppress_pulse=False,
-                    save_traces=True, version="native-grip-v1", control_hz=30)
+                    save_traces=True, version=NATIVE_PROTOCOL, episode_steps=500, **clock_identity())
     out.configure(protocol, "test", "now")
     meta = dict(spec=spec)
     out.save_batch(meta, rows, cfg, trace)
@@ -232,6 +238,9 @@ def test_offline_view_roundtrip_and_corruption(tmp_path, monkeypatch):
     assert "/*EVAL_DATA*/null" not in (tmp_path/"index.html").read_text()
     result = json.loads((tmp_path/"recovery.json").read_text())
     assert result["threshold"] == 45 and result["groups"]["all"]["n"] == 6
+    assert (result["physics_hz"], result["hz"], result["steps"]) == (500, 50, 25)
+    assert len(result["groups"]["all"]["time"]) == 126
+    assert len(result["groups"]["all"]["median_cm"]) == 25
     assert len((tmp_path/"recovery.csv").read_text().splitlines()) == 7
     (tmp_path/"batch_0000.trace.npz").write_bytes(b"bad data")
     with TestCase().assertRaisesRegex(ValueError, "Changed evaluation"):
@@ -282,3 +291,40 @@ def test_high_reward_group_uses_ceiling_and_complete_returns():
     result = reward_summary(rows)
     assert result["top_n"] == 2 and result["top_pass"] == 1 and result["top_strict"] == 0
     assert result["active"] == 5 and result["fraction"] == round(11/66, 6)
+
+
+def test_protocol_rejects_legacy_sampling_even_when_filenames_match():
+    config = dict(version=NATIVE_PROTOCOL, episode_steps=500, **clock_identity())
+    assert matches_protocol(config)
+    for change in (dict(version="native-grip-v1"), dict(physics_hz=1000), dict(control_hz=30),
+                   dict(decimation=20), dict(key_steps=[8, 9, 7]), dict(episode_steps=300), dict(action_steps=15)):
+        assert not matches_protocol(config | change)
+
+
+def test_csv_uses_action_end_and_100ms_later(tmp_path):
+    import csv
+    from scripts.inspect_eval import diagnostic_csv, motion
+
+    cfg, trace = fixture()
+    trace["rpy_rad"][0, 29, 1] = np.deg2rad(2.)
+    trace["rpy_rad"][0, 34, 1] = np.deg2rad(12.)
+    trace["rpy_rad"][0, 39, 1] = np.deg2rad(7.)
+    trim_after_done(trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    diagnostic_csv(tmp_path, rows, motion(cfg, trace), 30.)
+    with (tmp_path / "recovery.csv").open() as f:
+        sample = next(csv.DictReader(f))
+    assert float(sample["pitch_at_p4_deg"]) == 12.
+    assert float(sample["pitch_100ms_later_deg"]) == 7.
+    assert float(sample["pitch_rate_at_p4_deg_s"]) == 100.
+
+
+def test_collection_rejects_inconsistent_clocks_before_reset():
+    for dt, decimation, profile in ((.001, 10, "50hz"), (.002, 20, "50hz"), (.002, 10, "grip_v2")):
+        env = SimpleNamespace(physics_dt=dt, cfg=SimpleNamespace(decimation=decimation, reward_profile=profile))
+        with TestCase().assertRaisesRegex(ValueError, "50 Hz"):
+            collect(env, None, None)
+    cfg, trace = fixture()
+    trace["stage"] = trace["stage"][:, :300]
+    with TestCase().assertRaisesRegex(ValueError, "50 Hz"):
+        validate_trace(cfg, trace)

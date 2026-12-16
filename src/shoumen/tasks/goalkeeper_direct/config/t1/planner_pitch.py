@@ -10,6 +10,9 @@ from isaaclab.utils.configclass import configclass
 from isaaclab_visualizers.kit import KitVisualizerCfg
 
 from shoumen.assets.t1_body import FOOT_LINKS
+from shoumen.learning.front_pair import LEGACY_OBS_DIM
+from shoumen.learning.imitation import LEGACY
+from shoumen.learning.reward_profiles import PAPER_V1
 from shoumen.soccer.pitch import build_pitch_configs, set_ball_inertia
 from shoumen.soccer.shooting import BALL, GoalLine
 
@@ -56,6 +59,10 @@ class PlannerPitchEnvCfg(GoalkeeperNewtonEnvCfg):
 
     scene: PlannerPitchSceneCfg = PlannerPitchSceneCfg(num_envs=1, env_spacing=32.0, replicate_physics=True)
     randomize: bool = False
+    # Camera collection and ball-only tests hold a scripted pose without loading any skill or motion asset.
+    imitation_mode: str = LEGACY
+    reward_profile: str = PAPER_V1
+    observation_space: int = LEGACY_OBS_DIM
 
 
 @wp.kernel(enable_backward=False)
@@ -84,7 +91,7 @@ def _ball_contact_bits(
 
 
 class PlannerPitchEnv(GoalkeeperNewtonEnv):
-    """Advance T1 and record ball events from the same 1 kHz solver.
+    """Advance T1 and record ball events from the same 500 Hz solver.
 
     Positions are in each pitch's frame with +X toward the shooter and +Z up.
     The goal plane is X=0. Event ticks are counted from the last ball launch.

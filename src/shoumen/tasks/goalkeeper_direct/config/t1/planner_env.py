@@ -1,4 +1,4 @@
-"""10 Hz goalkeeper decisions executed by frozen, 30 Hz T1 skills in Newton."""
+"""10 Hz goalkeeper decisions executed by frozen, 50 Hz T1 skills in Newton."""
 
 from dataclasses import asdict
 from pathlib import Path
@@ -12,28 +12,26 @@ from torch.nn.functional import one_hot
 from isaaclab.utils.configclass import configclass
 
 from shoumen.learning.front_pair import GAP_DEFAULT_M, append_gap_observation, decode_gap
-from shoumen.learning.imitation import imitation_mode_from
+from shoumen.learning.imitation import KEEPER_V1, imitation_mode_from
 from shoumen.learning.motion import STAND
 from shoumen.learning.observations import planner_observation
 from shoumen.learning.planner import INTERCEPT_VALID
 from shoumen.learning.planner_catch import CATCH_STABLE_CONTROL_SAMPLES, catch_evidence
-from shoumen.learning.reward_profiles import GRIP_PROFILES, GRIP_V2, reward_profile_from
+from shoumen.learning.reward_profiles import FIFTY_HZ, GRIP_PROFILES, reward_profile_from
 from shoumen.learning.rewards import PlannerRewardConfig, planner_reward
 from shoumen.learning.shot_reward import (
-    CATCH, CATCH_V2, SHOT_PROFILES, SHOT_V1, ShotReward, can_submit, measured_paper_reward,
+    CATCH, CATCH_V2, SHOT_PROFILES, ShotReward, can_submit, measured_paper_reward,
 )
-from shoumen.play_skills import load_skill_actors
+from shoumen.play_skills import PREPARED_RUN, load_skill_actors
 from shoumen.sim.gpu_physics import T1GPUStep
-from shoumen.sim.low_level import ACTIVE_STEPS, CONTROL_HZ, PHYSICS_HZ
+from shoumen.timing import ACTIVE_STEPS, CONTROL_HZ, CONTROLS_PER_STEP, PHYSICS_HZ, PLANNER_HZ
 from shoumen.soccer.shooting import sample_shots
 
 from .planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
 
 
-PLANNER_HZ = 10
 PLANNER_OBS_DIM = 205
 PLANNER_ACTION_DIM = 14
-DEFAULT_SKILLS_RUN = Path("runs/leg50_kd1/paper_newton_gpu4096_grip_v1")
 
 
 @configclass
@@ -44,7 +42,9 @@ class PlannerEnvCfg(PlannerPitchEnvCfg):
     allow_legacy_skills: bool = False
     calibration: str = "runs/calibration/head_camera.json"
     vision_mode: str = "depth"
-    planner_reward: str = SHOT_V1
+    imitation_mode: str = KEEPER_V1
+    reward_profile: str = FIFTY_HZ
+    planner_reward: str = CATCH_V2
     randomize: bool = True
     sample_gap_commands: bool = False
     episode_length_s: float = 3.0
@@ -74,7 +74,7 @@ class PlannerEnv(PlannerPitchEnv):
             raise ValueError("vision_mode must be 'depth', 'ego-depth' or 'oracle'")
         directory = cfg.low_level_dir
         if directory is None:
-            directory = DEFAULT_SKILLS_RUN if (DEFAULT_SKILLS_RUN / "progress.json").is_file() else Path("incoming/checkpoint")
+            directory = PREPARED_RUN
         if not Path(directory).is_dir():
             raise ValueError("Supply the directory with the three frozen skills using --low-level-dir.")
         directory, actors, self.low_level_metadata = load_skill_actors(directory, fingerprint=True)
@@ -89,15 +89,15 @@ class PlannerEnv(PlannerPitchEnv):
         self.catching = cfg.planner_reward == CATCH_V2
         if self.catching:
             if not self.gap_conditioned:
-                raise ValueError("catch_v2 requires three grip controllers")
+                raise ValueError("catch_v2 requires three 50hz controllers")
             cfg.paper_reward_per_control_scale = CATCH.paper_scale
             cfg.retention_bonus = CATCH.hold_gain
             cfg.goal_penalty = CATCH.goal_cost
             cfg.fall_penalty = CATCH.fall_cost
-        elif cfg.reward_profile == GRIP_V2:
-            raise ValueError("Prepared grip_v2 skills require --planner-reward catch_v2")
+        elif cfg.reward_profile == FIFTY_HZ:
+            raise ValueError(f"Prepared {FIFTY_HZ} skills require --planner-reward catch_v2")
         if not self.gap_conditioned and not cfg.allow_legacy_skills:
-            raise ValueError("These skills use the old 436-input interface. Supply grip_v1 weights or select --legacy-baseline.")
+            raise ValueError("These skills use the old 436-input interface. Supply 50hz weights.")
         expected = 438 if self.gap_conditioned else 436
         if any(item["obs_dim"] != expected for item in self.low_level_metadata.values()):
             raise ValueError("The three skill checkpoints must share the expected observation layout.")
@@ -208,7 +208,7 @@ class PlannerEnv(PlannerPitchEnv):
         self.reset_ball(ids, shots.position, shots.velocity, shots.angular_velocity)
         core = self.core
         core.skill_ids[ids] = STAND
-        core._start[ids] = self.max_episode_length * (CONTROL_HZ // PLANNER_HZ) + 1
+        core._start[ids] = self.max_episode_length * CONTROLS_PER_STEP + 1
         core._points[ids] = core._initial_feet[ids].mean(1, keepdim=True).expand(-1, 5, -1)
         core._side[ids] = 0
         self._coefficients[ids] = 0.
@@ -341,7 +341,7 @@ class PlannerEnv(PlannerPitchEnv):
         ended = torch.zeros_like(self.scored)
         fell_during = torch.zeros_like(ended)
         invalid_during = torch.zeros_like(ended)
-        # All worlds advance three controls. Keep event evidence only through
+        # All worlds advance five controls. Keep event evidence only through
         # each lane's first terminal control, before the automatic reset.
         shot_ticks = torch.zeros_like(self.goal_tick)
         robot_ticks = torch.zeros_like(self.robot_touch_tick)
@@ -349,8 +349,8 @@ class PlannerEnv(PlannerPitchEnv):
         dual_ticks = torch.zeros_like(self.max_bilateral_contact_ticks)
         contact = torch.zeros_like(self.front_ball_contact)
         held = torch.zeros_like(ended)
-        for frame in range(CONTROL_HZ // PLANNER_HZ):
-            reward, fell, retained, invalid = self._run_control(acquire=frame == CONTROL_HZ // PLANNER_HZ - 1)
+        for frame in range(CONTROLS_PER_STEP):
+            reward, fell, retained, invalid = self._run_control(acquire=frame == CONTROLS_PER_STEP - 1)
             goal = self.scored
             outcome_cost = (self._shot_reward.outcome(goal, fell) if self.catching
                             else self.cfg.goal_penalty * goal + self.cfg.fall_penalty * fell)
@@ -413,7 +413,7 @@ class PlannerEnv(PlannerPitchEnv):
         if self._track is not None:
             # A latency over 100 ms can deliver a new frame during the first
             # control of a planning window, not necessarily the last one.
-            info["metrics"]["visible_fraction"] = self._visible_history[:, -3:].any(1).float().mean()
+            info["metrics"]["visible_fraction"] = self._visible_history[:, -CONTROLS_PER_STEP:].any(1).float().mean()
             info["metrics"]["intercept_prediction_fraction"] = terminal["policy"][:, INTERCEPT_VALID].mean()
         ids = done.nonzero(as_tuple=True)[0]
         self.obs_buf = terminal

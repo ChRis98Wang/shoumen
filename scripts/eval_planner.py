@@ -1,4 +1,4 @@
-"""Measure how the saved 10 Hz depth planner hands a shot to the 30 Hz controller.
+"""Measure how the saved 10 Hz depth planner hands a shot to the 50 Hz controller.
 
 One randomized shot per lane, scored up to its first terminal event. This
 diagnostic does not use an empty goal, so it does not estimate a save rate.
@@ -19,8 +19,10 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from shoumen.timing import ACTION_STEPS, CONTROLS_PER_STEP, KEY_STEPS
+
 NAMES = ("stand", "sidestep", "dive", "jump")
-KEYS = np.array((0, 8, 9, 7), dtype=int)
+KEYS = np.array(KEY_STEPS, dtype=int)
 
 
 def sha(path):
@@ -43,7 +45,7 @@ def summarize(data, preparation=0):
         moving = np.flatnonzero(skill)
         first = int(moving[0]) if moving.size else None
         chosen = int(skill[-1]) if first is not None else 0
-        if first is not None and (not np.all(skill[first:] == chosen) or first % 3):
+        if first is not None and (not np.all(skill[first:] == chosen) or first % CONTROLS_PER_STEP):
             raise ValueError("Unexpected skill change within one shot")
         if first is not None and not np.array_equal(
             series("age")[first:], np.arange(1, stop - first + 2) - preparation
@@ -62,9 +64,9 @@ def summarize(data, preparation=0):
         front = series("front_tick")
         first_contact = int(contact[contact > 0].min()) if (contact > 0).any() else None
         first_front = int(front[front > 0].min()) if (front > 0).any() else None
-        available = int(seen[0] // 3) if seen.size else None
+        available = int(seen[0] // CONTROLS_PER_STEP) if seen.size else None
         visible = (
-            first is not None and available is not None and available <= first // 3
+            first is not None and available is not None and available <= first // CONTROLS_PER_STEP
         )
         rows.append(
             dict(
@@ -72,9 +74,9 @@ def summarize(data, preparation=0):
                 skill=NAMES[chosen],
                 side=("", "left", "right")[int(series("side")[-1])],
                 control_steps=int(stop) + 1,
-                decision=None if first is None else first // 3,
+                decision=None if first is None else first // CONTROLS_PER_STEP,
                 first_visible_decision=available,
-                first_ready_decision=int(ready[0] // 3) if ready.size else None,
+                first_ready_decision=int(ready[0] // CONTROLS_PER_STEP) if ready.size else None,
                 seen_before_or_at_commit=visible,
                 committed_without_detection=first is not None and not visible,
                 committed_without_gate=first is not None
@@ -171,7 +173,7 @@ def record(env, app, args, checkpoint):
         result = original(acquire)
         _, fell, held, invalid = result
         age = low._frame - low._start
-        expected = (low._weights[age.clamp(0, 15), 0, None, :] @ low._points).squeeze(1)
+        expected = (low._weights[age.clamp(0, ACTION_STEPS), 0, None, :] @ low._points).squeeze(1)
         feet = low._actual_feet
         log.append(
             dict(
@@ -209,9 +211,9 @@ def record(env, app, args, checkpoint):
             )[0]
             t = len(log)
             obs, _, terminated, truncated, info = env.step(action)
-            if len(log) != t + 3:
+            if len(log) != t + CONTROLS_PER_STEP:
                 raise ValueError(
-                    "Expected three low-level controls per planner decision"
+                    f"Expected {CONTROLS_PER_STEP} low-level controls per planner decision"
                 )
             log[-1]["end"] = terminated | truncated
             done |= log[-1]["end"]

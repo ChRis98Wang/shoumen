@@ -5,6 +5,7 @@ from contextlib import closing
 import json
 
 from shoumen.kit_process import open_native_kit
+from shoumen.timing import PHYSICS_HZ
 
 
 def check_pitch(env, ball, torch):
@@ -39,16 +40,14 @@ def check_pitch(env, ball, torch):
     torch.testing.assert_close(env.front_foot_distance, (feet[:, 0] - feet[:, 1]).square().sum(dim=1).sqrt())
 
     target = env.body.stance.expand(count, -1)
-    for _ in range(6):
-        env.step_physics(target, ticks=33)
-    env.step_physics(target, ticks=15)
+    # The launch reaches the plane at 200 ms. At 212 ms only part of the ball has crossed.
+    env.step_physics(target, ticks=round(.212 * PHYSICS_HZ))
     assert -ball.radius < float(env.ball_position[0, 0]) < 0
     assert not env.scored[0]
-    env.step_physics(target, ticks=8)
+    env.step_physics(target, ticks=round(.010 * PHYSICS_HZ))
     assert float(env.ball_position[0, 0]) < -ball.radius
     assert env.scored[0]
-    for _ in range(9):
-        env.step_physics(target, ticks=33)
+    env.step_physics(target, ticks=round(.300 * PHYSICS_HZ))
 
     assert env.scored[:5].tolist() == [True, False, True, False, False]
     assert env.robot_touched[:5].tolist() == [False, False, True, True, False]

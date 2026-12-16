@@ -4,14 +4,24 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 import re
 
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, KEY_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
+
 
 PAPER_V1 = "paper_v1"
 BEZIER_V2 = "bezier_v2"
 GRIP_V1 = "grip_v1"
-GRIP_V2 = "grip_v2"
-GRIP_PROFILES = (GRIP_V1, GRIP_V2)
-REWARD_PROFILES = (PAPER_V1, BEZIER_V2, *GRIP_PROFILES)
-MIGRATION_PARENTS = {BEZIER_V2: PAPER_V1, GRIP_V2: GRIP_V1}
+FIFTY_HZ = "50hz"
+# Internal adapters still import GRIP_V2 to select the prepared pair controller.
+# No old Grip checkpoint, parent manifest or training phase is part of this profile.
+GRIP_V2 = FIFTY_HZ
+GRIP_PROFILES = (FIFTY_HZ,)
+REWARD_PROFILES = (PAPER_V1, BEZIER_V2, GRIP_V1, FIFTY_HZ)
+MIGRATION_PARENTS = {BEZIER_V2: PAPER_V1}
+
+
+def clock_identity():
+    return dict(physics_hz=PHYSICS_HZ, control_hz=CONTROL_HZ, decimation=PHYSICS_STEPS_PER_CONTROL,
+                action_steps=ACTION_STEPS, key_steps=list(KEY_STEPS[1:]))
 
 
 def reward_profile_from(metadata):
@@ -38,6 +48,13 @@ def saved_reward_identity(metadata):
         return {}
     digest = metadata.get("reward_profile_sha256")
     migration = metadata.get("reward_migration")
+    if profile == FIFTY_HZ:
+        if not _is_sha256(digest) or "reward_migration" in metadata:
+            raise ValueError("50hz requires its own reward fingerprint and no parent migration")
+        clock = clock_identity()
+        if any(metadata.get(k) != value for k, value in clock.items()):
+            raise ValueError("Missing or incompatible 500 Hz physics / 50 Hz control metadata")
+        return {"reward_profile": profile, "reward_profile_sha256": digest, **clock}
     if profile == GRIP_V1:
         if not _is_sha256(digest) or "reward_migration" in metadata:
             raise ValueError(f"Missing or invalid reward profile fingerprint for {profile}")
@@ -58,17 +75,19 @@ def reward_identity(profile, migration=None):
     if reward_profile_from({"reward_profile": profile}) == PAPER_V1:
         return {}
     learning = Path(__file__).parent
-    if profile in GRIP_PROFILES:
+    if profile in (GRIP_V1, FIFTY_HZ):
         digest = sha256()
         sim = learning.parent / "sim"
         paths = [learning / "bezier_reward.py", learning / "front_pair.py", sim / "grip_task.py"]
-        if profile == GRIP_V2:
-            paths.extend([learning / "grip_v2.py", sim / "grip_v2.py"])
+        if profile == FIFTY_HZ:
+            if migration is not None:
+                raise ValueError("50hz starts from scratch without a parent migration")
+            paths.extend([learning / "grip_v2.py", sim / "grip_v2.py", learning.parent / "timing.py"])
         for path in paths:
             digest.update(bytes.fromhex(reward_file_digest(path)))
         metadata = {"reward_profile": profile, "reward_profile_sha256": digest.hexdigest()}
-        if profile == GRIP_V2:
-            metadata["reward_migration"] = migration
+        if profile == FIFTY_HZ:
+            metadata.update(clock_identity())
         return saved_reward_identity(metadata)
     return saved_reward_identity({
         "reward_profile": profile,

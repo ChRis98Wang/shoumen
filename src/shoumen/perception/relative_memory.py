@@ -6,6 +6,11 @@ from torch import nn
 from shoumen.perception.ego_depth import EGO
 from shoumen.perception.head_camera import rotation_from_xyzw
 from shoumen.soccer.shooting import GRAVITY
+from shoumen.timing import CONTROL_HZ, KEY_STEPS
+
+
+# Predictor output order is jump, sidestep, dive, independent of policy IDs.
+SKILL_KEY_STEPS = (KEY_STEPS[3], KEY_STEPS[1], KEY_STEPS[2])
 
 
 def front_toes(q):
@@ -59,14 +64,14 @@ def latest_pair(x):
     return torch.where((selected >= 0)[..., None], pair, 0.)
 
 
-def physical_forecast(x, forecast_steps=(7, 8, 9)):
+def physical_forecast(x, forecast_steps=SKILL_KEY_STEPS):
     """Forecast offsets at jump, sidestep, dive key times using two observations."""
     first, last = latest_pair(x).unbind(-2)
     dt = first[..., 6] - last[..., 6]
     valid = (first[..., 7] > 0) & (dt > 0.) & (dt <= .301) & (last[..., 6] <= EGO.max_age_s + 1e-6)
     velocity = (last[..., :3] - first[..., :3]) / dt.clamp_min(.01)[..., None]
     valid &= (velocity.norm(dim=-1) < 12.) & (velocity[..., 0] < -0.2)
-    h = last[..., 6, None] + x.new_tensor([step / 30 for step in forecast_steps])
+    h = last[..., 6, None] + x.new_tensor([step / CONTROL_HZ for step in forecast_steps])
     position = last[..., None, :3] + velocity[..., None, :] * h[..., None]
     position[..., 2] -= 0.5 * GRAVITY * h * (h + dt[..., None])
     rolling = (torch.maximum(first[..., 2], last[..., 2]) < .158) & (velocity[..., 2].abs() < .65)
@@ -84,7 +89,7 @@ def physical_forecast(x, forecast_steps=(7, 8, 9)):
 class RelativePredictor(nn.Module):
     """A bounded residual on a shared forecast. No hidden state crosses shots."""
 
-    def __init__(self, variant="gru", *, forecast_steps=(7, 8, 9)):
+    def __init__(self, variant="gru", *, forecast_steps=SKILL_KEY_STEPS):
         super().__init__()
         self.forecast_steps = tuple(forecast_steps)
         self.variant = variant

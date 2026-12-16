@@ -6,6 +6,9 @@ import os
 import tempfile
 
 from shoumen.sim import randomization as limits
+from shoumen.timing import (
+    CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, SETTLING_TICKS, WAIT_MIN_STEPS, WAIT_MAX_STEPS,
+)
 
 GROUPS = {
     "contact": ("friction", "restitution"),
@@ -89,7 +92,6 @@ def source_hash():
 
 
 def describe(plan, versions, scope):
-    from shoumen.sim.low_level import CONTROL_HZ, PHYSICS_HZ
     domains = {}
 
     def field(name, target, unit, nominal, distribution, bounds, *, clock="per environment per episode"):
@@ -118,7 +120,7 @@ def describe(plan, versions, scope):
           [*limits.FORCE_BOUND_N, *limits.TORQUE_BOUND_NM])
     ticks = round(limits.PULSE_DURATION_S * PHYSICS_HZ) if domains["pulse"]["enabled"] else 0
     domains["pulse"].update(duration_s=ticks / PHYSICS_HZ, ticks=ticks)
-    field("initial_state", "root and joint pose and velocity", "sim state", "captured after 500 settling ticks",
+    field("initial_state", "root and joint pose and velocity", "sim state", f"captured after {SETTLING_TICKS} settling ticks",
           "fixed", None)
     return domains
 
@@ -148,7 +150,7 @@ def readback(env):
 
 
 def record(out, env, *, role, spec, seeds, checkpoint, asset, no_pulse=False, generation=None):
-    from shoumen.sim.low_level import CONTROL_HZ, PHYSICS_HZ, EPISODE_STEPS, FILTER_HZ
+    from shoumen.sim.low_level import FILTER_HZ
     body = env.body
     plan = resolve(body.randomize, spec, no_pulse=no_pulse)
     versions = body.versions
@@ -161,14 +163,16 @@ def record(out, env, *, role, spec, seeds, checkpoint, asset, no_pulse=False, ge
                       solver_restitution=env.cfg.sim.physics.solver_cfg.enable_restitution,
                       source_sha256=source_hash(), checkpoint=checkpoint),
         clock=dict(physics_dt_s=body._dt, physics_hz=PHYSICS_HZ, pd_hz=PHYSICS_HZ, tracker_hz=CONTROL_HZ,
-                   sensor_hz=CONTROL_HZ, control_ticks=[33,33,34], action_delay_s=0, action_delay_frames=0,
+                   sensor_hz=CONTROL_HZ, control_ticks=[PHYSICS_STEPS_PER_CONTROL],
+                   action_delay_s=0, action_delay_frames=0,
                    target_lowpass_hz=FILTER_HZ),
         domains=describe(plan, versions, scope),
         seeds_and_reset=dict(seeds=seeds, rng="physics=seed, commands/noise/delay=seed XOR 0x6A09E667, "
                              "grip gap=seed XOR 0x3C6EF372, eval reseeds feedback per tick via SeedSequence(seed,0xE711)",
                              reset="settled pose and velocities, only completed lanes, reset histories primed",
                              rsi=False, curriculum=None, episode_frames=EPISODE_STEPS,
-                             command="Bezier and start 6..30, plus gap for grip, independent of DR switches",
+                             command=f"Bezier and start {WAIT_MIN_STEPS}..{WAIT_MAX_STEPS}, "
+                                     "plus gap for grip, independent of DR switches",
                              termination=["fall","self_contact","tracking_error","simulation_invalid","timeout"]),
         evidence=dict(reset_readback=readback(env), status="buffers only, no effective contact law or measured rebound inferred",
                       outcome="episodes.csv" if role=="eval" else "per-skill jsonl"),

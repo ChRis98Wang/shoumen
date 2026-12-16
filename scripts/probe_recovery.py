@@ -23,6 +23,8 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from shoumen.timing import ACTION_STEPS, PREPARATION_STEPS
+from shoumen.learning.reward_profiles import FIFTY_HZ
 
 
 @dataclass(frozen=True)
@@ -64,8 +66,8 @@ class Preview:
     steps: int
 
     def __post_init__(self):
-        if not 1 <= self.steps <= 6:
-            raise ValueError("Preview only within the six final preparation windows")
+        if not 1 <= self.steps <= PREPARATION_STEPS:
+            raise ValueError(f"Preview only within the {PREPARATION_STEPS} final preparation windows")
 
 
 def preview_actor(actor, core, skill, preview):
@@ -129,18 +131,18 @@ def main():
         "--out-dir", type=Path, required=True, help="New, separate diagnostic directory"
     )
     parser.add_argument(
-        "--hold", type=int, help="Full-policy recovery controls (default 15)"
+        "--hold", type=int, help=f"Full-policy recovery controls (default {ACTION_STEPS})"
     )
     parser.add_argument(
-        "--ramp", type=int, help="Controls over which to fade the residual (default 15)"
+        "--ramp", type=int, help=f"Controls over which to fade the residual (default {ACTION_STEPS})"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--floors", type=float, nargs=3, metavar=("SIDE", "DIVE", "JUMP"))
     mode.add_argument(
         "--preview-steps",
         type=int,
-        choices=range(1, 7),
-        help="Preview the submitted curve during this many final grip_v2 preparation steps",
+        choices=range(1, PREPARATION_STEPS + 1),
+        help="Preview the submitted curve during this many final Keeper preparation steps",
     )
     parser.add_argument("--save-traces", action="store_true")
     args = parser.parse_args()
@@ -151,8 +153,8 @@ def main():
         Preview(args.preview_steps)
         if preview
         else Assist(
-            15 if args.hold is None else args.hold,
-            15 if args.ramp is None else args.ramp,
+            ACTION_STEPS if args.hold is None else args.hold,
+            ACTION_STEPS if args.ramp is None else args.ramp,
             tuple(args.floors),
         )
     )
@@ -191,8 +193,8 @@ def main():
     _, actors, actor_meta = load_skill_actors(checkpoint, fingerprint=True)
     if actor_meta != cfg["checkpoint_metadata"]:
         parser.error("Actor metadata differs from the reference")
-    if preview and any(m["reward_profile"] != "grip_v2" for m in actor_meta.values()):
-        parser.error("Preview requires the six preparation windows in grip_v2")
+    if any(m["reward_profile"] != FIFTY_HZ for m in actor_meta.values()):
+        parser.error("Use the 50 Hz Keeper evaluation for this diagnostic")
     output = args.out_dir.resolve()
     if output.is_relative_to(reference) or output.is_relative_to(checkpoint):
         parser.error("Choose a separate output directory")
@@ -233,6 +235,7 @@ def main():
             device=device,
             imitation_mode=meta["imitation_mode"],
             reward_profile=meta["reward_profile"],
+            tracker_dr=cfg.get("tracker_dr"),
         ) as env:
             record.runtime(env)
             if json.loads((output / "runtime.json").read_text()) != report["runtime"]:

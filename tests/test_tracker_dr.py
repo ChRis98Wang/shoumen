@@ -42,8 +42,8 @@ def make_body(spec=None,shared=False):
     body._gain=torch.ones(2,2,12)
     body._pulse=torch.zeros(2,6)
     body._pulse_start=torch.zeros(2,dtype=torch.long)
-    body._episode_ticks=10000
-    body._pulse_duration=50
+    body._episode_ticks=5000
+    body._pulse_duration=25
     body._nominal_mass=torch.ones(2,3)
     body._nominal_inertia=torch.ones(2,3,9)
     body._nominal_com=torch.zeros(2,3,3)
@@ -102,9 +102,9 @@ def test_feedback_commands_and_time():
     assert not torch.equal(a._previous_sample,nominal)
     a._delay[:]=torch.tensor([True,False,True,False])
     old=a._previous_sample.clone()
-    for tick in (33,33,34):
+    for _ in range(3):
         a.step(torch.zeros(4,12))
-        assert a.physics.last_substeps==tick
+        assert a.physics.last_substeps==10
         assert torch.equal(a._sensors[0,-1],old[0])
         assert torch.equal(a._sensors[3,-1],a._previous_sample[3])
         assert torch.equal(a._sensors[1],a._previous_sample[1].expand(16,-1))
@@ -122,7 +122,7 @@ def test_legacy_sampling_order():
         return torch.rand(n, generator=rng) * (hi - lo) + lo
 
     assert torch.equal(body._gain, uniform((2, 2, 12), .8, 1.2))
-    assert torch.equal(body._pulse_start, torch.randint(9951, (2,), generator=rng))
+    assert torch.equal(body._pulse_start, torch.randint(4976, (2,), generator=rng))
     assert torch.equal(body._pulse, uniform((2, 6), -1., 1.) * torch.tensor([1,1,1,12.5,3,3]))
     assert torch.equal(body.robot.set_masses_index.call_args.kwargs["masses"], uniform((2,3), .9, 1.1))
     assert torch.equal(body.robot.set_inertias_index.call_args.kwargs["inertias"],

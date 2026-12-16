@@ -7,12 +7,12 @@ import tempfile
 
 import torch
 
-from shoumen.learning.motion import DIVE, JUMP, MOTION_DURATION, SIDESTEP, SKILL_NAMES
+from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, SKILL_NAMES
+from shoumen.timing import ACTION_STEPS as SKILL_STEPS
 
 
 OBS_DIM = 436
 ACTION_DIM = 12
-SKILL_STEPS = round(30 * MOTION_DURATION)
 TRAINABLE_SKILLS = (SIDESTEP, DIVE, JUMP)
 
 

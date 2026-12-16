@@ -3,10 +3,10 @@
 import math
 
 from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1, imitation_mode_from
+from shoumen.timing import ACTION_STEPS as SKILL_STEPS, KEY_STEPS
 
 
 TOLERANCE_M = 0.10
-SKILL_STEPS = 15
 # The selected events and normalized phases in the video_v1 reference.
 _VIDEO_INTERCEPTION_EVENTS = {
     "sidestep": ("sweep_lead_toe", 0.51),
@@ -18,7 +18,6 @@ _VIDEO_INTERCEPTION_EVENTS = {
 def _interception_windows(mode):
     windows = {}
     if mode == KEEPER_V1:
-        from shoumen.learning.bezier_reward import KEY_STEPS
         from shoumen.learning.motion import SKILL_NAMES
 
         for skill, step in enumerate(KEY_STEPS[1:], start=1):

@@ -4,7 +4,7 @@ import torch
 
 from shoumen.learning.grip_v2 import GRIP, posture_terms
 from shoumen.sim.grip_task import T1GripGPUEnv
-from shoumen.sim.low_level import ACTIVE_STEPS
+from shoumen.timing import ACTIVE_STEPS
 
 
 class PreparedGripEnv(T1GripGPUEnv):

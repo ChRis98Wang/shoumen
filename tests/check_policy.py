@@ -26,13 +26,14 @@ def check_gae() -> None:
 def check_policy(planner: bool) -> dict[str, float]:
     # Current/previous motor feedback, asynchronous ball detections and phase
     # are assembled by the task; this test exercises their full input widths.
-    obs_dim = 203 if planner else 436
-    policy = Policy(obs_dim, planner=planner, allowed_skills=(0, 3))
+    obs_dim = 205 if planner else 438
+    continuous = 13 if planner else 12
+    policy = Policy(obs_dim, planner=planner, allowed_skills=(0, 3), continuous_action_dim=continuous)
     obs = torch.randn(17, obs_dim)
     actions, log_prob, values, latents = policy.act_with_latent(obs)
-    assert actions.shape == (17, 13 if planner else 12)
+    assert actions.shape == (17, 14 if planner else 12)
     assert log_prob.shape == values.shape == (17,)
-    torch.testing.assert_close(actions[:, -12:], latents.tanh())
+    torch.testing.assert_close(actions[:, -continuous:], latents.tanh())
     if planner:
         assert set(actions[:, 0].tolist()) <= {0, 3}
     actual_log_prob, entropy, actual_values = policy.evaluate_actions(obs, actions, latents)
@@ -45,7 +46,7 @@ def check_policy(planner: bool) -> dict[str, float]:
     saturated = latents.clone()
     saturated[:, :2] = torch.tensor([30.0, -30.0])
     saturated_actions = actions.clone()
-    saturated_actions[:, -12:] = saturated.tanh()
+    saturated_actions[:, -continuous:] = saturated.tanh()
     normal, categorical = policy._distributions(obs)
     jacobian = TanhTransform().log_abs_det_jacobian(saturated, saturated.tanh())
     expected_log_prob = (normal.log_prob(saturated) - jacobian).sum(dim=-1)

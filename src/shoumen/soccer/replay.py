@@ -7,11 +7,12 @@ from pathlib import Path
 
 import torch
 
+from shoumen.timing import PHYSICS_HZ
 from shoumen.soccer.pitch import BALL_FRICTION, BALL_RESTITUTION, build_pitch_configs, set_ball_inertia
 from shoumen.soccer.shooting import BALL, GOAL_HEIGHT, GOAL_WIDTH, GRAVITY, GoalLine, ShotBatch, sample_shots
 
 
-DT_S = 0.001
+DT_S = 1.0 / PHYSICS_HZ
 DURATION_S = 3.0
 PHYSICS_STEPS = round(DURATION_S / DT_S)
 XPBD_ITERATIONS = 35
@@ -152,6 +153,9 @@ def load_empty_goal_fixture(path: str | Path) -> tuple[ShotBatch, torch.Tensor]:
     fixture = json.loads(Path(path).read_text(encoding="utf-8"))
     if fixture.get("schema_version") != 1:
         raise ValueError("Unsupported empty-goal fixture schema")
+    protocol = fixture.get("protocol", {})
+    if protocol.get("physics_dt_s") != DT_S or protocol.get("physics_steps") != PHYSICS_STEPS:
+        raise ValueError("Recreate the empty-goal fixture with 500 Hz physics for the current shot clock")
     rows = fixture["shots"]
     count = fixture["count"]
     if count < 1 or len(rows) != count or [row["id"] for row in rows] != list(range(count)):

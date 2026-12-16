@@ -104,6 +104,7 @@ def open_native_kit(device, headless, *, num_envs=1, physics="physx", kit_args="
     if version("isaaclab") == "3.0.0":
         from isaaclab.app import launch_simulation
         from isaaclab.sim import SimulationCfg
+        from shoumen.timing import PHYSICS_HZ
 
         if physics == "newton":
             from isaaclab_newton.physics import NewtonCfg, XPBDSolverCfg
@@ -116,7 +117,7 @@ def open_native_kit(device, headless, *, num_envs=1, physics="physx", kit_args="
 
         # With headless Newton, the standard launcher can otherwise choose a
         # kitless runtime even though this entry point needs the Kit application.
-        with launch_simulation(SimulationCfg(device=device, physics=backend),
+        with launch_simulation(SimulationCfg(device=device, physics=backend, dt=1 / PHYSICS_HZ),
                                {**options, "require_kit": True, "kit_args": kit_args}):
             import omni.kit.app
 

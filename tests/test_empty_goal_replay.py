@@ -33,6 +33,13 @@ class EmptyGoalFixtureTests(unittest.TestCase):
             torch.testing.assert_close(would_score, ticks > 0)
             self.assertEqual([shot["goal_tick"] for shot in fixture["shots"]], [None, 570, 810, None])
 
+            self.assertEqual(fixture["protocol"]["physics_dt_s"], .002)
+            self.assertEqual(fixture["protocol"]["physics_steps"], 1500)
+            fixture["protocol"]["physics_dt_s"] = .001
+            path.write_text(json.dumps(fixture), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "500 Hz"):
+                load_empty_goal_fixture(path)
+            fixture["protocol"]["physics_dt_s"] = .002
             fixture["on_target_count"] = 4
             path.write_text(json.dumps(fixture), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "denominator"):

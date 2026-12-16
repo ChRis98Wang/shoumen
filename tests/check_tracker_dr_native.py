@@ -19,7 +19,7 @@ def probe(env):
 
     def check():
         assert body._material_scope == "per-world ground"
-        assert body._pulse_duration == 50 and body._episode_ticks == 10000
+        assert body._pulse_duration == 25 and body._episode_ticks == 5000
         idx, lanes = body._material_rows, body._material_lanes
         assert torch.equal(body._material_mu[idx], body._mu[lanes])
         assert torch.equal(body._material_restitution[idx], body._restitution[lanes])
@@ -53,7 +53,7 @@ def probe(env):
     assert torch.all(core._sensors[1] == core._previous_sample[1])
     assert torch.allclose(core._initial.q, body.initial.q)
     # Check both edges of the exact half-open force staging interval without stepping the solver.
-    for delta, active in ((-1,False),(0,True),(49,True),(50,False)):
+    for delta, active in ((-1,False),(0,True),(24,True),(25,False)):
         body._tick.copy_(body._pulse_start + delta)
         tau = body.control(body.stance.expand(env.num_envs,-1))
         assert torch.all(tau.abs() <= body._max_effort)
@@ -61,15 +61,16 @@ def probe(env):
     env.reset(seed=seed)
     assert snapshot()==a
     env.step(torch.zeros((env.num_envs,12), device=env.device))
-    assert body._tick.eq(33).all()
+    assert body._tick.eq(10).all()
     assert torch.equal(core._delay[:3],torch.tensor(a["delay"],device=env.device))
-    print("RESET_OK", json.dumps(dict(bounds=bounds,first=a,partial=b,staged_ticks=[0,49],excluded_ticks=[-1,50])))
+    print("RESET_OK", json.dumps(dict(bounds=bounds,first=a,partial=b,staged_ticks=[0,24],excluded_ticks=[-1,25])))
 
 
 if __name__ == "__main__":
     with open_native_kit("cuda:0", True, num_envs=6, physics="newton"):
         from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task
         with open_native_newton_task(6, skills=(1,2,3), seed=482901, randomize=True,
-                                     urdf=DEFAULT_URDF, device="cuda:0", imitation_mode="video_v1",
-                                     reward_profile="grip_v2") as env:
+                                     urdf=DEFAULT_URDF, device="cuda:0") as env:
+            assert env.cfg.imitation_mode == "keeper_v1" and env.cfg.reward_profile == "50hz"
+            assert env.cfg.observation_space == 438
             probe(env)

@@ -10,12 +10,12 @@ from shoumen.perception.relative_track import RelativeTrack, proprioception
 from shoumen.planner_run import planner_task, predictor_for_launch
 
 
-def save_gru(path, steps=(13, 14, 15)):
+def save_gru(path, steps=(22, 23, 25)):
     torch.save(dict(model=RelativePredictor().state_dict(), protocol="relative-grip-preview-v2",
                     forecast_steps=steps, variant="gru"), path)
 
 
-def test_13_14_15_forecast_and_latency(tmp_path):
+def test_22_23_25_forecast_and_latency(tmp_path):
     file = tmp_path / "predictor.pt"
     save_gru(file)
     track = RelativeTrack(2, "cpu", file)
@@ -31,7 +31,7 @@ def test_13_14_15_forecast_and_latency(tmp_path):
     f, mask = track.features(.2)
     assert f.shape == (2, 6, 3)
     assert mask[:, -1].tolist() == [True, False]
-    expected = torch.tensor([1.4 - 2 * (.1+i/30) for i in (13,14,15)])
+    expected = torch.tensor([1.4 - 2 * (.1+i/50) for i in (22,23,25)])
     # A flying ball uses the unmodified horizontal speed. Rolling uses drag.
     assert torch.isfinite(f).all()
     assert not f[1, -3:].any()
@@ -61,8 +61,8 @@ def test_missing_exposure_and_local_resets(tmp_path):
     track.reset(torch.tensor([0]))
     assert not track.slots(.7)[0].any()
     assert torch.equal(track.slots(.7)[1], x[1])
-    save_gru(file, (7,8,9))
-    with pytest.raises(ValueError, match="13/14/15"):
+    save_gru(file, (13,14,15))
+    with pytest.raises(ValueError, match="50 Hz"):
         RelativeTrack(2,"cpu",file)
 
 

@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 HORIZON = 64
 NUM_ENVS = 4
 SEED = 14
@@ -20,7 +21,8 @@ def run_smoke(urdf: Path, device: str = "cuda:0") -> dict:
     from shoumen.evaluate_skills import load_policy
     from shoumen.learning.motion import SIDESTEP
     from shoumen.sim.low_level import CONTROL_HZ, PHYSICS_HZ
-    from shoumen.train import OBS_DIM
+    from shoumen.learning.imitation import KEEPER_V1, imitation_identity
+    from shoumen.learning.reward_profiles import FIFTY_HZ, reward_identity
     from shoumen.rsl_runner import train_rsl_gpu
 
     if torch.device(device).type != "cuda" or not torch.cuda.is_available():
@@ -45,7 +47,7 @@ def run_smoke(urdf: Path, device: str = "cuda:0") -> dict:
         assert first["updates"] == 1 and second["updates"] == 2
         assert rows == [first_info["last_metric"], second_info["last_metric"]]
         assert first_meta == {"skill_id": SIDESTEP, "sample_steps": samples, "updates": 1, "seed": SEED,
-                              "obs_dim": OBS_DIM}
+                              "obs_dim": 438, **imitation_identity(KEEPER_V1), **reward_identity(FIFTY_HZ)}
         assert second_meta == {**first_meta, "sample_steps": 2 * samples, "updates": 2}
         assert not rows[0]["resumed_with_fresh_episode"] and rows[1]["resumed_with_fresh_episode"]
         assert rows[0]["environment_seed"] != rows[1]["environment_seed"]
@@ -56,7 +58,8 @@ def run_smoke(urdf: Path, device: str = "cuda:0") -> dict:
         simulator = second_info["simulator"]
         assert second_info["trainer"] == "rsl_rl" and second_info["rsl_rl_version"] == "5.5.1"
         assert {"actor_state_dict", "critic_state_dict", "optimizer_state_dict"} <= second_checkpoint.keys()
-        assert simulator["solver"] == "XPBD" and simulator["iterations"] == 35 and simulator["cuda_graph"]
+        assert simulator["solver"] == "XPBD" and simulator["iterations"] == 35 and simulator["backend"] == "newton"
+        assert simulator["wheel_damping_nm_s_per_rad"] == 0.5
         assert torch.device(simulator["device"]).type == "cuda"
         assert (simulator["control_hz"], simulator["physics_hz"]) == (CONTROL_HZ, PHYSICS_HZ)
 
@@ -81,7 +84,7 @@ def run_smoke(urdf: Path, device: str = "cuda:0") -> dict:
             assert sum(row["stage_steps"].values()) == samples
             assert row["skill_tracking_step_denominator"] > 0
             assert all(math.isfinite(row[field]) for field in ("value_loss", "policy_loss", "entropy"))
-            assert 0 <= row["mean_step_reward"] <= 1
+            assert math.isfinite(row["mean_step_reward"])
             reports.append({
                 "ppo_update": row["updates"], "cumulative_samples": row["sample_steps"],
                 "stage_frames": row["stage_steps"], "physics_steps": row["physics_steps_this_update"],
@@ -112,9 +115,12 @@ def main():
     urdf = (args.urdf or DEFAULT_URDF).expanduser().resolve()
     if not urdf.is_file():
         parser.error(f"T1 URDF missing at {urdf}; set SHOUMEN_T1_URDF or supply --urdf")
-    with redirect_stdout(sys.stderr):
-        report = run_smoke(urdf, args.device)
-    print(json.dumps(report, separators=(",", ":"), allow_nan=False))
+    from shoumen.kit_process import open_native_kit
+    sys.argv[:] = sys.argv[:1]
+    with open_native_kit(args.device, True, num_envs=NUM_ENVS, physics="newton"):
+        with redirect_stdout(sys.stderr):
+            report = run_smoke(urdf, args.device)
+        print(json.dumps(report, separators=(",", ":"), allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":

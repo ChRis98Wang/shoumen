@@ -1,4 +1,4 @@
-"""Train the native Newton or PhysX task inside the Isaac Lab Kit process."""
+"""Train Keeper policies at 50 Hz with native Newton physics at 500 Hz."""
 
 from argparse import ArgumentParser
 import os
@@ -16,20 +16,16 @@ def main():
     arguments = sys.argv[1:]
     parser = ArgumentParser(add_help=False)
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--physics", choices=("newton", "physx"))
-    parser.add_argument("--task")
-    parser.add_argument("--num_envs", "--num-envs", type=int, default=8192)
+    parser.add_argument("--physics", choices=("newton",))
+    parser.add_argument("--reward-profile", choices=("50hz",))
+    parser.add_argument("--imitation-mode", choices=("keeper_v1",))
+    parser.add_argument("--num_envs", "--num-envs", type=int, default=4096)
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--gui", action="store_true")
     display.add_argument("--headless", action="store_false", dest="gui", default=False)
     args, _ = parser.parse_known_args(arguments)
 
-    task_backend = None
-    if args.task:
-        task_backend = "physx" if "physx" in args.task.lower().split("-") else "newton"
-    physics = args.physics or task_backend or "newton"
-    if task_backend is not None and task_backend != physics:
-        parser.error("The selected task and physics backend differ")
+    physics = "newton"
     if args.num_envs < 1:
         parser.error("--num-envs must be positive")
     if args.physics is None:
@@ -49,6 +45,14 @@ def main():
         train(arguments, native_kit=True)
         return
 
+    from shoumen.learning.keeper_motion import keeper_reference
+    from shoumen.learning.reward_profiles import FIFTY_HZ, clock_identity
+
+    try:
+        ref = keeper_reference()
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    print(f"Keeper {FIFTY_HZ} | {clock_identity()} | prior {ref.fingerprint}", flush=True)
     sys.argv[:] = sys.argv[:1]
     with open_native_kit(args.device, not args.gui, num_envs=args.num_envs, physics=physics):
         from shoumen.rsl_cli import main as train

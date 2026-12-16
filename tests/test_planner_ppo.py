@@ -186,7 +186,7 @@ class PlannerPpoTest(unittest.TestCase):
             args.ppo_samples = 22
             train(env, app, args, ["planner.py", "train", "--ppo-samples", "22"])
             checkpoint = torch.load(args.resume, weights_only=True)
-            self.assertEqual([checkpoint[key] for key in ("updates", "ppo_samples", "control_transitions")], [6, 22, 66])
+            self.assertEqual([checkpoint[key] for key in ("updates", "ppo_samples", "control_transitions")], [6, 22, 110])
             self.assertEqual(json.loads(metrics.read_text().splitlines()[-1])["batch_samples"], 2)
             archives = list(args.out_dir.glob("metrics-uncommitted-*.jsonl"))
             self.assertEqual(len(archives), 1)
@@ -280,15 +280,21 @@ class PlannerPpoTest(unittest.TestCase):
             self.assertTrue(first_verification["finite_high_level_gradients"])
             self.assertTrue(first_verification["gap_mean_head_updated"])
             self.assertTrue(first_verification["gap_log_std_updated"])
-            self.assertEqual([first[key] for key in ("updates", "ppo_samples", "control_transitions")], [1, 4, 12])
+            self.assertEqual([first[key] for key in ("updates", "ppo_samples", "control_transitions")], [1, 4, 20])
 
+            self.assertEqual([first["identity"][k] for k in ("planner_hz", "control_hz", "physics_hz")],
+                             [10, 50, 500])
+            incompatible = args.out_dir / "old_clock.pt"
+            torch.save({**first, "identity": {**first["identity"], "control_hz": 30}}, incompatible)
+            with self.assertRaisesRegex(ValueError, "clock mismatch"):
+                _load_checkpoint(incompatible)
             args.resume = checkpoint_path
             metrics_path = args.out_dir / "metrics.jsonl"
             metrics_path.write_bytes(b'{"partial":')
             train(env, app, args, ["planner.py", "train", "--resume", str(checkpoint_path)])
             second = torch.load(checkpoint_path, weights_only=True)
             self.assertEqual(env.seed, 32)
-            self.assertEqual([second[key] for key in ("updates", "ppo_samples", "control_transitions")], [2, 8, 24])
+            self.assertEqual([second[key] for key in ("updates", "ppo_samples", "control_transitions")], [2, 8, 40])
             self.assertTrue(all(state["step"].item() == 32 for state in second["optimizer"]["state"].values()))
             self.assertFalse(torch.equal(first["generator_state"], second["generator_state"]))
             self.assertEqual([json.loads(line)["updates"] for line in metrics_path.read_text().splitlines()], [1, 2])

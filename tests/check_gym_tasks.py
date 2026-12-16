@@ -35,8 +35,8 @@ def run_smoke(urdf: Path | None = None) -> dict:
                 native = env.unwrapped
                 core = native.core
                 assert isinstance(native, DirectRLEnv)
-                assert native.physics_dt == 0.001 and native.step_dt == 1 / 30
-                assert native.max_episode_length == 300
+                assert native.physics_dt == 0.002 and native.step_dt == 1 / 50
+                assert native.max_episode_length == 500
                 assert native.sim is core.sim and core.manager.__name__ == "NewtonXPBDManager"
                 assert str(core.manager.get_model().device) == "cpu"
                 observation, reset_info = env.reset(seed=2718, options={"side": side})
@@ -58,12 +58,12 @@ def run_smoke(urdf: Path | None = None) -> dict:
                 np.testing.assert_array_equal(window.torque, core.manager.get_control().joint_f.numpy()[core.robot.leg_qd])
                 env.reset(seed=2718, options={"side": side})
 
-                for frame, ticks in enumerate((33, 33, 34), 1):
+                for frame in range(1, 4):
                     observation, reward, terminated, truncated, info = env.step(action)
                     assert observation["policy"].shape == (1, 436) and observation["policy"].isfinite().all()
                     assert reward.shape == (1,) and reward.isfinite().all()
                     assert not terminated.item() and not truncated.item()
-                    assert info["physics_steps"] == ticks and core.tick == frame * 1000 // 30
+                    assert info["physics_steps"] == 10 and core.tick == frame * 10
                     active_efforts = core.manager.get_control().joint_f.numpy()
                     assert np.any(np.abs(active_efforts[core.robot.leg_qd]) > 0.0)
                     np.testing.assert_array_equal(active_efforts[core.robot.wheel_qd], 0.0)

@@ -1,4 +1,4 @@
-"""CUDA-only evaluation of one pinned trio of T1 front-pair policies."""
+"""Evaluation of three frozen Keeper policies on the native Newton backend."""
 
 from hashlib import sha256
 import math
@@ -8,9 +8,10 @@ import numpy as np
 import torch
 
 from shoumen.evaluate_skills import CONTROL_HZ, EPISODE_STEPS, SKILL_IDS, SKILL_STEPS
-from shoumen.learning.bezier_reward import ACTIVE, RECOVER, WAIT, BezierReward
+from shoumen.learning.bezier_reward import ACTIVE, RECOVER, WAIT
 from shoumen.learning.grip_v2 import GripRewardV2, score_window
-from shoumen.learning.reward_profiles import GRIP_V2
+from shoumen.learning.reward_profiles import FIFTY_HZ
+from shoumen.timing import PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, PREPARATION_STEPS, WAIT_MAX_STEPS
 
 # All fields here are sampled BEFORE Isaac Lab's automatic reset.
 FIELDS = (
@@ -72,8 +73,8 @@ def _initial(env, spec):
     if core.randomize:
         config.update(friction=_numpy(body._mu)[keep], restitution=_numpy(body._restitution)[keep],
                       pulse_tick=_numpy(body._pulse_start)[keep], pulse=_numpy(body._pulse)[keep])
-    if np.any(config["start"] < 1) or np.any(config["start"] + SKILL_STEPS >= EPISODE_STEPS):
-        raise ValueError("A trial has no waiting or recovery window")
+    if np.any(config["start"] < PREPARATION_STEPS) or np.any(config["start"] > WAIT_MAX_STEPS):
+        raise ValueError("Invalid preparation or waiting duration for a 50 Hz trial")
     return observations["policy"], config
 
 
@@ -89,7 +90,7 @@ def trim_after_done(trace):
     """Keep only the first episode of each row, including its terminal control."""
     done = trace["terminated"] | trace["truncated"]
     if not done.any(1).all():
-        raise ValueError("Some rows never reached a terminal event or the 300-step timeout")
+        raise ValueError(f"Some rows never reached a terminal event or the {EPISODE_STEPS}-step timeout")
     end = done.argmax(1) + 1
     mask = np.arange(done.shape[1])[None, :] >= end[:, None]
     for data in trace.values():
@@ -100,7 +101,10 @@ def trim_after_done(trace):
 
 @torch.no_grad()
 def collect(env, actors, spec, *, progress=None, no_pulse=False, on_reset=None):
-    """Advance native physics on CUDA. Transfer the trace only after the batch."""
+    """Accumulate observations on the simulator device, then transfer the trace once."""
+    if (not math.isclose(env.physics_dt, 1 / PHYSICS_HZ, rel_tol=1e-6)
+            or env.cfg.decimation != PHYSICS_STEPS_PER_CONTROL or env.cfg.reward_profile != FIFTY_HZ):
+        raise ValueError("Expected the native 50 Hz Keeper task and 500 Hz physics")
     env.record_evaluation = True
     obs, config = _initial(env, spec)
     if no_pulse:
@@ -111,12 +115,12 @@ def collect(env, actors, spec, *, progress=None, no_pulse=False, on_reset=None):
         env.body._pulse.zero_()
     if on_reset is not None:
         on_reset()
-    if obs.shape != (env.num_envs, 438) or not obs.is_cuda:
-        raise ValueError("Expected native CUDA grip observations [N,438]")
+    if obs.shape != (env.num_envs, 438) or obs.device != env.core.skill_ids.device:
+        raise ValueError("Expected Keeper observations [N,438] on the environment device")
     lanes = torch.as_tensor(config["lane"], device=obs.device)
     skills = env.core.skill_ids
     active = torch.ones(env.num_envs, device=obs.device, dtype=torch.bool)
-    rewarder = (GripRewardV2 if env.cfg.reward_profile == GRIP_V2 else BezierReward)(env.num_envs, obs.device)
+    rewarder = GripRewardV2(env.num_envs, obs.device)
     # Auto-reset consumes random numbers on some ticks only. Use a separate
     # per-tick measurement seed so a failure cannot change another trial's noise.
     noise = np.random.SeedSequence([spec["seed"], 0xE711]).generate_state(EPISODE_STEPS)
@@ -148,6 +152,8 @@ def collect(env, actors, spec, *, progress=None, no_pulse=False, on_reset=None):
 
 def validate_trace(config, trace):
     """Detect reset leakage and verify the controller's actual geometric tests."""
+    if trace["stage"].shape != (len(config["start"]), EPISODE_STEPS):
+        raise ValueError("Recorded trace does not cover the 50 Hz episode clock")
     t = np.arange(EPISODE_STEPS)[None, :]
     age = t - config["start"][:, None]
     valid = t < trace["length"][:, None]

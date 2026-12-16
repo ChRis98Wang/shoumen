@@ -6,7 +6,8 @@ import torch
 from isaaclab.envs import DirectRLEnv
 from isaaclab_newton.physics import NewtonCfg, XPBDSolverCfg
 
-from shoumen.sim.low_level import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, LowLevelEnv
+from shoumen.sim.low_level import LowLevelEnv
+from shoumen.timing import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
 
 from .env_cfg import GoalkeeperEnvCfg
 
@@ -34,8 +35,9 @@ class GoalkeeperEnv(DirectRLEnv):
             raise ValueError("T1 XPBD requires cfg.sim.device='cpu'")
         if not isinstance(cfg.sim.physics, NewtonCfg) or not isinstance(cfg.sim.physics.solver_cfg, XPBDSolverCfg):
             raise ValueError("T1 skills require the Isaac Lab Newton XPBD backend")
-        if cfg.sim.dt != 1 / PHYSICS_HZ or cfg.episode_length_s != EPISODE_STEPS / CONTROL_HZ:
-            raise ValueError("T1 skills require the native 1 kHz physics step and 10 s episode limit")
+        if (cfg.sim.dt != 1 / PHYSICS_HZ or cfg.decimation != PHYSICS_STEPS_PER_CONTROL
+                or cfg.episode_length_s != EPISODE_STEPS / CONTROL_HZ):
+            raise ValueError(f"T1 skills require {PHYSICS_HZ} Hz physics, {CONTROL_HZ} Hz control and a 10 s episode")
         self._reset_side = self._reset_seed = None
         super().__init__(cfg, render_mode, **kwargs)
 
@@ -54,7 +56,7 @@ class GoalkeeperEnv(DirectRLEnv):
 
     def _init_sim(self, render_mode=None, **kwargs):
         super()._init_sim(render_mode, **kwargs)
-        # An actuator and contact measurement are required at every 1 ms tick.
+        # An actuator and contact measurement are required at every physics tick.
         self.sim.physics_manager.set_decimation(1)
         self._physics_handles_decimation = False
         self.core.initialize_scene()
@@ -79,14 +81,7 @@ class GoalkeeperEnv(DirectRLEnv):
         if action.shape != (1, 12):
             raise ValueError("Expected a single batched action with shape (1, 12)")
         self.extras = {}
-        nominal_decimation = self.cfg.decimation
-        # 1000/30 is fractional. The base loop runs 33, 33, then 34 steps,
-        # matching the original integer deadlines without accumulating drift.
-        self.cfg.decimation = self.core.next_substeps
-        try:
-            observations, reward, terminated, truncated, extras = super().step(action.detach())
-        finally:
-            self.cfg.decimation = nominal_decimation
+        observations, reward, terminated, truncated, extras = super().step(action.detach())
         return observations, reward, terminated.clone(), truncated.clone(), extras
 
     def _pre_physics_step(self, actions):

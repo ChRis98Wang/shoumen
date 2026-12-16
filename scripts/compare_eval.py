@@ -1,4 +1,4 @@
-"""Verify paired T1 tasks for a repeat, ablation, handoff, or within-run learning curve."""
+"""Verify paired 50 Hz trials for a repeat, ablation, or within-run learning curve."""
 
 import gzip
 import json
@@ -10,10 +10,10 @@ from zipfile import ZipFile
 import numpy as np
 
 if __package__:
-    from .inspect_eval import digest, read
+    from .inspect_eval import digest, matches_protocol, read
     from .paired_rewards import paired_budget
 else:
-    from inspect_eval import digest, read
+    from inspect_eval import digest, matches_protocol, read
     from paired_rewards import paired_budget
 
 
@@ -28,7 +28,7 @@ IDENTITY = ("version", "weights", "seed", "asset", "num_envs", "physics", "physi
 def metadata(folder):
     report = read(folder/"report.json")
     config = report["config"]
-    if (read(folder/"config.json") != config or config["version"] != "native-grip-v1"
+    if (read(folder/"config.json") != config or not matches_protocol(config)
             or report["runtime"] != read(folder/"runtime.json")):
         raise ValueError(f"Unexpected configuration or runtime in {folder}")
     archive = folder/"source.zip"
@@ -129,6 +129,8 @@ def training_pair(a, b, mode):
 
 
 def compare(base, alternate, *, checkpoint_mode=None):
+    if checkpoint_mode not in (None, "progress"):
+        raise ValueError("50 Hz checkpoints have no migration parent. Use repeat or within-run progress.")
     a, source_a = metadata(base)
     b, source_b = metadata(alternate)
     ca, cb = a["config"], b["config"]
@@ -256,8 +258,8 @@ def main():
     p = ArgumentParser(description=__doc__)
     p.add_argument("baseline", type=Path)
     p.add_argument("ablation", type=Path)
-    p.add_argument("--checkpoint-mode", choices=("handoff", "progress", "reward"),
-                   help="Compare migration, same-run progress, or two reward branches with matching training logs")
+    p.add_argument("--checkpoint-mode", choices=("progress",),
+                   help="Compare two checkpoints from the same 50 Hz run")
     p.add_argument("--out", type=Path, help="New directory for the paired Markdown and JSON files")
     args = p.parse_args()
     result = compare(args.baseline.resolve(), args.ablation.resolve(), checkpoint_mode=args.checkpoint_mode)

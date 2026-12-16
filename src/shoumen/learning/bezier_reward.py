@@ -1,4 +1,4 @@
-"""Bézier tracking reward for the T1 low-level training ablation."""
+"""Bézier tracking and independent recovery credit for T1 low-level training."""
 
 from dataclasses import dataclass
 from math import isclose, isfinite
@@ -6,31 +6,26 @@ from math import isclose, isfinite
 import torch
 from torch import Tensor
 
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, KEY_STEPS
 
-CONTROL_HZ = 30
-ACTION_STEPS = 15
 WAIT, ACTIVE, RECOVER = range(3)
-# One-based ends of the video_v1 interception windows by skill ID.
-KEY_STEPS = (0, 8, 9, 7)
 
 
 @dataclass(frozen=True)
 class BezierRewardConfig:
-    """T1 engineering settings for 30 Hz control and a 0.5 s action window.
+    """T1 settings for 50 Hz control and a 0.5 s action window.
 
     The distance score mixes a reciprocal quadratic tail, a reciprocal
     quartic focused near 10 cm, and credit for meeting the inclusive 10 cm
     target. Key and P4 gains apply at their prescribed windows. A completed
     action earns a further gain based on its worst window and all-window hit.
 
-    Recovery quality blends key, mean, P4 and worst-window distance scores.
-    Squaring the blend and applying the key miss multiplier makes accurate
-    interception matter even after landing. Improving the best blend of
-    standing imitation and tracking above its first recovery value earns at
-    most 0.60 with the defaults. Verified recovery needs three consecutive
-    true standing windows. It pays up to 1.50 across 15 windows and 0.75 each
-    for the first verified stand and a verified clean timeout. The default
-    recovery budget is at most 3.60 per episode. Waiting pays zero.
+    After any valid action, including a missed save, improving the best
+    recovery pose earns up to 0.60. A verified stand requires 100 ms of
+    continuous standing and pays up to 1.50 over 0.5 s, plus 0.75 each for
+    first verification and verified timeout. These base recovery terms pay
+    at most 3.60 per episode. Dense gains are rates per second divided by
+    the policy frequency. One-off bonuses are independent of frequency.
     """
 
     tolerance_m: float = 0.10
@@ -38,17 +33,16 @@ class BezierRewardConfig:
     tight_error_scale_m: float = 0.10
     distance_weights: tuple[float, float, float] = (0.50, 0.30, 0.20)
     active_pose_weights: tuple[float, float, float] = (0.10, 0.08, 0.05)
+    active_step_gain: float = 30.0 / CONTROL_HZ
     key_bonus: float = 2.00
     p4_bonus: float = 0.90
     whole_curve_bonus: float = 0.80
     all_windows_hit_weight: float = 0.35
-    recovery_curve_weights: tuple[float, float, float, float] = (0.50, 0.30, 0.10, 0.10)
-    recovery_key_miss_multiplier: float = 0.25
     recovery_improvement_weights: tuple[float, float] = (0.60, 0.40)
     recovery_improvement_gain: float = 0.60
-    stable_recovery_steps: int = 3
-    recovery_reward_steps: int = 15
-    recovery_step_gain: float = 0.10
+    stable_recovery_steps: int = CONTROL_HZ // 10
+    recovery_reward_steps: int = CONTROL_HZ // 2
+    recovery_step_gain: float = 3.0 / CONTROL_HZ
     recovery_pose_weights: tuple[float, float, float] = (0.65, 0.25, 0.10)
     first_recovery_bonus: float = 0.75
     final_recovery_bonus: float = 0.75
@@ -58,19 +52,19 @@ class BezierRewardConfig:
         if any(not isfinite(scale) or scale <= 0 for scale in scales):
             raise ValueError("Bézier error scales must be positive and finite")
         for name, size in (("distance_weights", 3), ("active_pose_weights", 3),
-                           ("recovery_curve_weights", 4), ("recovery_improvement_weights", 2),
-                           ("recovery_pose_weights", 3)):
+                           ("recovery_improvement_weights", 2), ("recovery_pose_weights", 3)):
             weights = getattr(self, name)
             if len(weights) != size or any(not isfinite(weight) or weight < 0 for weight in weights):
                 raise ValueError(f"{name} must contain {size} finite nonnegative weights")
             if name != "active_pose_weights" and not isclose(sum(weights), 1.0, abs_tol=1e-9, rel_tol=0):
                 raise ValueError(f"{name} must sum to one")
-        gains = (self.key_bonus, self.p4_bonus, self.whole_curve_bonus, self.recovery_improvement_gain, self.recovery_step_gain,
-                 self.first_recovery_bonus, self.final_recovery_bonus)
+        gains = (self.active_step_gain, self.key_bonus, self.p4_bonus, self.whole_curve_bonus,
+                 self.recovery_improvement_gain, self.recovery_step_gain, self.first_recovery_bonus,
+                 self.final_recovery_bonus)
         if any(not isfinite(gain) or gain < 0 for gain in gains):
             raise ValueError("Bézier reward gains must be finite and nonnegative")
-        if not 0 <= self.all_windows_hit_weight <= 1 or not 0 <= self.recovery_key_miss_multiplier <= 1:
-            raise ValueError("Bézier hit weights and multipliers must be in [0, 1]")
+        if not 0 <= self.all_windows_hit_weight <= 1:
+            raise ValueError("Bézier hit weight must be in [0, 1]")
         if any(type(steps) is not int or steps < 1 for steps in (self.stable_recovery_steps, self.recovery_reward_steps)):
             raise ValueError("Bézier recovery window counts must be positive integers")
 
@@ -99,12 +93,8 @@ class BezierReward:
         self._rewarded_recovery = torch.zeros_like(self._action_windows)
         self._action_valid = torch.ones(num_envs, dtype=torch.bool, device=device)
         self._all_hits = torch.ones_like(self._action_valid)
-        self._key_hit = torch.zeros_like(self._action_valid)
-        self._distance_sum = torch.zeros(num_envs, dtype=torch.float32, device=device)
-        self._key_score = torch.zeros_like(self._distance_sum)
-        self._p4_score = torch.zeros_like(self._distance_sum)
-        self._worst_score = torch.ones_like(self._distance_sum)
-        self._best_recovery_pose = torch.full_like(self._distance_sum, -1)
+        self._worst_score = torch.ones(num_envs, dtype=torch.float32, device=device)
+        self._best_recovery_pose = torch.full_like(self._worst_score, -1)
 
     @torch.no_grad()
     def reset(self, mask: Tensor | None = None) -> None:
@@ -116,10 +106,6 @@ class BezierReward:
         self._rewarded_recovery.masked_fill_(mask, 0)
         self._action_valid.masked_fill_(mask, True)
         self._all_hits.masked_fill_(mask, True)
-        self._key_hit.masked_fill_(mask, False)
-        self._distance_sum.masked_fill_(mask, 0)
-        self._key_score.masked_fill_(mask, 0)
-        self._p4_score.masked_fill_(mask, 0)
         self._worst_score.masked_fill_(mask, 1)
         self._best_recovery_pose.masked_fill_(mask, -1)
 
@@ -173,19 +159,16 @@ class BezierReward:
         hit = action_window & (tracking_error_m <= cfg.tolerance_m)
         key = active & (self._action_windows == key_step)
         p4 = active & (self._action_windows == ACTION_STEPS)
-        self._distance_sum.add_(distance)
         self._all_hits &= ~active | hit
-        self._key_score.copy_(torch.where(key, distance, self._key_score))
-        self._key_hit |= key & hit
-        self._p4_score.copy_(torch.where(p4, distance, self._p4_score))
         self._worst_score.copy_(torch.minimum(self._worst_score, torch.where(active, distance, 1.0)))
 
         pose = imitation.masked_fill(~valid, 0).clamp(0, 1)
         smooth = smoothing.masked_fill(~valid, 0).clamp(0, 1)
         tracking_score = tracking.masked_fill(~valid, 0).clamp(0, 1)
         pose_weight, smooth_weight, tracking_weight = cfg.active_pose_weights
-        reward = distance * (1 + pose_weight * pose + smooth_weight * smooth
-                             + tracking_weight * tracking_score)
+        reward = cfg.active_step_gain * distance * (
+            1 + pose_weight * pose + smooth_weight * smooth + tracking_weight * tracking_score
+        )
         reward += cfg.key_bonus * distance * key + cfg.p4_bonus * distance * p4
         whole_action = p4 & self._action_valid & ~failed
         whole_quality = (1 - cfg.all_windows_hit_weight) * self._worst_score + cfg.all_windows_hit_weight * self._all_hits
@@ -207,12 +190,8 @@ class BezierReward:
         first_recovery = verified & (self._rewarded_recovery == 0)
         self._rewarded_recovery.add_(credited)
 
-        key_weight, mean_weight, p4_weight, worst_weight = cfg.recovery_curve_weights
-        recovery_quality = (key_weight * self._key_score + mean_weight * self._distance_sum / ACTION_STEPS
-                            + p4_weight * self._p4_score + worst_weight * self._worst_score).square()
-        recovery_quality *= torch.where(self._key_hit, 1.0, cfg.recovery_key_miss_multiplier)
         stand_weight, pose_weight, smooth_weight = cfg.recovery_pose_weights
-        reward += recovery_quality * (
+        reward += (
             cfg.recovery_improvement_gain * improvement
             + cfg.recovery_step_gain * (stand_weight + pose_weight * pose + smooth_weight * smooth) * credited
             + cfg.first_recovery_bonus * first_recovery + cfg.final_recovery_bonus * (verified & done)

@@ -13,6 +13,20 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 
+from shoumen.learning.reward_profiles import clock_identity
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, EPISODE_STEPS, KEY_STEPS, PHYSICS_HZ
+
+
+NATIVE_PROTOCOL = "native-keeper-50hz-v1"
+VERIFY_STEPS = CONTROL_HZ // 10  # 100 ms, independent of training reward weights.
+
+
+def matches_protocol(config):
+    """Keep 30 Hz traces and reports out of the 50 Hz scoring pipeline."""
+    return (config.get("version") == NATIVE_PROTOCOL and config.get("episode_steps") == EPISODE_STEPS
+            and all(config.get(key) == value for key, value in clock_identity().items()))
+
+
 def _hash(path):
     with path.open("rb") as src:
         return file_digest(src, "sha256").hexdigest()
@@ -73,12 +87,14 @@ def markdown(report):
         if custom["disable"]:
             mode += "，关闭 " + "、".join(custom["disable"])
     labels = dict(sidestep="侧移", dive="侧扑", jump="跳跃", left="左", right="右")
+    interception = "、".join(map(str, KEY_STEPS[1:]))
     lines = [
         f"# T1 第 {config['update']} 轮 · 三技能独立评估", "",
+        f"物理 {PHYSICS_HZ} Hz，策略 {CONTROL_HZ} Hz。"
         f"{mode}，种子 {config['seed']}，共 {group['episodes']:,} 个回合，每个技能每侧 {config['trials_per_side']:,} 个。"
         "每个环境只计首回合。提前结束仍占一个回合，缺失的动作步均记未命中。", "",
         "## 结果", "",
-        "| 技能 | 方向 | 回合 | 均值误差 cm | 拦截点 | 15 步全中 | 双脚姿态 | 末帧恢复 | 末秒站稳 | 综合通过 | 同时达标 |",
+        f"| 技能 | 方向 | 回合 | 均值误差 cm | 拦截点 | {ACTION_STEPS} 步全中 | 双脚姿态 | 末帧恢复 | 末秒站稳 | 综合通过 | 同时达标 |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in [*report["table"], group]:
@@ -105,12 +121,12 @@ def markdown(report):
         f"高度超差 {bad['height_ok']}，倾斜超差 {bad['level_ok']}，关节超差 {bad['joints_ok']}。"
         "同一回合可能有多项超差。最后一列包括后来提前失败的回合。", "",
         "## 评分口径", "",
-        "- 中点距目标不超过 10 cm 为一次命中。侧移、侧扑、跳跃分别看第 8、9、7 个动作步。"
-        "均值误差只对实测的动作步求平均，15 步全中要求动作完整。",
+        f"- 中点距目标不超过 10 cm 为一次命中。侧移、侧扑、跳跃分别看第 {interception} 个动作步。"
+        f"均值误差只对实测的动作步求平均，{ACTION_STEPS} 步全中要求动作完整。",
         "- 双脚姿态要求同一关键步足距误差不超过 3.5 cm、左右顺序正确，"
         "前后与上下的合成偏差不超过 5.5 cm，侧移放宽到 9 cm。",
         "- 末帧恢复要求四足同时承重，高度偏差小于 5.5 cm，倾角小于 12°，每个腿关节偏差小于 0.25 rad。"
-        "连续 3 帧为一次确认，末秒站稳要求到时前 30 帧全部满足。",
+        f"连续 {VERIFY_STEPS} 帧为一次确认，末秒站稳要求到时前 {CONTROL_HZ} 帧全部满足。",
         "- 原综合通过沿用动作完整、幅度合格、末帧恢复、无物理失败。"
         "同时达标进一步要求同一关键步中点和双脚姿态都到位，且末秒站稳。",
         "- 本次为无球、无相机的低层测量。只有有球闭环才能测出扑救和抱稳。"
@@ -178,7 +194,7 @@ class EvaluationOutput:
             batches.append(meta)
         return rows, batches
 
-    def save_batch(self, metadata, rows, cfg, trace):
+    def save_batch(self, metadata, rows, cfg, trace, *, diagnostics=None):
         base = self._batch(metadata["spec"])
         with gzip.open(base.with_suffix(".json.gz"), "wt", compresslevel=2) as stream:
             json.dump(rows, stream, allow_nan=False)
@@ -188,6 +204,9 @@ class EvaluationOutput:
         if trace is not None:
             np.savez_compressed(base.with_suffix(".trace.npz"), **trace)
             files.append(".trace.npz")
+        if diagnostics is not None:
+            np.savez_compressed(base.with_suffix(".diagnostics.npz"), **diagnostics)
+            files.append(".diagnostics.npz")
         metadata.update(config_sha256=self.config_hash, files={k: _hash(base.with_suffix(k)) for k in files})
         _save(base.with_suffix(".json"), metadata)
 

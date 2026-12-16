@@ -119,11 +119,13 @@ def checkpoint_files(directory):
 def keeper_payload(root, manifest, *, with_keeper=False):
     """Package just the sampled poses, pinned to the checkpoint when present."""
     from shoumen.learning.imitation import KEEPER_V1, saved_imitation_identity
+    from shoumen.learning.reward_profiles import FIFTY_HZ, saved_reward_identity
 
     expected = None
-    if manifest.get("imitation_mode") == KEEPER_V1:
-        if manifest.get("reward_profile") != "grip_v2":
-            raise ValueError("keeper_v1 requires a grip_v2 checkpoint")
+    if manifest.get("imitation_mode") == KEEPER_V1 or manifest.get("reward_profile") == FIFTY_HZ:
+        if manifest.get("reward_profile") != FIFTY_HZ or manifest.get("imitation_mode") != KEEPER_V1:
+            raise ValueError("50hz requires keeper_v1 with matching timing")
+        saved_reward_identity(manifest)
         expected = saved_imitation_identity(manifest)["imitation_reference_sha256"]
     elif not with_keeper:
         return None
@@ -263,7 +265,7 @@ def main(argv=None):
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="Frozen directory containing the manifest and three policies")
     parser.add_argument("--with-keeper", action="store_true",
-                        help="Include sampled Keeper poses for new Grip V2 training (automatic for Keeper checkpoints)")
+                        help="Include the 50 Hz Keeper poses for training from scratch (automatic for 50hz checkpoints)")
     parser.add_argument("--grip-v1-milestone", type=Path, action="append", default=[],
                         help="Include a committed grip_v1 trio under its original update number (repeatable)")
     parser.add_argument("--calibration", type=Path, help="Optional head_camera.json to include")

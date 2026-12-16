@@ -6,10 +6,12 @@ import torch
 from torch import Tensor
 
 from shoumen.soccer.shooting import BALL
+from shoumen.timing import CONTROL_HZ, PHYSICS_HZ
 
 
-CATCH_MIN_BILATERAL_TICKS = 100  # Native physics ticks at 1 kHz.
-CATCH_STABLE_CONTROL_SAMPLES = 3  # Consecutive pose/velocity observations at 30 Hz.
+# Both tests span 100 ms on their respective clocks.
+CATCH_MIN_BILATERAL_TICKS = PHYSICS_HZ // 10
+CATCH_STABLE_CONTROL_SAMPLES = CONTROL_HZ // 10
 CATCH_MAX_RELATIVE_SPEED_MPS = 0.35
 CATCH_TOE_BOUNDING_RADIUS_M = hypot(0.022, 0.0125)  # T1-V2 toe cylinder radius and half-length.
 CATCH_DISTANCE_TOLERANCE_M = 0.02

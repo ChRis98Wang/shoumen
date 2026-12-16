@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from shoumen.learning.bezier import MOTION_DURATION, bezier
-from shoumen.learning.imitation import LEGACY, VIDEO_V1, validate_imitation_mode
+from shoumen.learning.imitation import KEEPER_V1, LEGACY, VIDEO_V1, validate_imitation_mode
 
 
 STAND = 0
@@ -47,7 +47,9 @@ _VIDEO_CURVE_OFFSETS = {
 
 
 def curve_offsets(imitation_mode=LEGACY):
-    return _VIDEO_CURVE_OFFSETS if validate_imitation_mode(imitation_mode) == VIDEO_V1 else _CURVE_OFFSETS
+    if validate_imitation_mode(imitation_mode) in (KEEPER_V1, VIDEO_V1):
+        return _VIDEO_CURVE_OFFSETS
+    return _CURVE_OFFSETS
 
 
 _MIRROR_XYZ = np.array([1, -1, 1])

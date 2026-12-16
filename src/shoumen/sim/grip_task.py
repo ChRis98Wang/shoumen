@@ -1,4 +1,4 @@
-"""Opt-in midpoint and gap controller for native T1 simulation."""
+"""Midpoint and gap controller for native T1 simulation."""
 
 import torch
 
@@ -8,7 +8,7 @@ from shoumen.learning.front_pair import (
 )
 from shoumen.learning.motion import SIDESTEP
 from shoumen.sim.gpu_task import ACTIVE, T1GPUEnv
-from shoumen.sim.low_level import ACTIVE_STEPS
+from shoumen.timing import ACTIVE_STEPS
 
 
 class T1GripGPUEnv(T1GPUEnv):

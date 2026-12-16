@@ -1,4 +1,4 @@
-"""Front-toe separation command and geometric reward for the dive and jump."""
+"""Front-toe separation command and geometric reward for all three skills."""
 
 from typing import NamedTuple
 
@@ -6,10 +6,10 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from shoumen.learning.bezier_reward import ACTION_STEPS, KEY_STEPS
-from shoumen.learning.imitation import VIDEO_V1
+from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND, _CURVE_SCALE, curve_offsets
 from shoumen.soccer.shooting import BALL
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, KEY_STEPS
 
 
 LEGACY_OBS_DIM = 436
@@ -24,7 +24,11 @@ GAP_OPEN_M = 0.36
 GAP_STANDING_M = 0.3323
 GAP_TOLERANCE_M = 0.035
 ALIGNMENT_TOLERANCE_M = 0.055
-PAIR_REWARD_WEIGHTS = (0.45, 0.65, 1.0)
+# Finish opening ~167 ms before interception. Close over the final 100 ms.
+OPEN_LEAD_STEPS = round(CONTROL_HZ / 6)
+CLOSE_STEPS = CONTROL_HZ // 10
+SIDESTEP_AFTER_STEPS = round(CONTROL_HZ / 30)
+PAIR_REWARD_WEIGHTS = (13.5 / CONTROL_HZ, 19.5 / CONTROL_HZ, 30.0 / CONTROL_HZ)
 # Quartic least-squares fit to the mean of both URDF toe centers in
 # video_v1 sidestep poses, sampled uniformly over 301 phases. The axes have
 # maximum fit errors 5.8, 6.1, and 16.2 mm before the floor bound.
@@ -44,10 +48,10 @@ def uses_front_pair(skill_id):
     return (skill_id >= SIDESTEP) & (skill_id <= JUMP)
 
 
-def midpoint_curve_tables(like: Tensor, imitation_mode=VIDEO_V1) -> tuple[Tensor, Tensor]:
+def midpoint_curve_tables(like: Tensor, imitation_mode=KEEPER_V1) -> tuple[Tensor, Tensor]:
     """Return gather tables in skill ID order on the caller's device."""
-    if imitation_mode != VIDEO_V1:
-        raise ValueError("Front midpoint sidestep uses the video_v1 reference")
+    if imitation_mode not in (KEEPER_V1, VIDEO_V1):
+        raise ValueError("Front midpoint sidestep requires calibrated T1 curve offsets")
     offsets = curve_offsets(imitation_mode)
     return (
         like.new_tensor((((0, 0, 0),) * 4, _SIDESTEP_MIDPOINT_OFFSETS, offsets[DIVE], offsets[JUMP])),
@@ -57,7 +61,7 @@ def midpoint_curve_tables(like: Tensor, imitation_mode=VIDEO_V1) -> tuple[Tensor
 
 
 def decode_midpoint_curves(skill_ids: Tensor, coefficients: Tensor, feet: Tensor, *,
-                           imitation_mode=VIDEO_V1, tables=None) -> tuple[Tensor, Tensor]:
+                           imitation_mode=KEEPER_V1, tables=None) -> tuple[Tensor, Tensor]:
     """Decode batched normalized 4x3 coefficients at nominal FL/FR toe centers."""
     offsets, scale = midpoint_curve_tables(feet, imitation_mode) if tables is None else tables
     anchor = feet.mean(dim=-2, keepdim=True)
@@ -70,7 +74,7 @@ def decode_midpoint_curves(skill_ids: Tensor, coefficients: Tensor, feet: Tensor
     return sides, torch.cat((anchor, torch.cat((free[..., :2], floor_z.unsqueeze(-1)), dim=-1)), dim=1)
 
 
-def decode_midpoint_curve(skill, action12, nominal_feet, origin_xyz=None, *, imitation_mode=VIDEO_V1):
+def decode_midpoint_curve(skill, action12, nominal_feet, origin_xyz=None, *, imitation_mode=KEEPER_V1):
     """Scalar NumPy adapter for the batched midpoint-only curve decoder."""
     coefficients = torch.as_tensor(np.asarray(action12), dtype=torch.float64).reshape(1, 4, 3)
     feet = torch.as_tensor(np.asarray(nominal_feet), dtype=torch.float64).reshape(1, 2, 3)
@@ -96,8 +100,8 @@ def _schedule(skill_ids, phase, command_gap_m, open_gap_m, initial_gap_m):
     )
     key = torch.where(ids == SIDESTEP, KEY_STEPS[SIDESTEP],
                       torch.where(ids == DIVE, KEY_STEPS[DIVE], KEY_STEPS[JUMP]))
-    open_end = key - 5
-    hold_end = key - 3
+    open_end = key - OPEN_LEAD_STEPS
+    hold_end = key - CLOSE_STEPS
     step = phase.clamp(0, 1) * ACTION_STEPS
     open_progress = (step / open_end).clamp(0, 1)
     close_progress = ((step - hold_end) / (key - hold_end)).clamp(0, 1)
@@ -167,7 +171,7 @@ def front_pair_reward(*, skill_ids: Tensor, phase: Tensor, command_gap_m: Tensor
     valid = valid & active & uses_front_pair(skill_ids) & (signed_lateral > 0) & (step > 0)
     # Sidestep keeps its alternating stance and only gains pair credit around
     # interception. Dive and jump have wider windows and higher credit.
-    valid &= ~sidestep | ((step >= key - 5) & (step <= key + 1))
+    valid &= ~sidestep | ((step >= open_end) & (step <= key + SIDESTEP_AFTER_STEPS))
     score = (gap_score * alignment * midpoint * torch.where(sidestep, 0.45, 1.0)).masked_fill(~valid, 0)
     open_weight, hold_weight, close_weight = PAIR_REWARD_WEIGHTS
     return FrontPairReward(

@@ -16,11 +16,12 @@ sys.path.insert(0, str(ROOT / "src"))
 
 def arguments():
     from shoumen.assets.asset import DEFAULT_URDF
-    from shoumen.play_skills import PREPARED_RUN, GRIP_RUN
+    from shoumen.play_skills import PREPARED_RUN
+    from shoumen.timing import PHYSICS_HZ
 
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-dir", type=Path,
-                        default=ROOT / (PREPARED_RUN if (ROOT / PREPARED_RUN / "progress.json").is_file() else GRIP_RUN),
+                        default=ROOT / PREPARED_RUN,
                         help="Training run or fixed milestone. The latest committed trio is pinned once.")
     parser.add_argument("--trials-per-side", type=int, default=2048,
                         help="Per skill AND side. Default 2048 gives 12,288 assigned episodes.")
@@ -36,6 +37,9 @@ def arguments():
     mode.add_argument("--no-pulse", action="store_true", help="Keep randomization except the 50 ms external wrench")
     parser.add_argument("--out-dir", type=Path, help="Use a new directory outside the training run")
     parser.add_argument("--save-traces", action="store_true", help="Keep per-control motion and recovery feedback (.npz)")
+    parser.add_argument("--diagnostic-trials-per-side", type=int, default=0, metavar="N",
+                        help=f"Keep {PHYSICS_HZ} Hz Newton joint, inertial and contact diagnostics "
+                        "for the first N trials per skill and side")
     parser.add_argument("--resume", action="store_true", help="Verify and continue the unfinished batches in --out-dir")
     args = parser.parse_args()
     try:
@@ -45,6 +49,8 @@ def arguments():
         parser.error(str(exc))
     if args.num_envs < 6 or args.trials_per_side < 1 or not 0 <= args.seed < 2**31:
         parser.error("Expected at least 6 environments, positive trials and a 31-bit seed")
+    if not 0 <= args.diagnostic_trials_per_side <= args.trials_per_side:
+        parser.error("Diagnostic trial count must be between zero and --trials-per-side")
     if args.resume and not args.out_dir:
         parser.error("--resume needs the original --out-dir")
     if args.resume and not (args.out_dir / "config.json").is_file():
@@ -68,12 +74,13 @@ def main():
     from evaluate_milestone import asset_identity, milestone_hashes, validate_milestone, publish
     from shoumen.eval_metrics import CRITERIA, score_batch, summarize_all
     from shoumen.eval_native import collect, inputs_hash, trial_plan, validate_trace
-    from shoumen.eval_report import EvaluationOutput, source_snapshot
-    from shoumen.evaluate_skills import SKILL_IDS, EPISODE_STEPS, CONTROL_HZ
-    from shoumen.learning.bezier_reward import BezierRewardConfig, KEY_STEPS
+    from shoumen.eval_report import EvaluationOutput, NATIVE_PROTOCOL, source_snapshot
+    from shoumen.evaluate_skills import SKILL_IDS
+    from shoumen.timing import EPISODE_STEPS
     from shoumen.learning.front_pair import PAIR_REWARD_WEIGHTS, GAP_TOLERANCE_M, ALIGNMENT_TOLERANCE_M
     from shoumen.learning.grip_v2 import reward_settings
-    from shoumen.learning.reward_profiles import GRIP_PROFILES, GRIP_V2
+    from shoumen.learning.imitation import KEEPER_V1
+    from shoumen.learning.reward_profiles import FIFTY_HZ, clock_identity
     from shoumen.play_skills import checkpoint_group, load_skill_actors
 
     torch.set_num_threads(1)
@@ -86,8 +93,9 @@ def main():
         if "--checkpoint-dir" not in sys.argv and not any(s.startswith("--checkpoint-dir=") for s in sys.argv):
             args.checkpoint_dir = Path(record["checkpoint_dir"])
     directory, manifest = checkpoint_group(args.checkpoint_dir)
-    if not manifest or not manifest.get("all_skills_at_update") or manifest.get("reward_profile") not in GRIP_PROFILES:
-        raise ValueError("Supply a committed grip milestone with all three skills at one update")
+    if (not manifest or not manifest.get("all_skills_at_update") or manifest.get("reward_profile") != FIFTY_HZ
+            or manifest.get("imitation_mode") != KEEPER_V1):
+        raise ValueError("Supply a 50 Hz Keeper milestone with all three skills at one update")
     profile = manifest["reward_profile"]
     asset = asset_identity(args.urdf)
     hashes = milestone_hashes(directory)
@@ -106,21 +114,22 @@ def main():
     if out == directory or directory in out.parents:
         raise ValueError("Use a separate output directory, outside the frozen weights")
     output = EvaluationOutput(out, args.resume)
+    settings = reward_settings()
     protocol = dict(
-        version="native-grip-v1", checkpoint_dir=str(directory), update=update, weights=hashes,
+        version=NATIVE_PROTOCOL, checkpoint_dir=str(directory), update=update, weights=hashes,
         checkpoint_metadata=meta, urdf=str(args.urdf), asset=asset, batch_plan=plan,
         seed=args.seed, trials_per_side=args.trials_per_side, num_envs=args.num_envs,
         randomize=not args.nominal, suppress_pulse=args.no_pulse, save_traces=args.save_traces,
-        device=args.device, gpu=torch.cuda.get_device_name(args.device), physics="Newton XPBD", physics_hz=1000,
-        control_hz=CONTROL_HZ, episode_steps=EPISODE_STEPS, actor=str(actors[0]), action="tanh(mean)",
-        criteria=asdict(CRITERIA), key_steps=KEY_STEPS[1:], gap_tol_m=GAP_TOLERANCE_M,
+        device=args.device, gpu=torch.cuda.get_device_name(args.device), physics="Newton XPBD",
+        episode_steps=EPISODE_STEPS, **clock_identity(),
+        actor=str(actors[0]), action="tanh(mean)",
+        criteria=asdict(CRITERIA), gap_tol_m=GAP_TOLERANCE_M,
         alignment_tol_m=[0.09, ALIGNMENT_TOLERANCE_M, ALIGNMENT_TOLERANCE_M],
-        reward=dict(bezier=asdict(BezierRewardConfig()), pair_weights=PAIR_REWARD_WEIGHTS),
+        reward=dict(bezier=settings["base"], keeper=settings["grip"], pair_weights=PAIR_REWARD_WEIGHTS),
         source=source_snapshot(ROOT, out, args.resume),
     )
-    if profile == GRIP_V2:
-        settings = reward_settings()
-        protocol["reward"].update(bezier=settings["base"], grip_v2=settings["grip"])
+    if args.diagnostic_trials_per_side:
+        protocol["diagnostic_trials_per_side"] = args.diagnostic_trials_per_side
     if args.tracker_dr:
         protocol["tracker_dr"] = args.tracker_dr
     output.configure(protocol, shlex.join([sys.executable, *sys.argv]), now.isoformat())
@@ -152,15 +161,27 @@ def main():
                            seeds={"evaluation": args.seed, "batch": spec, "plan": plan},
                            asset={"urdf": str(args.urdf), **asset})
 
-                cfg, trace = collect(env, actors, spec, progress=progress, no_pulse=args.no_pulse,
-                                     on_reset=record_reset)
+                diagnostics = None
+                diagnostic_count = min(spec["count"], args.diagnostic_trials_per_side - spec["offset"])
+                if diagnostic_count > 0:
+                    from shoumen.eval_diagnostics import NewtonDiagnostics
+
+                    diagnostics = NewtonDiagnostics(env, diagnostic_count)
+                env.physics_diagnostics = diagnostics
+                try:
+                    cfg, trace = collect(env, actors, spec, progress=progress, no_pulse=args.no_pulse,
+                                         on_reset=record_reset)
+                finally:
+                    env.physics_diagnostics = None
                 validate_trace(cfg, trace)
                 scoring = score_batch(cfg, trace, spec)
                 metadata = dict(spec=spec, inputs_sha256=inputs_hash(cfg), seconds=time.monotonic()-started)
-                output.save_batch(metadata, scoring, cfg, trace if args.save_traces else None)
+                diagnostic_trace = diagnostics.finish(cfg, trace) if diagnostics is not None else None
+                output.save_batch(metadata, scoring, cfg, trace if args.save_traces else None,
+                                  diagnostics=diagnostic_trace)
                 rows.extend(scoring)
                 batches.append(metadata)
-                del cfg, trace
+                del cfg, trace, diagnostic_trace, diagnostics
                 counts = {k: sum(r[k] for r in rows) for k in ("key_hit", "pair_hit", "episode_pass")}
                 publish(out / "progress.json", dict(completed=len(rows), planned=6*args.trials_per_side,
                                                      completed_batches=len(batches), **counts))

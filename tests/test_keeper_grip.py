@@ -38,11 +38,19 @@ def _make(mode, *, prepared=True):
     )
 
 
-def test_keeper_changes_only_reference_in_prepared_grip(poses):
-    with pytest.raises(ValueError, match="grip_v2"):
+def test_keeper_keeps_action_scale_and_curves_without_loading_video(poses, monkeypatch):
+    with pytest.raises(ValueError, match="prepared 50 Hz"):
         _make(KEEPER_V1, prepared=False)
     assert type(_make(VIDEO_V1, prepared=False)) is T1GripGPUEnv
-    old, env = _make(VIDEO_V1), _make(KEEPER_V1)
+    old = _make(VIDEO_V1)
+
+    def fail_builtin(*_):
+        pytest.fail("Keeper must use its own reference from initialization")
+
+    monkeypatch.setattr("shoumen.sim.low_level._builtin_reference", fail_builtin)
+    env = _make(KEEPER_V1)
+    assert env._reward_cfg.imitation_mode == KEEPER_V1
+    assert env._recovery_quality is None
     assert type(env) is type(old) is PreparedGripEnv
     assert env.imitation_mode == KEEPER_V1 and old.imitation_mode == VIDEO_V1
     assert not torch.equal(old._pose_table, env._pose_table)
