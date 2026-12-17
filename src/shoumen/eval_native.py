@@ -21,6 +21,9 @@ FIELDS = (
     "pair_gap_target_m", "pair_gap_actual_m", "pair_gap_error_m", "pair_gap_signed_lateral_m",
     "pair_gap_misalignment_m", "pair_gap_total",
 )
+# Optional for earlier saved traces. These are pre-reset diagnostics, never observations.
+DRIVE_FRACTIONS = ("grip_drive_saturation", "grip_drive_overspeed", "grip_support_duty")
+DRIVE_FIELDS = (*DRIVE_FRACTIONS, "grip_base_speed_xy", "grip_base_speed_z")
 
 
 def trial_plan(num_envs, trials_per_side, seed):
@@ -80,6 +83,10 @@ def _initial(env, spec):
                   gap=_numpy(core._gap_command)[keep], delay=_numpy(core._delay)[keep],
                   initial_yaw_rad=_numpy(core._initial.rpy[:, 2])[keep],
                   height=_numpy(core._initial_height)[keep], gain=_numpy(body._gain)[keep])
+    if getattr(core, "_action_delay", None) is not None:
+        config["action_delay"] = _numpy(core._action_delay)[keep]
+    if getattr(core, "_sensor_bias", None) is not None:
+        config["sensor_bias"] = _numpy(core._sensor_bias)[keep]
     if core.randomize:
         config.update(friction=_numpy(body._mu)[keep], restitution=_numpy(body._restitution)[keep],
                       pulse_tick=_numpy(body._pulse_start)[keep], pulse=_numpy(body._pulse)[keep])
@@ -145,8 +152,13 @@ def collect(env, actors, spec, *, progress=None, no_pulse=False, on_reset=None):
         done = terminated | truncated
         reward, terms = score_window(rewarder, info, skills, terminated, truncated, info["simulation_invalid"])
         fields = {name: info[name] for name in FIELDS}
+        # Minimal kinematic test adapters have no instrumented PD ticks.
+        if hasattr(env.body, "drive_window"):
+            fields.update({name: info[name] for name in DRIVE_FIELDS if name in info})
         fields.update(terms)
         fields.update(terminated=terminated, truncated=truncated, reward=reward)
+        if step and log.keys() != fields.keys():
+            raise ValueError("Evaluation telemetry changed within a batch")
         for name, value in fields.items():
             if not step:
                 log[name] = value.new_empty((EPISODE_STEPS, *value.shape))
@@ -175,6 +187,16 @@ def validate_trace(config, trace):
     if np.any(trace["truncated"] & (t != EPISODE_STEPS - 1)):
         raise ValueError("Unexpected early timeout")
     valid &= ~trace["simulation_invalid"]
+    for name in DRIVE_FIELDS:
+        if name not in trace:
+            continue
+        if trace[name].shape != valid.shape:
+            raise ValueError(f"Expected one {name} value per control window")
+        data = trace[name][valid]
+        if name in DRIVE_FRACTIONS and ((data < 0) | (data > 1 + 1e-6)).any():
+            raise ValueError(f"Out-of-range {name} fraction")
+        if name == "grip_base_speed_xy" and (data < 0).any():
+            raise ValueError("Negative horizontal speed")
     for name, data in trace.items():
         if data.dtype.kind == "f" and not np.isfinite(data[valid]).all():
             raise FloatingPointError(f"Nonfinite {name} in a valid control window")

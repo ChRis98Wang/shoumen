@@ -13,8 +13,9 @@ from shoumen.evaluate_skills import (
 )
 from shoumen.learning.bezier_metrics import TOLERANCE_M
 from shoumen.learning.front_pair import ALIGNMENT_TOLERANCE_M, GAP_TOLERANCE_M
+from shoumen.learning.grip_v2 import GRIP
 from shoumen.learning.motion import SKILL_NAMES
-from shoumen.timing import KEY_STEPS
+from shoumen.timing import KEY_STEPS, PREPARATION_STEPS
 
 FAILURES = (None, "fall", "self_contact", "tracking_error", "simulation_invalid")
 STAGES = ("wait", "skill", "recover")
@@ -30,14 +31,57 @@ def recovery_stats(recovered, clean_timeout):
     edges = np.flatnonzero(np.r_[True, ~np.asarray(recovered, dtype=bool)])
     verified = np.flatnonzero(runs >= VERIFY_STEPS)
     first = int(edges[verified[0]] + VERIFY_STEPS) if verified.size else None
+    sustained = np.flatnonzero(runs >= CONTROL_HZ)
     return dict(
         recovery_steps=len(recovered), ever_recovered=bool(hits.size),
         first_recovered_s=(int(hits[0]) + 1) / CONTROL_HZ if hits.size else None,
         verified_once=bool(verified.size), first_verified_s=first / CONTROL_HZ if first else None,
+        first_stable_s=float(edges[sustained[0]] + CONTROL_HZ) / CONTROL_HZ if sustained.size else None,
         longest_streak=int(runs.max()), final_streak=int(runs[-1]),
         verified_at_end=bool(clean_timeout and runs[-1] >= VERIFY_STEPS),
         stable_last_second=bool(clean_timeout and runs[-1] >= CONTROL_HZ),
         verified_then_lost=bool(verified.size and not (clean_timeout and runs[-1] >= VERIFY_STEPS)),
+    )
+
+
+def drive_diagnostics(row, trace, i, start, stop):
+    """Summarize measured control windows only, excluding invalid states and reset padding."""
+    landing = start + SKILL_STEPS
+    stress = slice(start - PREPARATION_STEPS, min(landing + CONTROL_HZ // 2, stop))
+    tail = slice(stop - CONTROL_HZ, stop) if row["truncated"] and stop - landing >= CONTROL_HZ else None
+
+    def signal(name, region):
+        if region is None or region.stop <= region.start or name not in trace:
+            return None
+        return trace[name][i, region]
+
+    def mean(name, region):
+        values = signal(name, region)
+        return float(values.mean(dtype=np.float64)) if values is not None else None
+
+    descent = signal("grip_base_speed_z", slice(landing, stress.stop))
+    ready = no_limits = None
+    if "strict_facing_pass" in row and all(name in trace for name in (
+        "grip_support_duty", "grip_drive_saturation", "grip_drive_overspeed", "grip_base_speed_xy", "grip_base_speed_z"
+    )):
+        # Early failures remain in the denominator even without a full final second.
+        ready = bool(row["strict_facing_pass"] and tail is not None
+                     and (trace["grip_support_duty"][i, tail] >= GRIP.ready_support_duty).all()
+                     and (trace["grip_base_speed_xy"][i, tail] <= GRIP.ready_speed_xy_mps).all()
+                     and (np.abs(trace["grip_base_speed_z"][i, tail]) <= GRIP.ready_speed_z_mps).all()
+                     and (trace["grip_drive_saturation"][i, tail] == 0).all()
+                     and (trace["grip_drive_overspeed"][i, tail] == 0).all())
+        no_limits = bool(ready and not trace["grip_drive_saturation"][i, :stop].any()
+                         and not trace["grip_drive_overspeed"][i, :stop].any())
+    return dict(
+        ready_without_limits=no_limits,
+        stress_controls=max(0, stress.stop - stress.start),
+        stress_saturation_fraction=mean("grip_drive_saturation", stress),
+        stress_overspeed_fraction=mean("grip_drive_overspeed", stress),
+        landing_peak_descent_m_s=max(0., -float(descent.min())) if descent is not None else None,
+        last_second_support_duty=mean("grip_support_duty", tail),
+        last_second_base_speed_xy_m_s=mean("grip_base_speed_xy", tail),
+        ready_pass=ready,
     )
 
 
@@ -97,6 +141,7 @@ def score_batch(cfg, trace, spec):
                    wait_steps=start, control_steps=end, terminated=terminated, truncated=truncated,
                    failure=failure, end_stage=STAGES[int(trace["stage"][idx])],
                    delay_frames=int(cfg["delay"][i]), gap_command_m=float(cfg["gap"][i]),
+                   action_delay_frames=int(cfg["action_delay"][i]) if "action_delay" in cfg else None,
                    friction=float(cfg["friction"][i]) if "friction" in cfg else None,
                    restitution=float(cfg["restitution"][i]) if "restitution" in cfg else None,
                    pulse_tick=int(cfg["pulse_tick"][i]) if "pulse_tick" in cfg else None,
@@ -124,6 +169,7 @@ def score_batch(cfg, trace, spec):
             row.update(heading_stats(trace["rpy_rad"][i, :stop, 2], cfg["initial_yaw_rad"][i],
                                      row["stable_last_second"], row["strict_pass"],
                                      invalid=failure == "simulation_invalid"))
+        row.update(drive_diagnostics(row, trace, i, start, stop))
         row.update({k: errors[j] if j < len(errors) else None for j, k in enumerate(ERROR_COLUMNS)})
         rows.append(row)
     if len(trials) != 6 or set(trials.values()) != {spec["count"]}:
@@ -168,6 +214,54 @@ def _pair_misses(rows):
                 reversed=sum(r["signed_lateral_m"] <= 0 for r in measured))
 
 
+def _rate(rows, name):
+    if any(r.get(name) is None for r in rows):
+        return None
+    n = len(rows)
+    hits = sum(int(r[name]) for r in rows)
+    return dict(hits=hits, denominator=n, rate=hits/n, wilson95=wilson(hits, n))
+
+
+def _deployment(rows):
+    """No zero-fill of unobserved data. Drive duty is weighted by measured windows."""
+    result = dict(ready_pass=_rate(rows, "ready_pass"),
+                  ready_without_limits=_rate(rows, "ready_without_limits"))
+    for key in ("stress_saturation_fraction", "stress_overspeed_fraction"):
+        measured = [r for r in rows if r.get(key) is not None]
+        count = sum(r["stress_controls"] for r in measured)
+        total = sum(r["stress_controls"] * r[key] for r in measured)
+        result[key] = dict(controls=count, mean=total/count if count else None)
+    for key in ("first_stable_s", "last_second_support_duty", "last_second_base_speed_xy_m_s",
+                "landing_peak_descent_m_s"):
+        data = [r[key] for r in rows if r.get(key) is not None]
+        result[key] = dict(episodes=len(data), median=statistics.median(data) if data else None)
+    return result
+
+
+def _dr_bins(rows):
+    """Marginal strata, not controlled interventions. The two delay sources act in series."""
+    bins = {}
+    for row in rows:
+        delay = (row["delay_frames"], row.get("action_delay_frames"))
+        bins.setdefault(("delay", delay), []).append(row)
+        mu = row.get("friction")
+        if mu is not None:
+            band = "lt1" if mu < 1 else "1_to_2.5" if mu < 2.5 else "ge2.5"
+            bins.setdefault(("friction", band), []).append(row)
+
+    def order(item):
+        domain, value = item[0]
+        if domain == "delay":
+            feedback, action = value
+            return 0, feedback, -1 if action is None else action
+        return 1, ("lt1", "1_to_2.5", "ge2.5").index(value), 0
+
+    return [dict(domain=domain, value=value, episodes=len(group), ready_pass=_rate(group, "ready_pass"),
+                 ready_without_limits=_rate(group, "ready_without_limits"),
+                 strict_facing_pass=_rate(group, "strict_facing_pass"))
+            for (domain, value), group in sorted(bins.items(), key=order)]
+
+
 def summarize(rows):
     n = len(rows)
     if n == 0:
@@ -175,8 +269,7 @@ def summarize(rows):
     metrics = {}
     facing = ("stable_facing_last_second", "strict_facing_pass") if "strict_facing_pass" in rows[0] else ()
     for label in (*RATES, *facing):
-        hits = sum(int(r[label]) for r in rows)
-        metrics[label] = dict(hits=hits, denominator=n, rate=hits/n, wilson95=wilson(hits, n))
+        metrics[label] = _rate(rows, label)
     hits = sum(r["step_hits"] for r in rows)
     metrics["step_hits"] = dict(hits=hits, denominator=n * SKILL_STEPS, rate=hits/(n*SKILL_STEPS))
     errors = [r[k] for r in rows for k in ERROR_COLUMNS if r[k] is not None]
@@ -185,6 +278,7 @@ def summarize(rows):
     first = [r["first_verified_s"] for r in rows if r["verified_once"]]
     return dict(
         episodes=n, metrics=metrics, measured_steps=len(errors), planned_steps=n*SKILL_STEPS,
+        deployment=_deployment(rows), dr_bins=_dr_bins(rows),
         tracking_error_mean_m=statistics.fmean(errors) if errors else None,
         tracking_error_p90_m=float(np.quantile(errors, .9)) if errors else None,
         physical_failures=dict(Counter(r["failure"] for r in rows if r["failure"])),

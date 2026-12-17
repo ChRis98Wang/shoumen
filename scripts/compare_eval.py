@@ -136,7 +136,10 @@ def compare(base, alternate, *, checkpoint_mode=None):
     ca, cb = a["config"], b["config"]
     if ca.get("baseline_curves") != cb.get("baseline_curves"):
         raise ValueError("Evaluation command curves differ")
-    if ca.get("tracker_dr") != cb.get("tracker_dr"):
+    # A randomized run can always be paired with a nominal ablation. Two
+    # randomized runs must have the same effective domains for a repeat.
+    default_dr = dict(preset="baseline", disable=[])
+    if cb["randomize"] and (ca.get("tracker_dr") or default_dr) != (cb.get("tracker_dr") or default_dr):
         raise ValueError("Different Tracker DR presets cannot be labelled as repeats or checkpoint pairs")
     nominal = not cb["randomize"] and not cb["suppress_pulse"]
     no_pulse = cb["randomize"] and cb["suppress_pulse"]
@@ -183,6 +186,10 @@ def compare(base, alternate, *, checkpoint_mode=None):
     scores = SCORES
     if all("strict_facing_pass" in r for pair in groups["all"] for r in pair):
         scores += ("stable_facing_last_second", "strict_facing_pass")
+    if all(r.get("ready_pass") is not None for pair in groups["all"] for r in pair):
+        scores += ("ready_pass",)
+    if all(r.get("ready_without_limits") is not None for pair in groups["all"] for r in pair):
+        scores += ("ready_without_limits",)
     return dict(update=ca["update"], compared_update=cb["update"], samples=samples, seed=ca["seed"],
                 **({"training_budget": budget} if budget is not None else {}),
                 mode=checkpoint_mode or ("nominal" if nominal else "no_pulse" if no_pulse else "repeat"),

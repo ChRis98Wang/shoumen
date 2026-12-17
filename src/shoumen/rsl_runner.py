@@ -41,7 +41,7 @@ from shoumen.train_gpu import (
 )
 
 
-DEFAULT_OUTPUT = Path("runs/50-recovery")
+DEFAULT_OUTPUT = Path("runs/50-recovery-dr")
 TRAINER = "rsl_rl"
 
 
@@ -248,6 +248,21 @@ class _RolloutMetrics(Rollout):
                 terms["bezier_v2_delta"] = (
                     terms["total"] - terms["paper_v1_total"] - pair_stage.item() - additional if count else None
                 )
+        if "grip_drive_saturation" in self.info:
+            from shoumen.learning.grip_v2 import GRIP
+            from shoumen.timing import ACTION_STEPS
+            age = self.info["grip_age"]
+            valid = ~self.info["simulation_invalid"]
+            moving = valid & (age > -GRIP.preparation_steps) & (age <= ACTION_STEPS + GRIP.landing_steps)
+            recovery = valid & (self.info["stage"] == 2)
+            # Keep long stretches of idle stance from diluting actuator stress.
+            fields = {"drive_saturation": moving, "drive_overspeed": moving, "support_duty": recovery,
+                      "base_speed_xy": recovery}
+            counts = torch.stack([mask.sum() for mask in fields.values()])
+            sums = torch.stack([torch.where(mask, self.info[f"grip_{key}"], 0).sum()
+                                for key, mask in fields.items()])
+            means = (sums / counts.clamp_min(1)).tolist()
+            summary["deployment"] = {k: v if n else None for k, v, n in zip(fields, means, counts.tolist(), strict=True)}
         if "pair_gap_total" in self.info:
             active = (self.info["stage"] == 1) & ~self.info["simulation_invalid"]
             summary["front_pair_active_means"] = {
@@ -667,6 +682,9 @@ def _log_update(lane, row, losses, start_updates, total_updates):
     for name, mean in row.get("front_pair_active_means", {}).items():
         if mean is not None:
             metrics[f"T1/{name}"] = mean
+    for name, mean in row.get("deployment", {}).items():
+        if mean is not None:
+            metrics[f"T1/deployment/{name}"] = mean
     logger.ep_extras.append(metrics)
     logger.log(
         it=iteration, start_it=start_updates, total_it=start_updates + total_updates,

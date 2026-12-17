@@ -33,7 +33,8 @@ def test_cli_starts_without_old_run_or_parent(trainer, tmp_path):
     rsl_cli.main(["--from-scratch", "--total-updates", "2"], native_kit=True)
     assert trainer.call_args.args == (TRAINABLE_SKILLS,)
     forwarded = trainer.call_args.kwargs
-    assert str(forwarded["output"]) == "runs/50-recovery"
+    assert str(forwarded["output"]) == "runs/50-recovery-dr"
+    assert forwarded["tracker_dr"] == {"preset": "deploy", "disable": []}
     assert forwarded["imitation_mode"] == KEEPER_V1 and forwarded["reward_profile"] == FIFTY_HZ
     assert forwarded["physics"] == "newton" and forwarded["resume_from"] is None
     assert "source" not in forwarded and forwarded["num_envs"] == 4096
@@ -52,7 +53,7 @@ def test_cli_rejects_old_startup_modes(trainer, args):
 
 
 def test_cli_scratch_never_overwrites_a_run(trainer, tmp_path):
-    asset = tmp_path / "runs/50-recovery/jump.pt"
+    asset = tmp_path / "runs/50-recovery-dr/jump.pt"
     asset.parent.mkdir(parents=True)
     asset.write_bytes(b"preserved")
     with pytest.raises(SystemExit):

@@ -3,10 +3,11 @@
 import torch
 
 from shoumen.learning.front_pair import (
-    GAP_DEFAULT_M, GAP_MAX_M, GAP_MIN_M, GAP_OBS_DIM, append_gap_observation, decode_midpoint_curves,
+    GAP_DEFAULT_M, GAP_MAX_M, GAP_MIN_M, GAP_OBS_DIM, decode_midpoint_curves,
     front_pair_geometry, front_pair_reward, midpoint_curve_tables,
 )
 from shoumen.learning.motion import SIDESTEP
+from shoumen.low_level_replay import keeper_observation
 from shoumen.sim.gpu_task import ACTIVE, T1GPUEnv
 from shoumen.timing import ACTIVE_STEPS
 
@@ -38,19 +39,26 @@ class T1GripGPUEnv(T1GPUEnv):
             self._gap_rng.manual_seed(seed ^ 0x3C6EF372)
         self._gap_command = torch.full_like(self._initial_gap, GAP_DEFAULT_M)
         self._actual_feet = self._initial_feet
+        self._reset_yaw = torch.zeros_like(self._initial_gap)
         return super().reset_buffers(seed=seed, side=side)
 
     def _reset_episodes(self, mask, side=None):
         super()._reset_episodes(mask, side)
+        # Use the same first noisy IMU row as the delayed observation history.
+        self._reset_yaw = torch.where(mask, self._sensors[:, 0, 14], self._reset_yaw)
         if self._sample_gap_commands:
             u = torch.rand(self.num_envs, device=self.device, generator=self._gap_rng)
             self._gap_command = torch.where(mask, GAP_MIN_M + u * (GAP_MAX_M - GAP_MIN_M), self._gap_command)
         self._actual_feet = torch.where(mask[:, None, None], self._initial_feet, self._actual_feet)
         self._feet = self._tracking_feedback(self._feet)
 
+    def _actor_command(self, age):
+        points, phase = self._command_observation(age)
+        return points, phase, self._gap_command
+
     def _observation(self):
-        return append_gap_observation(super()._observation(), self._gap_command,
-                                      front_pair_geometry(self._actual_feet).actual_m)
+        command = self._actor_command(self._frame - self._start)
+        return keeper_observation(*command, self._sensors, self._targets, self._reset_yaw)
 
     def finish_control(self, control, window):
         phase = (self._frame - self._start + 1).clamp(0, ACTIVE_STEPS) / ACTIVE_STEPS

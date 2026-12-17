@@ -147,3 +147,66 @@ def test_single_domain_disabled_preserves_others():
                 assert value.eq(nominal).all()
             else:
                 assert torch.equal(getattr(base,attr)[:2],value)
+
+
+def _transport(preset, disabled=()):
+    physics = _TestPhysics(4, device="cpu")
+    physics.dr = resolve(True, request(preset, disabled))
+    env = T1GPUEnv(4, device="cpu", physics=physics, randomize=True)
+    env.reset(seed=71)
+    return env
+
+
+def test_deployment_dr_is_independent_of_commands_and_feedback_noise():
+    original = _transport("baseline")
+    deployed = _transport("deploy")
+    no_bias = _transport("deploy", ["bias"])
+    no_delay = _transport("deploy", ["action_delay"])
+    assert not original._action_delay.any() and not original._sensor_bias.any()
+    assert not no_delay._action_delay.any() and not no_bias._sensor_bias.any()
+    assert torch.equal(deployed._action_delay, no_bias._action_delay)
+    assert deployed._sensor_bias.abs().sum() > 0
+    assert not deployed._sensor_bias[:, 14].any()
+    assert torch.equal(deployed._sensor_bias, no_delay._sensor_bias)
+    for env in (deployed, no_bias, no_delay):
+        assert torch.equal(env._rng.get_state(), original._rng.get_state())
+        for k in ("_delay", "_points", "_start"):
+            assert torch.equal(getattr(original, k), getattr(env, k))
+    bias = deployed._sensor_bias.clone()
+    torch.testing.assert_close(deployed._sensors[:, -1], original._sensors[:, -1] + bias)
+    deployed.step(torch.zeros(4, 12))
+    # Only lane one has an automatic self-contact reset.
+    assert torch.equal(bias[[0, 2, 3]], deployed._sensor_bias[[0, 2, 3]])
+    assert not torch.equal(bias[1], deployed._sensor_bias[1])
+    deployed.reset(seed=71)
+    assert torch.equal(deployed._sensor_bias, bias)
+    assert torch.equal(deployed._action_delay, no_bias._action_delay)
+
+
+def test_transport_delay_holds_filtered_target_without_changing_issued_history():
+    env = _transport("deploy")
+    env._action_delay[:] = torch.tensor([True, True, False, False])
+    old = env._filtered.clone()
+    env.step(torch.full((4, 12), .25))
+    torch.testing.assert_close(env.physics.last_target[:2], old[:2])
+    torch.testing.assert_close(env.physics.last_target[2:], env._filtered[2:])
+    torch.testing.assert_close(env._targets[0], env._targets[2])
+    assert not torch.equal(env._filtered[0], old[0])
+    # Reset delayed lane must use the primed stance rather than the old
+    # policy's last command. All other lanes continue their own filters.
+    assert torch.equal(env._filtered[1], env._stance)
+    previous = env._filtered.clone()
+    env._action_delay.fill_(True)
+    env.step(torch.full((4, 12), -.25))
+    torch.testing.assert_close(env.physics.last_target, previous)
+
+
+@pytest.mark.parametrize("preset,edge", [("deploy-low", 0), ("deploy-high", 1)])
+def test_deployment_stress_edges_are_not_training_presets(preset, edge):
+    with pytest.raises(ValueError):
+        request(preset)
+    plan = resolve(True, request(preset, evaluation=True))
+    assert {"delay", "action_delay", "bias"} <= set(plan["enabled"])
+    assert plan["edge"] == edge
+    body = make_body(request(preset, evaluation=True))
+    assert body._mu.eq((.5,4.5)[edge]).all()

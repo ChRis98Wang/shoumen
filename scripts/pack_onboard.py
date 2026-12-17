@@ -63,7 +63,7 @@ def pack(checkpoint, output):
              "LICENSE": (ROOT / "LICENSE").read_bytes(),
              **_inference_pair(saved, track, actor)}
     modules = {
-        "": ("onboard", "timing"),
+        "": ("onboard", "timing", "keeper_export", "low_level_replay"),
         "assets": ("t1_joints",),
         "learning": ("bezier", "front_pair", "imitation", "motion", "observations"),
         "soccer": ("shooting",),

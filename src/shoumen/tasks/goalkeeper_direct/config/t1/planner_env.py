@@ -83,6 +83,9 @@ class PlannerEnv(PlannerPitchEnv):
         first = self.low_level_metadata["sidestep"]
         cfg.imitation_mode = imitation_mode_from(first)
         cfg.reward_profile = reward_profile_from(first)
+        if cfg.randomize and cfg.tracker_dr is None and cfg.reward_profile == FIFTY_HZ:
+            from shoumen.sim.tracker_dr import request
+            cfg.tracker_dr = request("deploy")
         self.gap_conditioned = cfg.reward_profile in GRIP_PROFILES
         if cfg.planner_reward not in SHOT_PROFILES:
             raise ValueError("Unknown Planner reward")

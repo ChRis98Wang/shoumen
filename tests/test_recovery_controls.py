@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from shoumen.assets.t1_joints import STANDING
+from shoumen.learning.front_pair import GAP_DEFAULT_M
 from shoumen.learning.imitation import KEEPER_V1
 from shoumen.learning.motion import STAND
 from shoumen.sim.grip_v2 import PreparedGripEnv, RETURN_FLOOR, residual_scale
@@ -30,14 +31,18 @@ def test_preview_only_after_commit_and_recovery_clock_is_observable(task):
     task._frame = task._start + torch.tensor([-11, -10, -1, 0])
     obs = task._observation()
     assert obs.shape == (4, 438)
-    torch.testing.assert_close(obs[0, :15].reshape(5, 3), task._points[0, :1].expand(5, 3))
-    torch.testing.assert_close(obs[1:, :15], task._points[1:].flatten(1))
+    assert not obs[0, :15].any()
+    assert obs[0, -2].item() == pytest.approx(GAP_DEFAULT_M)
+    torch.testing.assert_close(obs[1:, -2], task._gap_command[1:])
+    offsets = task._points - task._points[:, :1]
+    torch.testing.assert_close(obs[1:, :15], offsets[1:].flatten(1))
     torch.testing.assert_close(obs[:, 15], torch.tensor([0., -0.4, -0.04, 0.]))
     # A Planner row can reach the final ten controls without ever committing.
     task.skill_ids[0] = STAND
     task._frame = task._start + torch.tensor([-2, 25, 50, 100])
     obs = task._observation()
-    torch.testing.assert_close(obs[:, :15], task._points[:, :1].expand(-1, 5, -1).flatten(1))
+    assert not obs[:, :15].any()
+    assert obs[0, -2].item() == pytest.approx(GAP_DEFAULT_M)
     torch.testing.assert_close(obs[:, 15], torch.tensor([0., 1., 1. + 25 / 75, 2.]))
 
 
@@ -105,3 +110,30 @@ def test_original_command_set_is_reproducible_without_switching_priors(task):
     set_evaluation_curves(task, False)
     task.reset(seed=81)
     torch.testing.assert_close(task._points, command)
+
+
+def test_observation_is_independent_of_world_pose_and_uses_received_encoders(task):
+    from shoumen.perception.relative_memory import front_toes
+
+    task._frame.copy_(task._start)
+    original = task._observation().clone()
+    task._actual_feet = task._actual_feet + torch.randn_like(task._actual_feet)
+    task._points += torch.tensor([1.3, 2.5, .08])
+    task._sensors[..., 14] += 1.1
+    task._reset_yaw += 1.1
+    torch.testing.assert_close(task._observation(), original, atol=5e-7, rtol=0)
+    task._delay[:] = torch.tensor([True, False, True, False])
+    control = task.begin_control(torch.zeros(4, 12))
+    window = task.physics.step(control.filtered, control.substeps)
+    task.finish_control(control, window)
+    obs = task._observation()
+    toes = front_toes(obs[:, 241:253])
+    torch.testing.assert_close(obs[:, -1], (toes[:, 0] - toes[:, 1]).norm(dim=-1))
+    torch.testing.assert_close(obs[task._delay, -1], original[task._delay, -1])
+    assert not torch.allclose(obs[~task._delay, -1], original[~task._delay, -1])
+    # Fresh yaw references must be seeded independently for asynchronously reset lanes.
+    mask = torch.tensor([True, False, False, True])
+    task._reset_episodes(mask)
+    after = task._observation()
+    assert not after[mask, 16:256].reshape(-1, 16, 15)[:, :, 14].any()
+    torch.testing.assert_close(after[~mask], obs[~mask])

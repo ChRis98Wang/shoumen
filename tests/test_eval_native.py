@@ -352,3 +352,94 @@ def test_pair_diagnosis_uses_each_skill_tolerance_and_keeps_joint_failures_separ
     rendered = markdown(dict(config=dict(update=1, randomize=True, suppress_pulse=False, seed=41,
                                          trials_per_side=1), **report))
     assert "其中仅关节超差 1 个" in rendered and "中点与双足同时命中" in rendered
+
+
+def _drive_fixture():
+    cfg, trace = fixture()
+    cfg.update(initial_yaw_rad=np.zeros(6), action_delay=np.array([0, 1, 0, 1, 0, 1]),
+               delay=np.array([0, 0, 1, 1, 0, 0]), friction=np.array([.5, 1., 2., 2.5, 3., 4.5]))
+    for name in ("grip_drive_saturation", "grip_drive_overspeed", "grip_base_speed_xy", "grip_base_speed_z"):
+        trace[name] = np.zeros((6, 500))
+    trace["grip_support_duty"] = np.ones((6, 500))
+    # Complete each required movement away from its key step.
+    trace["toe_xyz_m"][:4, 11, :, 1] += cfg["side"][:4, None] * .14
+    trace["tracking_error_m"][:4, 11] = .14
+    trace["base_y_m"][:4, 11] = cfg["side"][:4] * .075
+    trace["single_step_airborne"][4:, 12] = True
+    trace["base_z_m"][4:, 12] += .07
+    trace["recovered"][4:, 12] = False
+    return cfg, trace
+
+
+def test_deployment_keeps_strict_metrics_and_checks_each_ready_window():
+    cfg, trace = _drive_fixture()
+    trace["grip_drive_saturation"][0, -50] = 1 / 120
+    trace["grip_drive_overspeed"][1, -1] = 1 / 120
+    trace["grip_support_duty"][2, -4] = .70
+    trace["grip_base_speed_xy"][3, -33] = .21
+    trace["grip_base_speed_z"][4, -17] = -.16
+    trace["grip_drive_saturation"][5, -51] = .7
+    trace["grip_support_duty"][5, -50:] = .80
+    trace["grip_base_speed_xy"][5, -50:] = .20
+    trace["grip_base_speed_z"][5, -50:] = .15
+    trim_after_done(trace)
+    validate_trace(cfg, trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    assert all(r["strict_facing_pass"] for r in rows)
+    assert [r["ready_pass"] for r in rows] == [False] * 5 + [True]
+    summary = summarize_all(rows)
+    metrics = summary["overall"]
+    assert metrics["deployment"]["ready_pass"]["hits"] == 1
+    assert metrics["deployment"]["ready_without_limits"]["hits"] == 0
+    assert rows[5]["ready_pass"] and not rows[5]["ready_without_limits"]
+    assert metrics["metrics"]["strict_facing_pass"]["hits"] == 6
+    delays = {g["value"]: g for g in metrics["dr_bins"] if g["domain"] == "delay"}
+    assert delays[0, 1]["episodes"] == 2
+    assert delays[0, 1]["ready_pass"]["wilson95"] == wilson(1, 2)
+    assert delays[0, 1]["strict_facing_pass"]["wilson95"] == wilson(2, 2)
+    friction = {g["value"]: g["episodes"] for g in metrics["dr_bins"] if g["domain"] == "friction"}
+    assert friction == {"lt1": 1, "1_to_2.5": 2, "ge2.5": 3}
+    rendered = markdown(dict(config=dict(update=1, randomize=True, suppress_pulse=False, seed=41,
+                                         trials_per_side=1), **summary))
+    assert "末秒就绪" in rendered and "反馈 0 帧，动作 1 帧" in rendered
+    json.dumps(summary, allow_nan=False)
+
+
+def test_stress_uses_measured_preparation_until_landing_and_counts_early_failure():
+    cfg, trace = _drive_fixture()
+    trace["grip_drive_saturation"][0, [0, 34, 59, 60]] = .5
+    trace["grip_base_speed_z"][0, [34, 35, 59, 60]] = [-5., .9, -.65, -5.]
+    trace["grip_drive_overspeed"][1, :13] = 1
+    trace["terminated"][1, 12] = True
+    trace["failure"][1, 12] = 1
+    trace["grip_drive_saturation"][1, 13:] = 1
+    trace["rpy_rad"][2, -2, 2] = np.deg2rad(35.)
+    trim_after_done(trace)
+    validate_trace(cfg, trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    assert rows[0]["landing_peak_descent_m_s"] == .65
+    assert rows[0]["stress_saturation_fraction"] == 1.5 / 60
+    assert rows[1]["stress_controls"] == 13
+    assert rows[1]["stress_saturation_fraction"] == 0.
+    assert rows[1]["last_second_support_duty"] is None
+    assert rows[1]["landing_peak_descent_m_s"] is None
+    assert not rows[2]["ready_pass"] and rows[2]["strict_pass"]
+    summary = summarize_all(rows)["overall"]["deployment"]
+    assert summary["stress_overspeed_fraction"] == {"controls": 313, "mean": 13 / 313}
+    assert summary["last_second_support_duty"]["episodes"] == 5
+    assert summary["ready_pass"]["denominator"] == 6 and summary["ready_pass"]["hits"] == 4
+    assert recovery_stats([True] * 49 + [False] + [True] * 50, True)["first_stable_s"] == 2.
+
+
+def test_missing_drive_data_is_not_a_success():
+    cfg, trace = _drive_fixture()
+    del trace["grip_support_duty"]
+    trim_after_done(trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    assert all(row["strict_facing_pass"] and row["ready_pass"] is None for row in rows)
+    summary = summarize_all(rows)["overall"]
+    assert summary["deployment"]["ready_pass"] is None
+    assert all(group["ready_pass"] is None for group in summary["dr_bins"])
+    trace["grip_drive_overspeed"][0, 10] = 1.1
+    with TestCase().assertRaisesRegex(ValueError, "grip_drive_overspeed"):
+        validate_trace(cfg, trace)

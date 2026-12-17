@@ -40,6 +40,11 @@ class GripTests(unittest.TestCase):
             "grip_stance": self.o,
             "grip_facing": self.on,
             "grip_joint_return": self.o,
+            "grip_drive_saturation": self.z,
+            "grip_drive_overspeed": self.z,
+            "grip_support_duty": self.o,
+            "grip_base_speed_xy": self.z,
+            "grip_base_speed_z": self.z,
             "imitation": self.o,
             "smoothing": self.o,
             "tracking": self.o,
@@ -87,6 +92,117 @@ class GripTests(unittest.TestCase):
             torch.testing.assert_close(dense, self.o * expected)
             torch.testing.assert_close(terms["grip_hold_bonus"], self.o * tail * 0.36 / CONTROL_HZ)
         torch.testing.assert_close(landing, torch.tensor([1.2, 2.4, 3.9]))
+
+    def test_drive_cost_counts_only_executed_actions_and_is_bounded(self):
+        stress = dict(grip_drive_saturation=self.o, grip_drive_overspeed=self.o)
+        self.assertTrue(self.step(-GRIP.preparation_steps, **stress)[0].eq(0).all())
+        for age in range(1 - GRIP.preparation_steps, 1):
+            reward, _ = self.step(age, **stress)
+            torch.testing.assert_close(reward, -self.o * GRIP.drive_move_cost)
+        for age in range(1, ACTION_STEPS + 1):
+            reward, terms = self.step(age, **stress)
+            for key in ("grip_saturation_penalty", "grip_overspeed_penalty"):
+                expected = -0.5 * (GRIP.drive_move_cost + GRIP.drive_cost_fraction * BASE.active_step_gain)
+                torch.testing.assert_close(terms[key], expected * self.o)
+            self.assertTrue(reward.gt(0).all())
+
+        # One clip within a single 500 Hz window also receives a cost.
+        reward, terms = self.step(
+            ACTION_STEPS + 1,
+            grip_drive_saturation=torch.tensor([0., 1 / 120, 1.]),
+            grip_drive_overspeed=torch.tensor([1., 1 / 120, 0.]),
+        )
+        self.assertTrue(reward.gt(0).all())
+        self.assertEqual(terms["grip_saturation_penalty"].lt(0).tolist(), [False, True, True])
+        self.assertEqual(terms["grip_overspeed_penalty"].lt(0).tolist(), [True, True, False])
+
+        # Maximum cost paid independently of earned rewards, across all 10 s.
+        moving_steps = GRIP.preparation_steps + ACTION_STEPS
+        floor = moving_steps * GRIP.drive_move_cost + (EPISODE_STEPS - moving_steps) * GRIP.drive_recovery_cost
+        self.assertLess(floor, min(GRIP.fall_cost, GRIP.lost_track_cost, GRIP.self_contact_cost))
+        self.assertLess(GRIP.drive_cost_fraction + GRIP.support_cost_fraction
+                        + GRIP.speed_xy_cost_fraction + GRIP.speed_z_cost_fraction, 1)
+
+    def test_support_and_motion_costs_ramp_after_the_intercept(self):
+        moving = dict(
+            grip_support_duty=torch.tensor([1., 0.5, 0.]),
+            grip_base_speed_xy=torch.tensor([0., GRIP.ready_speed_xy_mps, 10.]),
+            grip_base_speed_z=torch.tensor([0., GRIP.ready_speed_z_mps, -GRIP.ready_speed_z_mps]),
+        )
+        for age in range(1 - GRIP.preparation_steps, ACTION_STEPS + 1):
+            _, terms = self.step(age, **moving)
+            for key in ("grip_support_penalty", "grip_speed_xy_penalty", "grip_speed_z_penalty"):
+                self.assertTrue(terms[key].eq(0).all())
+        for t in range(1, GRIP.landing_steps + 3):
+            _, terms = self.step(ACTION_STEPS + t, recovered=self.off, **moving)
+            budget = (terms["grip_stance_bonus"] + terms["grip_return_bonus"]
+                      + terms["grip_landing_bonus"] * GRIP.landing_settle_fraction * min(t/GRIP.landing_steps, 1.))
+            torch.testing.assert_close(
+                terms["grip_support_penalty"], -GRIP.support_cost_fraction * budget * torch.tensor([0., .5, 1.])
+            )
+            torch.testing.assert_close(
+                terms["grip_speed_xy_penalty"][:2], -GRIP.speed_xy_cost_fraction * budget[:2] * torch.tensor([0., .5])
+            )
+            torch.testing.assert_close(
+                terms["grip_speed_z_penalty"], -GRIP.speed_z_cost_fraction * budget * torch.tensor([0., .5, .5])
+            )
+
+    def test_intercept_then_ready_is_one_time_and_requires_both_hits(self):
+        for age in range(1, ACTION_STEPS + 1):
+            self.step(age, tracking_error_m=torch.tensor([0., .11, 0.]),
+                      pair_gap_error_m=torch.tensor([0., 0., .04]))
+        for i in range(1, 2 * CONTROL_HZ + 2):
+            _, terms = self.step(ACTION_STEPS + i, recovered=self.off if i == CONTROL_HZ + 1 else self.on)
+            expected = torch.tensor([GRIP.intercept_ready_bonus, 0., 0.]) if i == CONTROL_HZ else self.z
+            torch.testing.assert_close(terms["grip_intercept_ready_bonus"], expected)
+            if i == CONTROL_HZ:
+                self.assertTrue((terms["grip_ready_bonus"] > 0).all())
+
+    def test_ready_bonus_requires_continuous_quiet_support_and_resets_per_lane(self):
+        for age in range(1, ACTION_STEPS + 1):
+            self.step(age)
+        for t in range(1, CONTROL_HZ + 2):
+            _, terms = self.step(ACTION_STEPS + t)
+            expected = max(0, min(1, (t - 4) / 46))
+            torch.testing.assert_close(terms["grip_ready_bonus"], self.o * expected * GRIP.ready_gain)
+        self.r.reset(torch.tensor([False, True, False]))
+        _, terms = self.step(ACTION_STEPS + 52, grip_drive_saturation=torch.tensor([0., 0., 1 / 120]))
+        torch.testing.assert_close(terms["grip_ready_bonus"], torch.tensor([GRIP.ready_gain, 0., 0.]))
+        for t in range(1, 6):
+            _, terms = self.step(ACTION_STEPS + 52 + t)
+            self.assertEqual(terms["grip_ready_bonus"].gt(0).tolist(), [True, False, t == 5])
+
+    def test_ready_bonus_is_stricter_than_existing_acceptance(self):
+        for age in range(1, ACTION_STEPS + 1):
+            self.step(age)
+        for t in range(1, CONTROL_HZ + 1):
+            # All lanes meet legacy recovery and facing criteria at every
+            # sampled step but only one sustains readiness for all 50.
+            _, terms = self.step(
+                ACTION_STEPS + t, timeout=self.on if t == CONTROL_HZ else self.off,
+                grip_support_duty=torch.tensor([.8, .7, 1.]),
+                grip_base_speed_xy=torch.tensor([.20, 0., .21 if t < 20 else 0.]),
+                grip_base_speed_z=torch.tensor([-.15, 0., -.16 if 20 <= t < 40 else 0.]),
+                grip_drive_overspeed=torch.tensor([0., 0., 1 / 120 if t >= 40 else 0.]),
+            )
+            if t >= 5:
+                self.assertEqual(terms["grip_ready_bonus"].gt(0).tolist(), [True, False, False])
+        torch.testing.assert_close(terms["grip_tail_bonus"], self.o * GRIP.stable_tail_bonus)
+        torch.testing.assert_close(terms["grip_heading_bonus"], self.o * GRIP.heading_tail_bonus)
+        self.assertTrue(self.step(ACTION_STEPS + 1)[1]["grip_ready_bonus"].eq(0).all())
+
+    def test_new_terms_ignore_failures_and_invalid_samples(self):
+        for age in range(1, ACTION_STEPS + 6):
+            self.step(age)
+        reward, terms = self.step(
+            ACTION_STEPS + 6, grip_drive_saturation=torch.tensor([1., 1., float("nan")]),
+            grip_support_duty=self.z, grip_base_speed_xy=self.o, grip_base_speed_z=self.o,
+            failure=self.skill, invalid=torch.tensor([False, False, True]),
+        )
+        torch.testing.assert_close(reward, torch.tensor([-GRIP.fall_cost, -GRIP.self_contact_cost, 0.]))
+        for name in ("grip_saturation_penalty", "grip_support_penalty", "grip_speed_xy_penalty",
+                     "grip_speed_z_penalty", "grip_ready_bonus"):
+            torch.testing.assert_close(terms[name], self.z)
 
     def test_dense_recovery_distinguishes_other_joints_and_missing_support(self):
         # All three rows fail on the same joint. Row 1 also has eleven
@@ -231,6 +347,7 @@ class GripTests(unittest.TestCase):
         frame = start - GRIP.preparation_steps + torch.tensor([-1, 0, 1])
         task = PreparedGripEnv.__new__(PreparedGripEnv)
         task._start, task._frame = start, frame
+        task.skill_ids = self.skill
         with patch(
             "shoumen.sim.grip_task.T1GripGPUEnv.begin_control", side_effect=lambda a: a
         ):

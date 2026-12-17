@@ -30,6 +30,7 @@ from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, SKILL_NAMES
 from shoumen.learning.reward_profiles import FIFTY_HZ, clock_identity
 from shoumen.rsl_runner import _SharedRollout, _SkillView, _get_config, _policy_observations
 from shoumen.sim.gpu_task import INVALID_FIELD_NAMES
+from shoumen.sim import tracker_dr
 from shoumen.tasks.goalkeeper_direct.config.t1 import NEWTON_BATCH_TASK_ID
 from shoumen.timing import PHYSICS_STEPS_PER_CONTROL, WAIT_MAX_STEPS
 
@@ -85,6 +86,9 @@ def check(env, seed, updates, policy_seed):
 
     scorer = GripRewardV2(num_envs, "cpu")
     stages = torch.zeros((num_envs, 3), dtype=torch.long)
+    drive_fields = ("grip_drive_saturation", "grip_drive_overspeed", "grip_support_duty")
+    duty = torch.zeros((num_envs, len(drive_fields)))
+    lag = torch.zeros(4, dtype=torch.long)
     ends = torch.zeros(num_envs, dtype=torch.long)
     failures = torch.zeros((num_envs, 5), dtype=torch.long)
     for update in range(updates):
@@ -95,7 +99,12 @@ def check(env, seed, updates, policy_seed):
                     raise ValueError("Expected twelve bounded actions per T1")
                 ticks = env._sim_step_counter
                 before = env.body._tick.clone()
+                lag += torch.bincount(env.core._delay.long() * 2 + env.core._action_delay.long(), minlength=4)
                 batch, _, terminated, truncated, info = env.step(actions)
+                measurements = torch.stack([info[k] for k in drive_fields], 1)
+                if not ((measurements >= 0) & (measurements <= 1)).all():
+                    raise FloatingPointError("Invalid drive or contact evidence")
+                duty += measurements
                 obs = batch["policy"]
                 invalid = info["simulation_invalid"]
                 bad = invalid | ~obs.isfinite().all(dim=1)
@@ -137,6 +146,7 @@ def check(env, seed, updates, policy_seed):
             raise RuntimeError(f"{SKILL_NAMES[skill]} never entered the skill window")
         results[SKILL_NAMES[skill]] = dict(
             stages=dict(zip(("wait", "skill", "recover"), counts.tolist(), strict=True)),
+            mean_duty=dict(zip(drive_fields, (duty[rows].mean(0) / (updates * horizon)).tolist(), strict=True)),
             episodes_ended=int(ends[rows].sum()),
             failures=dict(zip(("fall", "self_contact", "tracking_error", "invalid"),
                               failures[rows, 1:].sum(dim=0).tolist(), strict=True)),
@@ -144,7 +154,8 @@ def check(env, seed, updates, policy_seed):
         )
     return dict(status="pass", device="cpu", seed=seed, policy_seed=policy_seed, **clock_identity(),
                 prior_sha256=prior.fingerprint, wheel_damping=env.body.versions["wheel_damping_nm_s_per_rad"],
-                randomize=env.cfg.randomize, environments=num_envs, horizon=horizon, ppo_updates=updates,
+                randomize=env.cfg.randomize, tracker_dr=env.cfg.tracker_dr, sensor_by_actuation_steps=lag.view(2,2).tolist(),
+                environments=num_envs, horizon=horizon, ppo_updates=updates,
                 observation_shape=list(obs.shape), action_shape=list(actions.shape), control_steps_per_env=updates * horizon,
                 transitions=num_envs * horizon * updates, invalid=0, skills=results)
 
@@ -156,6 +167,7 @@ def main():
     parser.add_argument("--policy-seed", type=int, default=40, help="Base seed plus skill ID initializes each policy")
     parser.add_argument("--updates", type=int, default=1, help="13 updates cover 520 control steps per lane")
     parser.add_argument("--pairs", type=int, default=1, help="Left/right pairs per skill (six environments per pair)")
+    tracker_dr.add_arguments(parser)
     options = parser.parse_args()
     if options.pairs < 1:
         parser.error("--pairs must be positive")
@@ -170,6 +182,7 @@ def main():
 
     cfg = parse_env_cfg(NEWTON_BATCH_TASK_ID, device="cpu", num_envs=num_envs, use_fabric=False)
     cfg.skills, cfg.seed, cfg.randomize = SKILLS, options.seed, True
+    cfg.tracker_dr = tracker_dr.request(options.dr_preset or "deploy", options.dr_disable)
     cfg.imitation_mode, cfg.reward_profile = KEEPER_V1, FIFTY_HZ
     with TemporaryDirectory(prefix="shoumen-usd-") as cache:
         # Conversion validation can write metadata. Keep the supplied cache intact.

@@ -76,6 +76,66 @@ def source_snapshot(root, out, resume):
     return dict(git=commit, archive=archive.name, sha256=_hash(archive))
 
 
+def _deployment_lines(report, labels):
+    """Keep simulation proxies distinct from the unchanged acceptance criteria."""
+    from shoumen.learning.grip_v2 import GRIP
+
+    overall = report["overall"]
+    if "deployment" not in overall:
+        return []
+
+    def fmt(value, spec):
+        return format(value, spec) if value is not None else "—"
+
+    def rate(metric):
+        return (f"{metric['rate']:.1%} ({metric['hits']}/{metric['denominator']})"
+                if metric is not None else "—")
+
+    lines = [
+        "", "## 低层部署诊断（仿真）", "",
+        "| 方向 | 同时达标且朝向合格 | 末秒就绪¹ | 就绪且全程未达限 | 首次站稳一秒 s | 力矩饱和 | 速度达限 | 下落峰速 m/s | 末秒四足支撑 | 末秒水平速 m/s |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in [*report["table"], overall]:
+        d = row["deployment"]
+        first = d["first_stable_s"]
+        name = labels[row["side"]] + labels[row["skill"]] if "side" in row else "全部"
+        values = [name, rate(row["metrics"].get("strict_facing_pass")), rate(d["ready_pass"]),
+                  rate(d["ready_without_limits"]), f"{first['median']:.2f} ({first['episodes']})" if first["episodes"] else "—",
+                  fmt(d["stress_saturation_fraction"]["mean"], ".2%"),
+                  fmt(d["stress_overspeed_fraction"]["mean"], ".2%"),
+                  fmt(d["landing_peak_descent_m_s"]["median"], ".2f"),
+                  fmt(d["last_second_support_duty"]["median"], ".1%"),
+                  fmt(d["last_second_base_speed_xy_m_s"]["median"], ".3f")]
+        lines.append("| " + " | ".join(values) + " |")
+    lines += [
+        "", "¹ 朝向要求末秒每帧相对初始航向偏差不超过 30°。末秒就绪在此基础上要求每个控制周期内"
+        f"四足同时承重占比 ≥ {GRIP.ready_support_duty:.0%}，机身水平、竖直速率分别 ≤ "
+        f"{GRIP.ready_speed_xy_mps:g}、{GRIP.ready_speed_z_mps:g} m/s，且腿部力矩和速度均未达限。"
+        "全程未达限还要求从首个控制窗起，12 个腿关节每个物理步都未触及 URDF 力矩或速度上限。提前失败仍计入分母。以上诊断不改变原评分，不能推算真机成功率。", "",
+        "从准备开始到动作后 0.5 秒，统计各腿关节在实测物理步中力矩、速度达到模型上限的占比。"
+        "下落峰速取动作后 0.5 秒内的控制帧。首次站稳时间从动作结束算到首次连续一秒站稳，括号为达成回合数。"
+        "速度、时间和末秒支撑取有数据回合的中位数。末秒只统计正常到时回合，缺测用 —。", "",
+    ]
+    groups = overall["dr_bins"]
+    if len(groups) > 1:
+        lines += ["| 分组 | 回合 | 同时达标且朝向合格 | Wilson 95% 区间 | 末秒就绪 |",
+                  "|---|---:|---:|---:|---:|"]
+        for group in groups:
+            value, score = group["value"], group["strict_facing_pass"]
+            if group["domain"] == "delay":
+                sensor, action = value
+                name = f"反馈 {sensor} 帧，动作 {action if action is not None else '—'} 帧"
+            else:
+                name = {"lt1": "μ < 1", "1_to_2.5": "1 ≤ μ < 2.5", "ge2.5": "μ ≥ 2.5"}[value]
+            percent = f"{score['rate']:.1%}" if score else "—"
+            interval = "–".join(f"{v:.1%}" for v in score["wilson95"]) if score else "—"
+            lines.append(f"| {name} | {group['episodes']} | {percent} | {interval} | {rate(group['ready_pass'])} |")
+        lines += ["", "延迟和摩擦分别分组，同一回合可出现在两类分组中。μ 为材料参数，分组差异不代表因果效应。"
+                  "分技能和方向的区间见 [汇总](report.json)。", ""]
+    return lines
+
+
 def markdown(report):
     group = report["overall"]
     config = report["config"]
@@ -107,6 +167,7 @@ def markdown(report):
             "key_hit", "all_steps_hit", "pair_hit", "recovered_at_episode_end",
             "stable_last_second", "episode_pass", "strict_pass"))
         lines.append("| " + " | ".join(values) + " |")
+    lines += _deployment_lines(report, labels)
     lines += ["", "## 恢复失败排查", "",
               "| 技能 | 方向 | 摔倒 | 自碰 | 超差 | 无效 | 到时未恢复 | 仅关节超差 | 曾确认 | 曾确认后失稳 |",
               "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]

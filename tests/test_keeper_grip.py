@@ -63,12 +63,12 @@ def test_keeper_changes_only_dive_height_without_loading_video(poses, monkeypatc
     torch.testing.assert_close(env._points[dive, :, :2], old._points[dive, :, :2])
     torch.testing.assert_close(env._points[dive][:, [0, -1]], old._points[dive][:, [0, -1]])
     assert not torch.equal(env._points[dive, 1:-1, 2], old._points[dive, 1:-1, 2])
+    env._frame, old._frame = env._start.clone(), old._start.clone()
     env._gap_command[:] = torch.tensor([GAP_MIN_M, GAP_MAX_M] * 2)
     obs = env._observation()
     assert obs.shape == (4, 438)
     torch.testing.assert_close(obs[:, -2], env._gap_command)
     actions = torch.linspace(-1, 1, 48).reshape(4, 12)
-    env._frame, old._frame = env._start.clone(), old._start.clone()
     torch.testing.assert_close(env.begin_control(actions).target, old.begin_control(actions).target)
 
 

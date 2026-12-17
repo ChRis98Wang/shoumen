@@ -54,3 +54,31 @@ if action is not None:
 ## 50-recovery 的低层接口
 
 机载包只输出高层请求。下游低层只读取已提交的指令与本体测量。提交后的 10 个准备步立即传入完整曲线和负相位，再执行 25 个动作步。恢复开始后前 25 步保持全幅，随后 50 步逐渐收至 10%。缩放只作用于相对站姿的偏移，回填的关节目标为缩放、限位后且低通前的值。详细时序和公式见 [Keeper 控制约定](KEEPER.md)。高层相位仍在 0 到 1 之间。更换低层后，应重新训练并评估配套 Planner。
+
+### 三技能导出与离线回放
+
+在装有仿真环境的工作站执行以下命令。使用同一份 50 Hz 先验、T1-V2 资产和当前分支训练的三技能快照。导出检查关节顺序、限位、权重指纹和 Actor 数值，文件只包含三个 CPU Actor 的参数和接口信息。输出路径必须为新文件。
+
+```bash
+CKPT=runs/50-recovery-dr/milestones/update_0003750
+python scripts/export_keeper.py --checkpoint-dir "$CKPT" --output keeper-3750.pt
+python scripts/check_keeper_replay.py --checkpoint-dir "$CKPT" --exported keeper-3750.pt
+```
+
+第二条脚本使用 CPU Newton 和本地已转换的 USD 缓存，逐窗核对收到的 438 维观测、限位后目标、滤波后目标和模拟传输延迟后的目标。无参数时只用随机 Actor 检查接口。每条环境在首次终止后停止对照，需同时查看窗口数与失败代码。提前失败不能算作运动成功。
+
+在离线记录机上使用本版本的 `src`、PyTorch 和 NumPy 即可，加载不需要动作先验或 Isaac Lab。配套高层推理包也包含回放模块，低层权重需独立导出。与 Planner 联用时核对其 `identity["low_level_sha256"]`。
+
+```python
+from shoumen.keeper_export import load_replay
+
+shadow = load_replay("keeper-3750.pt", low_level_sha256=planner_identity["low_level_sha256"])
+shadow.reset(t0, q=q0, rpy=rpy0)
+for stamp, q, rpy, request in recorded_windows:
+    result = shadow.control(stamp, q=q, rpy=rpy, request=request)
+    log(stamp, result.target, result.filtered)
+```
+
+独立回放可省略 `low_level_sha256` 参数。首个窗在复位后 20 ms，后续每 20 ms 输入一次收到的编码器和 IMU 横滚、俯仰、航向，单位为弧度。用复位时测得的航向作零点，双前足间距由同窗编码器正运动学计算。请求为当前已提交的 14 维输出或 None，首次非零技能锁定，曲线输入为相对 P0 的偏移。掉帧或无效读数会中断回放，需重新初始化。不得把仿真正运动学真值、接触或球真值作为补帧数据。
+
+该接口只记录关节目标。50 Hz 输出不含电机端的 PD 控制。仿真每 2 ms 重新计算一次腿部力矩。若实际内环为 200 Hz，应先按实测周期、传输延迟、限幅和增益重做仿真与回放。先核对关节符号、零位、时间戳、饱和和丢帧，再进行独立的硬件验证。

@@ -93,6 +93,7 @@ class T1Body:
         effort = [float(limit["effort"]) for limit in limits]
         assert [builder.joint_effort_limit[idx] for idx in self.leg_qd] == effort
         self.leg_effort_limits = np.asarray(effort)
+        self.leg_velocity_limits = np.asarray([float(limit["velocity"]) for limit in limits])
         self.lower_limits = np.asarray([float(limit["lower"]) for limit in limits])
         self.upper_limits = np.asarray([float(limit["upper"]) for limit in limits])
         assert np.all(self.lower_limits <= STANDING) and np.all(STANDING <= self.upper_limits)

@@ -19,6 +19,9 @@ INERTIAL_SCALE = (0.90, 1.10)
 COM_BOUND_M = 0.003
 GAIN_SCALE = (0.80, 1.20)  # Independent multipliers for each leg joint's Kp and Kd.
 SENSOR_STD_RAD = 0.005
+# Uncalibrated stress envelopes for the deploy preset, fixed per episode.
+ENCODER_BIAS_RAD = 0.005
+TILT_BIAS_RAD = 0.010
 SENSOR_DELAY_MAX_FRAMES = 1
 PULSE_DURATION_S = 0.050
 

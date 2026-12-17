@@ -142,6 +142,8 @@ class T1NewtonBody:
         self.lower_limits = self._float([float(limit.get("lower")) for limit in limits])
         self.upper_limits = self._float([float(limit.get("upper")) for limit in limits])
         self._max_effort = self._float([float(limit.get("effort")) for limit in limits])
+        self._max_velocity = self._float([float(limit.get("velocity")) for limit in limits])
+        self.drive_window = None
         self._toe_centers = self._float([
             [float(value) for value in links[name].find("collision/origin").get("xyz").split()]
             for name in FOOT_LINKS[:2]
@@ -361,8 +363,11 @@ class T1NewtonBody:
         joint_pos, joint_vel = self._joint_values()
         q_cmd = target.clamp(self.lower_limits, self.upper_limits)
         delta = q_cmd - joint_pos[:, self._backend_legs]
+        dq = joint_vel[:, self._backend_legs]
         raw_torque = (HIP_KNEE_KP * self._gain[:, 0] * delta
-                      - HIP_KNEE_KD * self._gain[:, 1] * joint_vel[:, self._backend_legs])
+                      - HIP_KNEE_KD * self._gain[:, 1] * dq)
+        if getattr(self, "drive_window", None) is not None:
+            self.drive_window.command(raw_torque, dq)
         torque = raw_torque.clamp(-self._max_effort, self._max_effort)
         self.robot.actuators.target_command.set_effort_index(value=torque, joint_ids=self._leg_ids)
         if diagnostics is not None:

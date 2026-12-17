@@ -44,6 +44,8 @@ def arguments():
                         "for the first N trials per skill and side")
     parser.add_argument("--resume", action="store_true", help="Verify and continue the unfinished batches in --out-dir")
     args = parser.parse_args()
+    if not (args.nominal or args.no_pulse or args.resume or args.dr_preset or args.dr_disable):
+        args.dr_preset = "deploy"
     try:
         args.tracker_dr = tracker_dr.request(args.dr_preset, args.dr_disable, nominal=args.nominal,
                                              evaluation=True, no_pulse=args.no_pulse)

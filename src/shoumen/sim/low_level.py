@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from shoumen.learning.observations import skill_observation
+from shoumen.low_level_replay import FILTER_HZ
 from shoumen.learning.imitation import KEEPER_V1, LEGACY, VIDEO_ACTION_SCALE_RAD, VIDEO_V1, validate_imitation_mode
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND, bezier, decode_curve, reference
 from shoumen.sim.randomization import DynamicsRandomization, GAIN_SCALE
@@ -22,7 +23,6 @@ from shoumen.timing import (
 
 # These settings are specific to T1. The paper does not give these values.
 ACTION_SCALE = np.tile((0.42, 0.80, 1.35), 4)
-FILTER_HZ = 4.0
 MAX_TRACKING_ERROR_M = {1: 0.45, 2: 0.65, 3: 0.75}
 QUALITY_FIRST_STEP = math.ceil(0.40 * ACTIVE_STEPS)
 QUALITY_LAST_STEP = math.floor(0.70 * ACTIVE_STEPS)

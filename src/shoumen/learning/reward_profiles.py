@@ -83,7 +83,8 @@ def reward_identity(profile, migration=None):
             if migration is not None:
                 raise ValueError("50hz starts from scratch without a parent migration")
             paths.extend([learning / "grip_v2.py", sim / "grip_v2.py", learning.parent / "timing.py",
-                          learning / "symmetry.py"])
+                          learning / "symmetry.py", sim / "drive_window.py",
+                          learning.parent / "tasks/goalkeeper_direct/config/t1/native_train_env.py"])
         for path in paths:
             digest.update(bytes.fromhex(reward_file_digest(path)))
         metadata = {"reward_profile": profile, "reward_profile_sha256": digest.hexdigest()}

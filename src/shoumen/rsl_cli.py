@@ -17,7 +17,7 @@ from shoumen.tasks.goalkeeper_direct.config.t1 import NEWTON_BATCH_TASK_ID, NEWT
 from shoumen.train import TRAINABLE_SKILLS
 
 
-DEFAULT_RUN = Path("runs/50-recovery")
+DEFAULT_RUN = Path("runs/50-recovery-dr")
 
 
 def main(argv=None, *, native_kit=False):
@@ -113,6 +113,10 @@ def main(argv=None, *, native_kit=False):
         if (imitation_mode_from(options) != KEEPER_V1 or reward_profile_from(options) != FIFTY_HZ
                 or options.get("physics") != physics or options.get("trainer") != "rsl_rl"):
             parser.error("Use a separate --output for a new 50hz Keeper run.")
+    elif custom is None and args["resume_from"] is None and not args["nominal"]:
+        # An existing run resumes with its saved spec, even if it was an ablation.
+        args["tracker_dr"] = tracker_dr.request("deploy")
+        args["nominal"] = False
     from shoumen.rsl_runner import train_rsl_gpu
     from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task
 

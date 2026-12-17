@@ -86,6 +86,9 @@ def _controller_identity():
     controller_digest.update((sim.parent / "assets/t1_body.py").read_bytes())
     for filename in ("gpu_task.py", "low_level.py", "newton_feedback.py", "grip_task.py", "grip_v2.py"):
         controller_digest.update((sim / filename).read_bytes())
+    for filename in ("low_level_replay.py", "learning/observations.py", "assets/t1_joints.py",
+                     "perception/relative_memory.py", "sim/randomization.py", "sim/tracker_dr.py"):
+        controller_digest.update((sim.parent / filename).read_bytes())
     return {
         "imitation_reward_sha256": reward_digest,
         "imitation_controller_sha256": controller_digest.hexdigest(),

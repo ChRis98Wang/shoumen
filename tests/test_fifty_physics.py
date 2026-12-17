@@ -108,3 +108,25 @@ def test_pd_recomputes_effort_and_records_clamps_at_each_substep():
     for command, limited, saturated in recorded:
         assert command[0, 0] == 1.
         assert limited.sum() == saturated.sum() == 1 and limited[0, 0] and saturated[0, 0]
+
+
+def test_drive_evidence_catches_a_single_early_tick_and_requires_a_full_window():
+    from shoumen.sim.drive_window import DriveWindow
+    evidence = DriveWindow(torch.full((12,), 32.), torch.full((12,), 17.8), 2, 10)
+    for i in range(10):
+        torque, speed = torch.zeros(2, 12), torch.zeros(2, 12)
+        loaded = torch.ones(2, 4, dtype=torch.bool)
+        if i == 0:
+            torque[0, 1] = -40
+            speed[1, 2] = -19
+        if i < 2:
+            loaded[1, 0] = False
+        evidence.command(torque, speed)
+        if i == 9:
+            with pytest.raises(RuntimeError, match="Incomplete"):
+                evidence.fractions()
+        evidence.contact(loaded)
+    saturation, overspeed, duty = evidence.fractions()
+    torch.testing.assert_close(saturation, torch.tensor([1/120, 0.]))
+    torch.testing.assert_close(overspeed, torch.tensor([0., 1/120]))
+    torch.testing.assert_close(duty, torch.tensor([1., .8]))

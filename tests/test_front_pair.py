@@ -11,6 +11,7 @@ from shoumen.learning.front_pair import (
 )
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND
 from shoumen.learning.imitation import VIDEO_V1
+from shoumen.perception.relative_memory import front_toes
 from shoumen.sim.gpu_physics import T1GPUFeedback, T1GPUStep
 from shoumen.sim.grip_task import T1GripGPUEnv
 from test_gpu_task import _TestPhysics
@@ -80,7 +81,11 @@ class FrontPairTests(unittest.TestCase):
         feet = physics.feet + physics.toe_shift
         expected_gap = torch.linalg.vector_norm(feet[:, 0] - feet[:, 1], dim=1)
         torch.testing.assert_close(info["toe_xyz_m"], feet)
-        torch.testing.assert_close(info["final_observation"][:, -1], expected_gap)
+        torch.testing.assert_close(info["pair_gap_actual_m"], expected_gap)
+        toes = front_toes(physics.last_feedback.q)
+        estimated_gap = (toes[:, 0] - toes[:, 1]).norm(dim=-1)
+        torch.testing.assert_close(info["final_observation"][:, -1], estimated_gap)
+        self.assertFalse(torch.allclose(expected_gap, estimated_gap))
         self.assertEqual(terminated.tolist(), [False, True, False, False])
         self.assertNotEqual(initial[1, -2].item(), successor[1, -2].item())
         torch.testing.assert_close(initial[::2, -2], successor[::2, -2])

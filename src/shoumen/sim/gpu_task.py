@@ -18,7 +18,7 @@ from shoumen.sim.low_level import (
     FILTER_HZ, MAX_TRACKING_ERROR_M,
     QUALITY_FIRST_STEP, QUALITY_LAST_STEP, QUALITY_STEPS, action_scale, reference_table,
 )
-from shoumen.sim.randomization import SENSOR_DELAY_MAX_FRAMES, SENSOR_STD_RAD
+from shoumen.sim.randomization import ENCODER_BIAS_RAD, TILT_BIAS_RAD, SENSOR_DELAY_MAX_FRAMES, SENSOR_STD_RAD
 from shoumen.timing import (
     ACTIVE_STEPS, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, WAIT_MIN_STEPS, WAIT_MAX_STEPS,
 )
@@ -70,6 +70,7 @@ class T1GPUEnv:
         self.imitation_mode = validate_imitation_mode(imitation_mode)
         self._reward_cfg = ControlRewardConfig(imitation_mode=imitation_mode)
         self._rng = torch.Generator(device=self.device)
+        self._transport_rng = torch.Generator(device=self.device)
         self._seed(seed)
         self._set_skills(skills)
         if physics is None:
@@ -79,6 +80,9 @@ class T1GPUEnv:
         enabled = getattr(physics, "dr", {"enabled": ("noise", "delay")})["enabled"]
         self._sensor_std = SENSOR_STD_RAD if "noise" in enabled else 0.
         self._delay_enabled = "delay" in enabled
+        self._action_delay_enabled = randomize and "action_delay" in enabled
+        self._bias_enabled = randomize and "bias" in enabled
+        self._bias_scale = self._float_tensor([ENCODER_BIAS_RAD] * 12 + [TILT_BIAS_RAD] * 2 + [0.0])
         self._initial = self.physics.initial
         self._stance = self.physics.stance
         self._initial_feet = self._local(self._initial.toe_positions)
@@ -115,6 +119,8 @@ class T1GPUEnv:
 
     def _seed(self, seed):
         self._rng.manual_seed(seed ^ 0x6A09E667)
+        # Independent stream keeps commands, material samples and old noise paired.
+        self._transport_rng.manual_seed(seed ^ 0x3F84D5B5)
 
     def _set_skills(self, skills):
         skills = (skills,) if isinstance(skills, int) else tuple(skills)
@@ -149,6 +155,8 @@ class T1GPUEnv:
         if self.randomize:
             noise = torch.randn(sample.shape, device=self.device, dtype=sample.dtype, generator=self._rng)
             sample += self._sensor_std * noise
+            if self._bias_enabled:
+                sample += self._sensor_bias
         return sample
 
     def _reset_episodes(self, mask, side=None):
@@ -163,6 +171,14 @@ class T1GPUEnv:
                               generator=self._rng).bool() if self.randomize else torch.zeros_like(mask)
         if not self._delay_enabled:
             delay.zero_()
+        if self._bias_enabled or self._action_delay_enabled:
+            # Consume both draws even for single-factor deployment ablations.
+            lag = torch.randint(2, mask.shape, device=self.device, generator=self._transport_rng).bool()
+            bias = torch.rand(self._sensor_bias.shape, device=self.device, generator=self._transport_rng)
+            if self._action_delay_enabled:
+                self._action_delay = torch.where(mask, lag, self._action_delay)
+            if self._bias_enabled:
+                self._sensor_bias = torch.where(mask[:, None], (2 * bias - 1) * self._bias_scale, self._sensor_bias)
         sample = self._noisy_feedback(self._initial)
         self._frame = torch.where(mask, 0, self._frame)
         self._start = torch.where(mask, start, self._start)
@@ -199,6 +215,8 @@ class T1GPUEnv:
         self._side = torch.zeros_like(self._frame)
         self._points = self._stance.new_zeros((self.num_envs, 5, 3))
         self._delay = torch.zeros_like(self._all_envs)
+        self._action_delay = torch.zeros_like(self._all_envs)
+        self._sensor_bias = self._stance.new_zeros((self.num_envs, 15))
         self._previous_sample = self._stance.new_zeros((self.num_envs, 15))
         self._filtered = torch.zeros_like(self._initial.q)
         self._omega = torch.zeros_like(self._initial.base_velocity[:, 3:])
@@ -238,8 +256,28 @@ class T1GPUEnv:
         target = self._raw_target.clamp(self.physics.lower_limits, self.physics.upper_limits)
         substeps = PHYSICS_STEPS_PER_CONTROL
         dt = substeps / PHYSICS_HZ
-        self._filtered.lerp_(target, -math.expm1(-math.tau * FILTER_HZ * dt))
-        return ControlWindow(target, self._filtered, substeps)
+        # Transport holds the last *filtered* command for delayed lanes.
+        # Observations always contain issued targets, never the hidden lag bit.
+        previous = self._filtered if self._action_delay_enabled else None
+        self._filtered = self._filtered.lerp(target, -math.expm1(-math.tau * FILTER_HZ * dt))
+        applied = (torch.where(self._action_delay[:, None], previous, self._filtered)
+                   if previous is not None else self._filtered)
+        return ControlWindow(target, applied, substeps)
+
+    def _deployment_signals(self, window):
+        """Pre-reset training evidence. Native and scalar Newton instrument every PD tick."""
+        stats = getattr(self.physics, "drive_window", None)
+        velocity = window.feedback.base_velocity[:, :3]
+        if stats is None:
+            # Planner never scores the low-level reward. Lightweight kinematics
+            # tests likewise have only terminal contacts and no actuator data.
+            saturation = overspeed = torch.zeros_like(velocity[:, 0])
+            duty = window.loaded.all(1).float()
+        else:
+            saturation, overspeed, duty = stats.fractions()
+        return dict(grip_drive_saturation=saturation, grip_drive_overspeed=overspeed,
+                    grip_support_duty=duty, grip_base_speed_xy=velocity[:, :2].norm(dim=1),
+                    grip_base_speed_z=velocity[:, 2].clone())
 
     @torch.no_grad()
     def finish_control(self, control, window):

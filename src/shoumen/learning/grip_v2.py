@@ -10,12 +10,13 @@ from shoumen.learning.bezier_reward import (
     ACTION_STEPS,
     ACTIVE,
     RECOVER,
+    WAIT,
     BezierReward,
     BezierRewardConfig,
     bezier_distance_score,
 )
 from shoumen.learning.front_pair import ALIGNMENT_TOLERANCE_M, GAP_TOLERANCE_M
-from shoumen.learning.motion import DIVE, JUMP, SIDESTEP
+from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND
 from shoumen.timing import CONTROL_HZ, PREPARATION_STEPS
 
 
@@ -37,6 +38,20 @@ class GripSettings:
     steady_gain: float = 1.2 / CONTROL_HZ
     late_steady_gain: float = 0.42 / CONTROL_HZ
     late_hold_gain: float = 0.36 / CONTROL_HZ
+    # Provisional shaping scales for simulation, independent of the
+    # acceptance thresholds and the actuator limits supplied by the model.
+    ready_gain: float = 0.36 / CONTROL_HZ
+    intercept_ready_bonus: float = 0.75
+    ready_support_duty: float = 0.80
+    ready_speed_xy_mps: float = 0.20
+    ready_speed_z_mps: float = 0.15
+    landing_settle_fraction: float = 0.40
+    support_cost_fraction: float = 0.25
+    speed_xy_cost_fraction: float = 0.15
+    speed_z_cost_fraction: float = 0.10
+    drive_move_cost: float = 0.60 / CONTROL_HZ
+    drive_recovery_cost: float = 0.04 / CONTROL_HZ
+    drive_cost_fraction: float = 0.15
     joint_scale_rad: float = 0.25
     height_scale_m: float = 0.055
     tilt_scale_rad: float = radians(12)
@@ -143,13 +158,19 @@ class GripRewardV2(BezierReward):
     def __init__(self, num_envs, device):
         super().__init__(num_envs, device, BASE)
         self._facing_streak = torch.zeros_like(self._action_windows)
+        self._ready_streak = torch.zeros_like(self._action_windows)
+        self._hit_pending = torch.zeros_like(self._action_valid)
 
     def reset(self, mask=None):
         super().reset(mask)
         if mask is None:
             self._facing_streak.zero_()
+            self._ready_streak.zero_()
+            self._hit_pending.zero_()
         else:
             self._facing_streak.masked_fill_(mask, 0)
+            self._ready_streak.masked_fill_(mask, 0)
+            self._hit_pending.masked_fill_(mask, False)
 
     @torch.no_grad()
     def score(self, info, skill, terminated, truncated, invalid):
@@ -199,6 +220,50 @@ class GripRewardV2(BezierReward):
         stand_held = truncated & stable & (self._recovery_streak >= cfg.stable_tail_steps - 1)
         self._facing_streak.add_(1).masked_fill_(~(stable & info["grip_facing"]), 0)
         facing_held = truncated & (self._facing_streak >= cfg.stable_tail_steps)
+
+        # Reward-only measurements taken before automatic reset. The final
+        # physics tick alone can miss a motor clip or intermittent support.
+        saturation = info["grip_drive_saturation"].clamp(0, 1)
+        overspeed = info["grip_drive_overspeed"].clamp(0, 1)
+        duty = info["grip_support_duty"].clamp(0, 1)
+        speed_xy = info["grip_base_speed_xy"]
+        speed_z = info["grip_base_speed_z"].abs()
+        ready = (
+            stable & info["grip_facing"] & (duty >= cfg.ready_support_duty)
+            & (speed_xy <= cfg.ready_speed_xy_mps) & (speed_z <= cfg.ready_speed_z_mps)
+            & (saturation == 0) & (overspeed == 0)
+        )
+        # A broken streak immediately loses credit. Holding the full second
+        # keeps the maximum rate, so restarting cannot farm a one-off bonus.
+        self._ready_streak.add_(1).masked_fill_(~ready, 0)
+        # Credit the first full second of quiet stance after a combined hit.
+        # A miss still earns all ordinary recovery shaping. Never pay twice
+        # for oscillating between support and loss of balance.
+        self._hit_pending.logical_or_(at_key & pair_ok)
+        intercept_ready = self._hit_pending & (self._ready_streak >= cfg.stable_tail_steps)
+        self._hit_pending.masked_fill_(intercept_ready, False)
+        ready_progress = (
+            (self._ready_streak - BASE.stable_recovery_steps + 1)
+            / (cfg.stable_tail_steps - BASE.stable_recovery_steps + 1)
+        ).clamp(0, 1)
+
+        # Preserve the entire intercept. During landing, introduce the cost
+        # of missing contacts and moving the base gradually over half a second.
+        landing = gain * info["grip_landing"] * early
+        stance_bonus = dense * 0.20 * stance
+        return_bonus = dense * joints * (0.20 + 0.60 * stance)
+        posture = stance_bonus + return_bonus
+        settle = posture + cfg.landing_settle_fraction * ramp * landing
+
+        # age counts *finished* controls. The ten preparation samples run
+        # from -9 to 0. Discount only a fraction of earned movement credit
+        # plus a small floor (< 0.8 over the entire 10 s episode), keeping
+        # a failed termination more expensive than avoiding all floor costs.
+        preparing = live & (stage == WAIT) & (skill != STAND) & (age > -cfg.preparation_steps) & (age <= 0)
+        drive_budget = (
+            cfg.drive_move_cost * (preparing | active) + cfg.drive_recovery_cost * recovery
+            + cfg.drive_cost_fraction * (BASE.active_step_gain * distance * active + landing + posture)
+        )
         # Physical failure IDs are the native fall, self-contact, tracking
         # error. A numeric fault is rejected and never receives a penalty.
         failure = info["failure"]
@@ -214,12 +279,25 @@ class GripRewardV2(BezierReward):
             * distance
             * info["grip_air"]
             * descending,
-            "grip_landing_bonus": gain * info["grip_landing"] * early,
+            "grip_landing_bonus": landing,
             # 20% each for body and joints, 60% for their joint quality.
             # Neither a balanced crouch nor an unsupported nominal pose
             # can earn the full dense rate.
-            "grip_stance_bonus": dense * 0.20 * stance,
-            "grip_return_bonus": dense * joints * (0.20 + 0.60 * stance),
+            "grip_stance_bonus": stance_bonus,
+            "grip_return_bonus": return_bonus,
+            "grip_support_penalty": -cfg.support_cost_fraction * settle * (1 - duty),
+            "grip_speed_xy_penalty": -cfg.speed_xy_cost_fraction * settle * (
+                1 - _near(speed_xy, cfg.ready_speed_xy_mps)
+            ),
+            "grip_speed_z_penalty": -cfg.speed_z_cost_fraction * settle * (
+                1 - _near(speed_z, cfg.ready_speed_z_mps)
+            ),
+            # A single overloaded axis must still matter after averaging
+            # over twelve leg joints and ten physics ticks.
+            "grip_saturation_penalty": -0.5 * drive_budget * saturation.sqrt(),
+            "grip_overspeed_penalty": -0.5 * drive_budget * overspeed.sqrt(),
+            "grip_ready_bonus": cfg.ready_gain * ready_progress,
+            "grip_intercept_ready_bonus": cfg.intercept_ready_bonus * intercept_ready,
             "grip_hold_bonus": cfg.late_hold_gain * hold * tail,
             "grip_tail_bonus": cfg.stable_tail_bonus * stand_held,
             "grip_heading_bonus": cfg.heading_tail_bonus * facing_held,

@@ -4,6 +4,7 @@ import torch
 
 from shoumen.learning.bezier_reward import BezierReward
 from shoumen.learning.grip_v2 import GripRewardV2, score_window
+from shoumen.sim.drive_window import DriveWindow
 from shoumen.sim.gpu_physics import T1GPUFeedback, T1GPUStep
 from shoumen.sim.keeper_grip import grip_controller_mode, make_grip_env
 from shoumen.sim.low_level import LowLevelEnv, _ControlWindow
@@ -36,10 +37,16 @@ class _ScalarPhysics:
         world = self.world
         world.filtered = target[0].numpy().astype(float)
         window = _ControlWindow(world.filtered, "physics", world.rest_points, 0.0, substeps)
+        robot = world.robot
+        self.drive_window = DriveWindow(torch.as_tensor(robot.leg_effort_limits),
+                                        torch.as_tensor(robot.leg_velocity_limits), 1, substeps)
         for _ in range(substeps):
             world.apply_control(window)
+            dq = world.manager.get_state_0().joint_qd.numpy()[robot.leg_qd]
+            self.drive_window.command(torch.from_numpy(window.torque[None]), torch.from_numpy(dq[None]))
             world.sim.step(render=False)
             world.observe_physics_tick(window)
+            self.drive_window.contact(_batch(window.loaded, dtype=torch.bool))
         feedback = self._feedback(world.robot.feedback(world.manager))
         return T1GPUStep(feedback, _batch(window.torque), _batch(window.loaded, dtype=torch.bool),
                          torch.tensor([window.collision]), torch.tensor([window.airborne]))

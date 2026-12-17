@@ -19,7 +19,7 @@ from shoumen.perception.relative_track import proprioception
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MILESTONE = ROOT / "runs/50-recovery"
+DEFAULT_MILESTONE = ROOT / "runs/50-recovery-dr"
 SEED = 1044
 
 
@@ -75,12 +75,14 @@ def check_control(task):
     steps = duration // CONTROLS_PER_STEP
     dive_inputs = []
     measured_gaps = []
+    encoder_gaps = []
     exposure_times = []
     visible_slots = []
 
     def record_dive_input(_module, inputs):
         batch, = inputs
         if batch.shape == (2, GAP_OBS_DIM):
+            encoder_gaps.append(proprioception(core._sensors)[2])
             feet = env.front_foot_positions
             measured_gaps.append(torch.linalg.vector_norm(feet[:, 0] - feet[:, 1], dim=1))
             dive_inputs.append(batch.detach().clone())
@@ -119,18 +121,18 @@ def check_control(task):
         measured_active_gap = torch.stack(measured_gaps)[CATCH.preparation_steps:]
         assert low_input.shape == (ACTIVE_STEPS, 2, GAP_OBS_DIM)
         torch.testing.assert_close(all_inputs[:, :, -2], expected_gap.expand(duration, -1))
-        torch.testing.assert_close(all_inputs[:, :, -1], torch.stack(measured_gaps), atol=2e-5, rtol=0)
+        torch.testing.assert_close(all_inputs[:, :, -1], torch.stack(encoder_gaps))
         phases = torch.arange(ACTIVE_STEPS, dtype=torch.float32, device=env.device) / ACTIVE_STEPS
         torch.testing.assert_close(low_input[:, :, 15], phases[:, None].expand(-1, 2))
         prep = all_inputs[:CATCH.preparation_steps]
         countdown = torch.arange(-CATCH.preparation_steps, 0, device=env.device) / ACTIVE_STEPS
         torch.testing.assert_close(prep[:, :, 15], countdown[:, None].expand(-1, 2))
         prep_curves = prep[:, :, :15].reshape(CATCH.preparation_steps, 2, 5, 3)
-        torch.testing.assert_close(prep_curves, core._points.expand_as(prep_curves))
+        relative = core._points - expected_anchor[:, None]
+        torch.testing.assert_close(prep_curves, relative.expand_as(prep_curves))
         curves = low_input[:, :, :15].reshape(ACTIVE_STEPS, 2, 5, 3)
-        torch.testing.assert_close(curves, core._points.expand_as(curves))
-        torch.testing.assert_close(curves[0, :, 0], expected_anchor, atol=1e-6, rtol=0)
-        relative = curves[0] - expected_anchor[:, None]
+        torch.testing.assert_close(curves, relative.expand_as(curves))
+        assert not curves[:, :, 0].any()
         torch.testing.assert_close(relative[0], relative[1], atol=2e-6, rtol=0)
         stride = round(env.step_dt * PHYSICS_HZ)
         assert env._ticks == start_ticks + steps * stride

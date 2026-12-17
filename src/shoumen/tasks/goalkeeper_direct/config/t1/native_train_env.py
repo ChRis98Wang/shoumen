@@ -14,6 +14,7 @@ from isaaclab_physx.physics import PhysxCfg
 
 from shoumen.learning.imitation import KEEPER_V1, LEGACY
 from shoumen.learning.reward_profiles import FIFTY_HZ, GRIP_PROFILES, PAPER_V1, policy_observation_dim
+from shoumen.sim.drive_window import DriveWindow
 from shoumen.sim.gpu_physics import T1GPUStep
 from shoumen.sim.gpu_task import T1GPUEnv
 from shoumen.timing import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, SETTLING_TICKS
@@ -124,6 +125,9 @@ class GoalkeeperNativeEnv(DirectRLEnv):
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self.actions = actions
         self._control = self.core.begin_control(actions)
+        if self.cfg.reward_profile == FIFTY_HZ:
+            self.body.drive_window = DriveWindow(self.body._max_effort, self.body._max_velocity,
+                                                 self.num_envs, self._control.substeps)
         self._after_tick = False
         self._collision = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._airborne = torch.zeros_like(self._collision)
@@ -143,6 +147,8 @@ class GoalkeeperNativeEnv(DirectRLEnv):
         contacts = self.body.contacts()
         if self.physics_diagnostics is not None:
             self.physics_diagnostics.sample(self.body, contacts)
+        if self.cfg.reward_profile == FIFTY_HZ:
+            self.body.drive_window.contact(contacts.loaded)
         self._collision |= contacts.self_contact
         self._airborne |= ~(contacts.loaded.any(dim=1) | contacts.nonfoot_ground)
         return contacts.loaded
@@ -151,6 +157,8 @@ class GoalkeeperNativeEnv(DirectRLEnv):
         loaded = self._read_contacts()
         window = T1GPUStep(self.body.feedback(), self._torque, loaded, self._collision, self._airborne)
         self._reward, terminated, truncated, info = self.core.finish_control(self._control, window)
+        if self.cfg.reward_profile == FIFTY_HZ:
+            self.body.drive_window = None
         if self.record_evaluation:
             # DirectRLEnv resets done rows before step() returns. Preserve the
             # terminal height (a view into the articulation) and joint errors.
