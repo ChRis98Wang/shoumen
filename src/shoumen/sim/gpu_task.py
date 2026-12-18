@@ -18,7 +18,7 @@ from shoumen.sim.low_level import (
     FILTER_HZ, MAX_TRACKING_ERROR_M,
     QUALITY_FIRST_STEP, QUALITY_LAST_STEP, QUALITY_STEPS, action_scale, reference_table,
 )
-from shoumen.sim.randomization import ENCODER_BIAS_RAD, TILT_BIAS_RAD, SENSOR_DELAY_MAX_FRAMES, SENSOR_STD_RAD
+from shoumen.sim import randomization as limits
 from shoumen.timing import (
     ACTIVE_STEPS, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, WAIT_MIN_STEPS, WAIT_MAX_STEPS,
 )
@@ -77,12 +77,18 @@ class T1GPUEnv:
             from shoumen.sim.gpu_physics import T1GPUPhysics
             physics = T1GPUPhysics(num_envs, seed=seed, randomize=randomize, urdf=urdf, device=device)
         self.physics = physics
-        enabled = getattr(physics, "dr", {"enabled": ("noise", "delay")})["enabled"]
-        self._sensor_std = SENSOR_STD_RAD if "noise" in enabled else 0.
+        plan = getattr(physics, "dr", {"enabled": ("noise", "delay")})
+        enabled = plan["enabled"]
+        wide = plan.get("preset", "").startswith("deploy-wide")
+        noise = limits.WIDE_SENSOR_STD_RAD if wide else limits.SENSOR_STD_RAD
+        self._sensor_std = noise if "noise" in enabled else 0.
         self._delay_enabled = "delay" in enabled
-        self._action_delay_enabled = randomize and "action_delay" in enabled
+        # Wide transport is applied once, at the 500 Hz PD tick in T1NewtonBody.
+        self._action_delay_enabled = randomize and "action_delay" in enabled and not wide
         self._bias_enabled = randomize and "bias" in enabled
-        self._bias_scale = self._float_tensor([ENCODER_BIAS_RAD] * 12 + [TILT_BIAS_RAD] * 2 + [0.0])
+        encoder = limits.WIDE_ENCODER_BIAS_RAD if wide else limits.ENCODER_BIAS_RAD
+        tilt = limits.WIDE_TILT_BIAS_RAD if wide else limits.TILT_BIAS_RAD
+        self._bias_scale = self._float_tensor([encoder] * 12 + [tilt] * 2 + [0.0])
         self._initial = self.physics.initial
         self._stance = self.physics.stance
         self._initial_feet = self._local(self._initial.toe_positions)
@@ -167,7 +173,7 @@ class T1GPUEnv:
         if side is not None:
             coefficients[:, 1, 1] = side * coefficients[:, 1, 1].abs().clamp_min(1e-6)
         sides, points = self._decode_curves(coefficients)
-        delay = torch.randint(SENSOR_DELAY_MAX_FRAMES + 1, (self.num_envs,), device=self.device,
+        delay = torch.randint(limits.SENSOR_DELAY_MAX_FRAMES + 1, (self.num_envs,), device=self.device,
                               generator=self._rng).bool() if self.randomize else torch.zeros_like(mask)
         if not self._delay_enabled:
             delay.zero_()
@@ -350,11 +356,13 @@ class T1GPUEnv:
         self._control_frame += 1
         terminated = failure != NO_FAILURE
         truncated = (self._frame == EPISODE_STEPS) & ~terminated
+        # Fixed reset frame for pre-reset drift diagnostics. Never an actor input.
+        base_xy = self._local(measured.base_pose[:, None, :3])[:, 0, :2]
         info = dict(
             final_observation=self._observation().masked_fill(invalid[:, None], 0),
             stage=stage, failure=failure, simulation_invalid=invalid, invalid_fields=invalid_fields,
             side=self._side, physics_steps=torch.full_like(self._frame, substeps), tracking_error_m=error,
-            base_z_m=height, base_y_m=self._local(measured.base_pose[:, None, :3])[:, 0, 1],
+            base_z_m=height, base_y_m=base_xy[:, 1], base_xy_m=base_xy,
             rpy_rad=measured.rpy, toe_xyz_m=feet,
             foot_load=window.loaded, single_step_airborne=window.airborne, recovered=recovered & ~invalid,
             tracking=reward.tracking, imitation=reward.imitation, smoothing=reward.smoothing,

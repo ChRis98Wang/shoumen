@@ -60,12 +60,12 @@ if action is not None:
 在装有仿真环境的工作站执行以下命令。使用同一份 50 Hz 先验、T1-V2 资产和当前分支训练的三技能快照。导出检查关节顺序、限位、权重指纹和 Actor 数值，文件只包含三个 CPU Actor 的参数和接口信息。输出路径必须为新文件。
 
 ```bash
-CKPT=runs/50-recovery-dr/milestones/update_0003750
+CKPT=runs/50-recovery-wide/milestones/update_0003750
 python scripts/export_keeper.py --checkpoint-dir "$CKPT" --output keeper-3750.pt
 python scripts/check_keeper_replay.py --checkpoint-dir "$CKPT" --exported keeper-3750.pt
 ```
 
-第二条脚本使用 CPU Newton 和本地已转换的 USD 缓存，逐窗核对收到的 438 维观测、限位后目标、滤波后目标和模拟传输延迟后的目标。无参数时只用随机 Actor 检查接口。每条环境在首次终止后停止对照，需同时查看窗口数与失败代码。提前失败不能算作运动成功。
+第二条脚本使用 CPU Newton 和本地已转换的 USD 缓存，逐窗核对收到的 438 维观测、限位后目标、滤波后目标和每个控制窗最后一次 PD 更新收到的目标。默认按 `deploy-wide` 模拟指令传输，可指定 `--dr-preset deploy` 对照旧版。无参数时只用随机 Actor 检查接口。每条环境在首次终止后停止对照，需同时查看窗口数与失败代码。提前失败不能算作运动成功。
 
 在离线记录机上使用本版本的 `src`、PyTorch 和 NumPy 即可，加载不需要动作先验或 Isaac Lab。配套高层推理包也包含回放模块，低层权重需独立导出。与 Planner 联用时核对其 `identity["low_level_sha256"]`。
 

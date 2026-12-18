@@ -3,12 +3,14 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from shoumen import eval_diagnostics
 
 
-def test_substeps_keep_command_clock_axes_and_first_episode(monkeypatch):
+@pytest.mark.parametrize("wide", [False, True])
+def test_substeps_keep_command_clock_axes_and_first_episode(monkeypatch, wide):
     monkeypatch.setattr(eval_diagnostics, "EPISODE_STEPS", 2)
     n = 12
     pose = torch.zeros(n, 7)
@@ -22,6 +24,8 @@ def test_substeps_keep_command_clock_axes_and_first_episode(monkeypatch):
                            robot=SimpleNamespace(data=data))
     core = SimpleNamespace(skill_slices={1: slice(0, 4), 2: slice(4, 8), 3: slice(8, 12)})
     env = SimpleNamespace(body=body, core=core, num_envs=n, device="cpu", physics_dt=1/500)
+    if wide:
+        body._action_delay_ticks = torch.full((n,), 4)
     recorder = eval_diagnostics.NewtonDiagnostics(env, 1)
     contacts = SimpleNamespace(loaded=torch.zeros(n, 4, dtype=torch.bool),
                                nonfoot_ground=torch.zeros(n, dtype=torch.bool))
@@ -32,8 +36,8 @@ def test_substeps_keep_command_clock_axes_and_first_episode(monkeypatch):
     saturated[:, 2] = True
     for control in range(2):
         recorder.begin_control(p, 10, body)
-        for _ in range(10):
-            recorder.command(p.clamp(-1, 1) + control, ~lower_limited, saturated)
+        for tick in range(10):
+            recorder.command(p.clamp(-1, 1) + control + int(wide and tick >= 4), ~lower_limited, saturated)
             data.root_com_vel_w.torch[:, 1] += 2 / 500
             data.root_com_vel_w.torch[:, 4] = 3
             contacts.loaded[:, 0] = control == 1
@@ -42,7 +46,17 @@ def test_substeps_keep_command_clock_axes_and_first_episode(monkeypatch):
     trace = dict(length=np.full(n, 2), simulation_invalid=np.zeros((n, 2), dtype=bool))
     trace["length"][1] = 1
     trace["simulation_invalid"][5, 1] = True
+    if wide:
+        cfg.update(action_delay_ticks=body._action_delay_ticks.numpy(),
+                   pd_bias_rad=np.zeros((n, 12)), motor_strength=np.ones((n, 12)))
     result = recorder.finish(cfg, trace)
+    if wide:
+        np.testing.assert_allclose(result["pd_t"], np.arange(20) / 500)
+        np.testing.assert_array_equal(result["q_cmd_pd"][0, :10, 0], [1] * 4 + [2] * 6)
+        np.testing.assert_array_equal(result["action_delay_ticks"], [4] * 6)
+        assert not result["q_cmd_pd"][3, 10:].any()
+    else:
+        assert "q_cmd_pd" not in result
     assert result["control_hz"] == 50 and result["physics_hz"] == 500
     np.testing.assert_array_equal(result["lane"], [0, 1, 4, 5, 8, 9])
     np.testing.assert_array_equal(result["length"], [20, 10, 20, 10, 20, 20])

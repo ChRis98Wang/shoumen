@@ -32,7 +32,7 @@ from shoumen.rsl_runner import _SharedRollout, _SkillView, _get_config, _policy_
 from shoumen.sim.gpu_task import INVALID_FIELD_NAMES
 from shoumen.sim import tracker_dr
 from shoumen.tasks.goalkeeper_direct.config.t1 import NEWTON_BATCH_TASK_ID
-from shoumen.timing import PHYSICS_STEPS_PER_CONTROL, WAIT_MAX_STEPS
+from shoumen.timing import PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, WAIT_MAX_STEPS
 
 SKILLS = (SIDESTEP, DIVE, JUMP)
 ENVS_PER_PAIR = 2 * len(SKILLS)
@@ -88,7 +88,8 @@ def check(env, seed, updates, policy_seed):
     stages = torch.zeros((num_envs, 3), dtype=torch.long)
     drive_fields = ("grip_drive_saturation", "grip_drive_overspeed", "grip_support_duty")
     duty = torch.zeros((num_envs, len(drive_fields)))
-    lag = torch.zeros(4, dtype=torch.long)
+    width = PHYSICS_STEPS_PER_CONTROL + 1
+    lag = torch.zeros(2 * width, dtype=torch.long)
     ends = torch.zeros(num_envs, dtype=torch.long)
     failures = torch.zeros((num_envs, 5), dtype=torch.long)
     for update in range(updates):
@@ -99,7 +100,8 @@ def check(env, seed, updates, policy_seed):
                     raise ValueError("Expected twelve bounded actions per T1")
                 ticks = env._sim_step_counter
                 before = env.body._tick.clone()
-                lag += torch.bincount(env.core._delay.long() * 2 + env.core._action_delay.long(), minlength=4)
+                delays = tracker_dr.action_delay_ticks(env.core, env.body)
+                lag += torch.bincount(env.core._delay.long() * width + delays, minlength=lag.numel())
                 batch, _, terminated, truncated, info = env.step(actions)
                 measurements = torch.stack([info[k] for k in drive_fields], 1)
                 if not ((measurements >= 0) & (measurements <= 1)).all():
@@ -154,7 +156,9 @@ def check(env, seed, updates, policy_seed):
         )
     return dict(status="pass", device="cpu", seed=seed, policy_seed=policy_seed, **clock_identity(),
                 prior_sha256=prior.fingerprint, wheel_damping=env.body.versions["wheel_damping_nm_s_per_rad"],
-                randomize=env.cfg.randomize, tracker_dr=env.cfg.tracker_dr, sensor_by_actuation_steps=lag.view(2,2).tolist(),
+                randomize=env.cfg.randomize, tracker_dr=env.cfg.tracker_dr,
+                action_delay_ms=[1000 * t / PHYSICS_HZ for t in range(width)],
+                sensor_by_actuation_ticks=lag.view(2, width).tolist(),
                 environments=num_envs, horizon=horizon, ppo_updates=updates,
                 observation_shape=list(obs.shape), action_shape=list(actions.shape), control_steps_per_env=updates * horizon,
                 transitions=num_envs * horizon * updates, invalid=0, skills=results)
@@ -182,7 +186,7 @@ def main():
 
     cfg = parse_env_cfg(NEWTON_BATCH_TASK_ID, device="cpu", num_envs=num_envs, use_fabric=False)
     cfg.skills, cfg.seed, cfg.randomize = SKILLS, options.seed, True
-    cfg.tracker_dr = tracker_dr.request(options.dr_preset or "deploy", options.dr_disable)
+    cfg.tracker_dr = tracker_dr.request(options.dr_preset or tracker_dr.DEFAULT_PRESET, options.dr_disable)
     cfg.imitation_mode, cfg.reward_profile = KEEPER_V1, FIFTY_HZ
     with TemporaryDirectory(prefix="shoumen-usd-") as cache:
         # Conversion validation can write metadata. Keep the supplied cache intact.

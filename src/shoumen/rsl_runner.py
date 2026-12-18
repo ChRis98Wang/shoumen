@@ -23,6 +23,7 @@ from shoumen.learning.grip_v2 import GripRewardV2, score_window
 from shoumen.learning.imitation import (
     KEEPER_V1, VIDEO_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
 )
+from shoumen.learning.keeper_compat import verify_runtime_imitation_identity
 from shoumen.learning.reward_profiles import (
     BEZIER_V2, FIFTY_HZ, GRIP_PROFILES, GRIP_V1, GRIP_V2, MIGRATION_PARENTS, PAPER_V1, policy_observation_dim,
     reward_file_digest, reward_identity, reward_profile_from,
@@ -41,7 +42,7 @@ from shoumen.train_gpu import (
 )
 
 
-DEFAULT_OUTPUT = Path("runs/50-recovery-dr")
+DEFAULT_OUTPUT = Path("runs/50-recovery-wide")
 TRAINER = "rsl_rl"
 
 
@@ -526,6 +527,8 @@ def _read_source(path, skill, *, resume_physics=None, require_ppo_state=False):
     payload = _native_infos(saved, checkpoint, skill) if native else saved
     verify_imitation_identity(payload, saved_imitation_identity(manifest), checkpoint)
     verify_reward_identity(payload, saved_reward_identity(manifest), checkpoint)
+    if reward_profile_from(payload) == FIFTY_HZ and payload.get("tracker_dr") != manifest.get("tracker_dr"):
+        raise ValueError(f"Frozen milestone and checkpoint disagree on Tracker DR at {checkpoint}")
     if resume_physics is not None and (not native or _saved_physics(payload) != resume_physics):
         raise ValueError(f"--resume-from requires a native RSL-RL checkpoint for {resume_physics}: {checkpoint}")
     expected_dim = policy_observation_dim(payload) if native else OBS_DIM
@@ -761,16 +764,18 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         raise ValueError(f"{profile} does not support the legacy reference")
     imitation = imitation_identity(imitation_mode)
     if run_path.exists():
-        verify_imitation_identity(prior, imitation, run_path)
+        imitation = verify_runtime_imitation_identity(prior, imitation, run_path)
     local = [checkpoint for checkpoint in checkpoints if checkpoint is not None and checkpoint[0].parent == output]
     if profile == FIFTY_HZ:
         if local and len(local) != len(skills):
             raise ValueError(f"Incomplete 50hz checkpoint generation in {output}")
         if prior and not local and (output / "progress.json").is_file():
             raise ValueError(f"Missing 50hz checkpoint generation in {output}")
+    importing = profile == FIFTY_HZ and resume_from is not None and not local
+    check_identity = verify_runtime_imitation_identity if importing else verify_imitation_identity
     for checkpoint in checkpoints:
         if checkpoint is not None:
-            verify_imitation_identity(checkpoint[1], imitation, checkpoint[0])
+            check_identity(checkpoint[1], imitation, checkpoint[0])
 
     migration = None
     if profile in MIGRATION_PARENTS:
@@ -798,7 +803,9 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         raise ValueError("Requested total updates is below an existing checkpoint")
     randomize, asset, fingerprint = _simulator_settings(payloads, nominal, urdf)
     from shoumen.sim import tracker_dr as dr
-    tracker_dr = dr.training_spec(tracker_dr, prior, payloads, randomize, physics)
+    # If startup stopped just after writing run.json, the imported weights
+    # still carry the parent's preset. Only local weights must match this run.
+    tracker_dr = dr.training_spec(tracker_dr, prior, [] if importing and prior else payloads, randomize, physics)
     if tracker_dr:
         identity["tracker_dr"] = tracker_dr
     if migration is not None and not local and (agent_cfg is not None
@@ -891,6 +898,17 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         simulator = {**getattr(core, "versions", {}), "backend": physics}
         initial_lanes = [lane for lane, checkpoint in zip(lanes, checkpoints, strict=True)
                          if checkpoint is None or checkpoint[0] != output / f"{lane.name}.pt"]
+        if importing:
+            for lane, (path, parent, _) in zip(lanes, checkpoints, strict=True):
+                if (parent.get("tracker_dr") != tracker_dr or parent["randomize"] != randomize
+                        or parent["imitation_controller_sha256"] != imitation["imitation_controller_sha256"]):
+                    # Do not publish the parent's last measurements under the new preset.
+                    lane.last_metric = None
+                    lane.origin = {
+                        "kind": "tracker_resume", "checkpoint": str(path), "updates": lane.updates,
+                        "tracker_dr": parent.get("tracker_dr"), "randomize": parent["randomize"],
+                        "imitation_controller_sha256": parent["imitation_controller_sha256"],
+                    }
         if migration is not None:
             for lane in initial_lanes:
                 lane.origin = {
@@ -1055,6 +1073,11 @@ def train_rsl_gpu(skills=TRAINABLE_SKILLS, *, output=DEFAULT_OUTPUT, source=None
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RuntimeError(f"Another trainer owns {name} in {output}") from exc
+        if (reward_profile == FIFTY_HZ and physics == "newton" and tracker_dr is None and not nominal
+                and source is None and resume_from is None and not (output / "run.json").is_file()):
+            from shoumen.sim import tracker_dr as dr
+
+            tracker_dr = dr.request(dr.DEFAULT_PRESET)
         return _train_locked(
             skills, output, source, resume_from=resume_from, total_updates=total_updates,
             steps_per_skill=steps_per_skill, num_envs=num_envs, horizon=horizon, device=device,

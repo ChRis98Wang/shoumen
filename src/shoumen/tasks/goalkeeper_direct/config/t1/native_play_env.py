@@ -79,8 +79,8 @@ def open_skill_play_task(*, seed, randomize, urdf, device, side, imitation_mode=
     cfg = parse_env_cfg(NEWTON_PLAY_TASK_ID, device=str(device), use_fabric=False)
     cfg.seed, cfg.randomize, cfg.urdf, cfg.side = seed, randomize, urdf, side
     if randomize:
-        from shoumen.sim.tracker_dr import request
-        cfg.tracker_dr = request("deploy")
+        from shoumen.sim.tracker_dr import DEFAULT_PRESET, request
+        cfg.tracker_dr = request(DEFAULT_PRESET)
     cfg.full_episode = full_episode
     cfg.imitation_mode = imitation_mode
     cfg.reward_profile = reward_profile

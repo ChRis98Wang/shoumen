@@ -35,6 +35,10 @@ class NewtonDiagnostics:
                 ("contacts", 5, torch.bool),
             )
         }
+        # Wide transport can change the applied PD reference inside a 20 ms
+        # policy window. Preserve q_cmd for older readers and save every tap.
+        if hasattr(env.body, "_action_delay_ticks"):
+            self._log["q_cmd_pd"] = self._lower.new_empty((ticks, len(self.lanes), 12))
         self._control = -1
         self._tick = 0
         self._previous_velocity = None
@@ -50,6 +54,8 @@ class NewtonDiagnostics:
             self._previous_velocity = body.robot.data.root_com_vel_w.torch[self._lanes, :3]
 
     def command(self, q_cmd, limited, saturated):
+        if "q_cmd_pd" in self._log:
+            self._log["q_cmd_pd"][self._tick].copy_(q_cmd.index_select(0, self._lanes))
         if self._tick == self._command_ticks[self._control]:
             self._command[self._control].copy_(q_cmd.index_select(0, self._lanes))
         self._log["limited"][self._tick].copy_(limited.index_select(0, self._lanes) | self._target_limited)
@@ -92,6 +98,11 @@ class NewtonDiagnostics:
         for name, values in self._log.items():
             result[name] = values[:lengths.max()].transpose(0, 1).contiguous().cpu().numpy()
             result[name][~valid] = 0
+        if "q_cmd_pd" in result:
+            result.update(pd_t=np.arange(lengths.max()) * self._dt,
+                          action_delay_ticks=config["action_delay_ticks"][rows],
+                          pd_bias_rad=config["pd_bias_rad"][rows],
+                          motor_strength=config["motor_strength"][rows])
         commands = self._command[:windows.max()].transpose(0, 1).contiguous().cpu().numpy()
         commands[np.arange(windows.max())[None, :] >= windows[:, None]] = 0
         return dict(result, version=np.asarray(2), lane=self.lanes, cmd_length=windows, length=lengths,
@@ -104,7 +115,9 @@ class NewtonDiagnostics:
                     joint_upper_rad=self._upper.cpu().numpy(), imu_kind=np.asarray("sim_truth"),
                     gyro_frame=np.asarray("body"), accel_frame=np.asarray("body"), gravity_removed=np.asarray(True),
                     accel_source=np.asarray("Newton base COM world velocity difference rotated into base axes"),
-                    command_source=np.asarray("Filtered and clamped joint reference used by Newton leg PD"),
+                    command_source=np.asarray("First PD target per control window in q_cmd, every applied target in q_cmd_pd"
+                                              if "q_cmd_pd" in result else
+                                              "Filtered and clamped joint reference used by Newton leg PD"),
                     limited_source=np.asarray("Joint-angle clamp at policy target or final PD reference"),
                     saturation_source=np.asarray("Clip of commanded PD effort against URDF effort bound"),
                     contact_source=np.asarray("Newton rigid contact force magnitude exceeding 0.2 N"))

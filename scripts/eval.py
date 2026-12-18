@@ -44,13 +44,18 @@ def arguments():
                         "for the first N trials per skill and side")
     parser.add_argument("--resume", action="store_true", help="Verify and continue the unfinished batches in --out-dir")
     args = parser.parse_args()
-    if not (args.nominal or args.no_pulse or args.resume or args.dr_preset or args.dr_disable):
-        args.dr_preset = "deploy"
+    # A new one-factor ablation must keep all the other deployment domains.
+    # Resume an unfinished report with the exact original preset.
+    if not (args.nominal or args.no_pulse or args.dr_preset or args.resume):
+        args.dr_preset = tracker_dr.DEFAULT_PRESET
     try:
         args.tracker_dr = tracker_dr.request(args.dr_preset, args.dr_disable, nominal=args.nominal,
                                              evaluation=True, no_pulse=args.no_pulse)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.no_pulse and not args.resume:
+        # Preserve the sampled wrench in inputs.npz for matched comparisons.
+        args.tracker_dr = tracker_dr.request(tracker_dr.DEFAULT_PRESET)
     if args.num_envs < 6 or args.trials_per_side < 1 or not 0 <= args.seed < 2**31:
         parser.error("Expected at least 6 environments, positive trials and a 31-bit seed")
     if not 0 <= args.diagnostic_trials_per_side <= args.trials_per_side:
@@ -94,8 +99,9 @@ def main():
         record = json.loads((args.out_dir / "config.json").read_text())
         if not args.baseline_curves:
             args.baseline_curves = record.get("baseline_curves", False)
-        if args.tracker_dr is None and not args.nominal and not args.no_pulse and record.get("tracker_dr"):
-            args.tracker_dr = record["tracker_dr"]
+        if args.tracker_dr is None and not args.nominal:
+            args.tracker_dr = record.get("tracker_dr")
+            args.no_pulse = args.no_pulse or record.get("suppress_pulse", False)
         if "--checkpoint-dir" not in sys.argv and not any(s.startswith("--checkpoint-dir=") for s in sys.argv):
             args.checkpoint_dir = Path(record["checkpoint_dir"])
     directory, manifest = checkpoint_group(args.checkpoint_dir)

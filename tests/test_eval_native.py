@@ -443,3 +443,80 @@ def test_missing_drive_data_is_not_a_success():
     trace["grip_drive_overspeed"][0, 10] = 1.1
     with TestCase().assertRaisesRegex(ValueError, "grip_drive_overspeed"):
         validate_trace(cfg, trace)
+
+
+def test_wide_delay_bins_use_substeps_independently_of_sensor_frames():
+    import torch
+    from shoumen.eval_native import _initial
+
+    cfg, trace = _drive_fixture()
+    cfg["friction"] = np.array([.1, .49, .5, .99, 1., 4.5])
+    fields = {k: torch.as_tensor(v) for k, v in cfg.items()}
+    core = SimpleNamespace(skill_slices=SLICES, skill_ids=fields["skill"], randomize=True,
+                           _start=fields["start"], _points=fields["points"], _gap_command=fields["gap"],
+                           _initial_height=fields["height"], _initial=SimpleNamespace(rpy=torch.zeros(6, 3)),
+                           _side=fields["side"], _delay=fields["delay"], _action_delay=torch.zeros(6, dtype=torch.bool))
+    body = SimpleNamespace(dr={"preset": "deploy-wide"}, _gain=fields["gain"], _mu=fields["friction"],
+                           _restitution=torch.zeros(6), _pulse_start=torch.zeros(6), _pulse=torch.zeros(6, 6),
+                           _motor_strength=torch.ones(6, 12), _pd_bias=torch.full((6, 12), -.01),
+                           _payload_kg=torch.linspace(-.5, 1, 6), _rolling=torch.full((6,), .005),
+                           _action_delay_ticks=torch.tensor([4, 5, 6, 7, 8, 10]))
+    env = SimpleNamespace(core=core, body=body, num_envs=6, device="cpu",
+                          reset=lambda **kwargs: ({"policy": None}, {}))
+    spec = trial_plan(6, 1, 41)[0]
+    _, config = _initial(env, spec)
+    assert "action_delay" not in config
+    body._action_delay_ticks.zero_()  # The automatic reset must not change first-episode settings.
+    trim_after_done(trace)
+    rows = score_batch(config, trace, spec)
+    assert [r["action_delay_frames"] for r in rows] == [.4, .5, .6, .7, .8, 1.]
+    assert [r["action_delay_ticks"] for r in rows] == [4, 5, 6, 7, 8, 10]
+    assert [r["action_delay_ms"] for r in rows] == [8, 10, 12, 14, 16, 20]
+    assert rows[0]["payload_kg"] == -.5 and rows[0]["motor_strength_mean"] == 1.
+    np.testing.assert_allclose([rows[0]["pd_bias_max_abs_rad"], rows[0]["rolling_friction"]], [.01, .005])
+    summary = summarize_all(rows)
+    bins = summary["overall"]["dr_bins"]
+    assert [b["value"] for b in bins if b["domain"] == "delay_ms"] == [
+        (0, 8), (0, 10), (0, 16), (0, 20), (20, 12), (20, 14)]
+    assert {b["value"]: b["episodes"] for b in bins if b["domain"] == "friction"} == {
+        "lt0.5": 2, "0.5_to_1": 2, "1_to_2.5": 1, "ge2.5": 1}
+    rendered = markdown(dict(config=dict(update=1, randomize=True, suppress_pulse=False, seed=41,
+                                         trials_per_side=1, tracker_dr={"preset": "deploy-wide", "disable": []}),
+                             **summary))
+    assert "反馈 20 ms，动作 14 ms" in rendered and "μ < 0.5" in rendered
+    json.dumps(summary, allow_nan=False)
+
+
+def test_landing_paths_exclude_gaps_and_drift_uses_full_second_before_timeout():
+    cfg, trace = _drive_fixture()
+    xy = trace["base_xy_m"] = np.zeros((6, 500, 2))
+    xy[:, -51] = [.03, .04]
+    load, feet = trace["foot_load"], trace["toe_xyz_m"]
+    load[0, 21, 0] = False  # left sidestep lands exactly at key frame 22
+    load[0, 25, 0] = False
+    feet[0, 23, 0, 0] = .015
+    feet[0, 26:, 0, 0] = .5  # motion through the flight gap is excluded
+    feet[0, 47, 0, 0] += .02
+    feet[0, 48, 0, 0] += .9  # outside 25 measured intervals
+    feet[0, 23, 1, 0] = .01
+    load[1, 22:59, 0] = False  # last admissible touchdown
+    feet[1, 60, 0, 0] = .04
+    load[2, 24:60, 0] = False  # one frame too late
+    load[3, 24:31, 0] = False
+    trace["terminated"][3, 55] = True  # incomplete window
+    trace["failure"][3, 55] = 1
+    load[4, 21:29, 0] = False
+    load[4, 30:80, 0] = False  # isolated contact, no measured path
+    trim_after_done(trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    np.testing.assert_allclose([r["landing_front_slip_m"] for r in rows[:2]], [.05, .08])
+    assert all(r["landing_front_slip_m"] is None for r in rows[2:])
+    assert rows[5]["landing_front_touchdowns"] == 0
+    assert rows[3]["last_second_base_drift_m"] is None
+    report = summarize_all(rows)
+    deployment = report["overall"]["deployment"]
+    assert deployment["last_second_base_drift_m"] == dict(episodes=5, median=.05)
+    assert deployment["landing_front_slip_m"]["episodes"] == 2
+    rendered = markdown(dict(config=dict(update=1, randomize=True, suppress_pulse=False, seed=41,
+                                         trials_per_side=1), **report))
+    assert "6.50 (2/6)" in rendered and "5.00 (5/6)" in rendered

@@ -117,21 +117,46 @@ def _deployment_lines(report, labels):
         "下落峰速取动作后 0.5 秒内的控制帧。首次站稳时间从动作结束算到首次连续一秒站稳，括号为达成回合数。"
         "速度、时间和末秒支撑取有数据回合的中位数。末秒只统计正常到时回合，缺测用 —。", "",
     ]
+    if "landing_front_slip_m" in overall["deployment"]:
+        lines.extend(["| 方向 | 落地前足滑移估计 cm | 末秒机身净漂移 cm |", "|---|---:|---:|"])
+        for row in [*report["table"], overall]:
+            values = [labels[row["side"]] + labels[row["skill"]] if "side" in row else "全部"]
+            for key in ("landing_front_slip_m", "last_second_base_drift_m"):
+                stat = row["deployment"][key]
+                value = f"{100 * stat['median']:.2f}" if stat["episodes"] else "—"
+                values.append(f"{value} ({stat['episodes']}/{row['episodes']})")
+            lines.append("| " + " | ".join(values) + " |")
+        lines += [
+            "", "表中为中位数，括号为有效回合数与总数。从关键步到动作结束后 0.5 秒，逐前足找首次由未承重转为承重的帧。"
+            "持续承重的另一足从关键步算起。两足都未观察到重新承重时不计落地。"
+            "每足取起点后 0.5 秒内相邻两帧均承重的足心水平路程之和，不跨越离地间隔，取两足较大值。"
+            "两足均须有完整时间窗和有效承重帧对。50 Hz 足心位移只能估计滑移，也会包含足部转动。"
+            "机身净漂移取正常到时前整整一秒的水平首尾位移。两项仅供诊断。", "",
+        ]
     groups = overall["dr_bins"]
     if len(groups) > 1:
         lines += ["| 分组 | 回合 | 同时达标且朝向合格 | Wilson 95% 区间 | 末秒就绪 |",
                   "|---|---:|---:|---:|---:|"]
         for group in groups:
             value, score = group["value"], group["strict_facing_pass"]
-            if group["domain"] == "delay":
+            if group["domain"] == "delay_ms":
+                sensor, action = value
+                name = f"反馈 {sensor:g} ms，动作 {action:g} ms"
+            elif group["domain"] == "delay":
                 sensor, action = value
                 name = f"反馈 {sensor} 帧，动作 {action if action is not None else '—'} 帧"
             else:
-                name = {"lt1": "μ < 1", "1_to_2.5": "1 ≤ μ < 2.5", "ge2.5": "μ ≥ 2.5"}[value]
+                name = {"lt0.5": "μ < 0.5", "0.5_to_1": "0.5 ≤ μ < 1", "lt1": "μ < 1",
+                        "1_to_2.5": "1 ≤ μ < 2.5", "ge2.5": "μ ≥ 2.5"}[value]
             percent = f"{score['rate']:.1%}" if score else "—"
             interval = "–".join(f"{v:.1%}" for v in score["wilson95"]) if score else "—"
             lines.append(f"| {name} | {group['episodes']} | {percent} | {interval} | {rate(group['ready_pass'])} |")
-        lines += ["", "延迟和摩擦分别分组，同一回合可出现在两类分组中。μ 为材料参数，分组差异不代表因果效应。"
+        friction = "μ 为材料参数"
+        if any(g["domain"] == "delay_ms" for g in groups):
+            dr = report["config"].get("tracker_dr") or {}
+            friction = ("μ 为标称地面材料参数" if "friction" in dr.get("disable", ())
+                        else "μ 为机器人与地面接触对的目标摩擦系数")
+        lines += ["", f"延迟和摩擦分别分组，同一回合可出现在两类分组中。{friction}，分组差异不代表因果效应。"
                   "分技能和方向的区间见 [汇总](report.json)。", ""]
     return lines
 
@@ -146,6 +171,8 @@ def markdown(report):
         mode = "Tracker 随机化 " + custom["preset"]
         if custom["disable"]:
             mode += "，关闭 " + "、".join(custom["disable"])
+        if config["suppress_pulse"]:
+            mode += "，关闭外部冲击"
     labels = dict(sidestep="侧移", dive="侧扑", jump="跳跃", left="左", right="右")
     interception = "、".join(map(str, KEY_STEPS[1:]))
     curves = "50" if config.get("baseline_curves") else "50-recovery"

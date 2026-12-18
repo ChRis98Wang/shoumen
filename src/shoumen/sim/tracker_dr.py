@@ -19,21 +19,28 @@ GROUPS = {
 }
 DOMAINS = tuple(name for group in GROUPS.values() for name in group)
 DEPLOY_DOMAINS = DOMAINS + ("action_delay", "bias")
-EDGES = ("contact-low", "contact-high", "deploy-low", "deploy-high")
+DEFAULT_PRESET = "deploy-wide"
+WIDE_DOMAINS = DEPLOY_DOMAINS + ("rolling_friction", "payload", "motor_strength", "pd_bias")
+PRESETS = ("baseline", "deploy", DEFAULT_PRESET, *GROUPS)
+FRICTION_PROBES = {"deploy-wide-slick": 0.2, "deploy-wide-grip": 1.0}
+EDGES = ("contact-low", "contact-high", "deploy-low", "deploy-high", "deploy-wide-low", "deploy-wide-high")
+EVAL_PRESETS = PRESETS + EDGES + tuple(FRICTION_PROBES)
 
 
 def _domains(name):
+    if name.startswith("deploy-wide"):
+        return WIDE_DOMAINS
     if name in ("deploy", "deploy-low", "deploy-high"):
         return DEPLOY_DOMAINS
     return GROUPS.get(name, DOMAINS)
 
 
 def add_arguments(parser, *, evaluation=False):
-    presets = ("baseline", "deploy", *GROUPS, *(EDGES if evaluation else ()))
+    presets = (EVAL_PRESETS if evaluation else PRESETS)
     parser.add_argument("--dr-preset", choices=presets,
                         help="Native Newton Tracker only. Single groups leave the other domains nominal. "
-                             "Eval contact edges pin both material coefficients with the remaining domains randomized.")
-    parser.add_argument("--dr-disable", choices=DEPLOY_DOMAINS, action="append",
+                             "Eval contact edges pin the material coefficients with the remaining domains randomized.")
+    parser.add_argument("--dr-disable", choices=WIDE_DOMAINS, action="append",
                         help="Disable one domain, repeatable. Disabled draws keep the baseline RNG order.")
 
 
@@ -43,11 +50,14 @@ def request(preset=None, disabled=None, *, nominal=False, evaluation=False, no_p
     if nominal or no_pulse:
         raise ValueError("Use --nominal or --no-pulse alone. Use --dr-disable pulse for custom presets.")
     preset = preset or "baseline"
-    if preset not in ("baseline", "deploy", *GROUPS, *(EDGES if evaluation else ())):
+    if preset not in (EVAL_PRESETS if evaluation else PRESETS):
         raise ValueError(f"Unsupported Tracker preset {preset}")
     enabled = _domains(preset)
     omit = set(disabled or ())
-    if omit.difference(enabled) or (preset in EDGES and omit.intersection(GROUPS["contact"])):
+    pinned = (*GROUPS["contact"], "rolling_friction") if preset in EDGES else ()
+    if preset in FRICTION_PROBES:
+        pinned = ("friction",)
+    if omit.difference(enabled) or omit.intersection(pinned):
         raise ValueError("Cannot disable an inactive or pinned domain")
     if not set(enabled).difference(omit):
         raise ValueError("Use --nominal to disable all domains")
@@ -65,7 +75,10 @@ def resolve(randomize, spec=None, *, no_pulse=False):
     enabled.difference_update(spec.get("disable", ()))
     if no_pulse:
         enabled.remove("pulse")
-    return dict(preset=name, enabled=sorted(enabled), edge=int(name.endswith("-high")) if name in EDGES else None)
+    plan = dict(preset=name, enabled=sorted(enabled), edge=int(name.endswith("-high")) if name in EDGES else None)
+    if name in FRICTION_PROBES:
+        plan["fixed_friction"] = FRICTION_PROBES[name]
+    return plan
 
 
 def training_spec(requested, prior, payloads, randomize, physics):
@@ -98,38 +111,66 @@ def source_hash():
     return digest.hexdigest()
 
 
+def action_delay_ticks(core, body):
+    """Per-lane simulated transport delay. Never pass this to the actor."""
+    if body.dr["preset"].startswith("deploy-wide"):
+        return body._action_delay_ticks
+    return core._action_delay.long() * PHYSICS_STEPS_PER_CONTROL
+
+
 def describe(plan, versions, scope):
     domains = {}
+    wide = plan["preset"].startswith("deploy-wide")
+    mu = limits.WIDE_GROUND_FRICTION if wide else limits.GROUND_FRICTION
+    bounce = limits.WIDE_RESTITUTION if wide else limits.GROUND_RESTITUTION
+    com = limits.WIDE_COM if wide else limits.COM_BOUND_M
+    encoder = limits.WIDE_ENCODER_BIAS_RAD if wide else limits.ENCODER_BIAS_RAD
+    tilt = limits.WIDE_TILT_BIAS_RAD if wide else limits.TILT_BIAS_RAD
+    force = limits.WIDE_FORCE if wide else limits.FORCE_BOUND_N
+    noise = limits.WIDE_SENSOR_STD_RAD if wide else limits.SENSOR_STD_RAD
 
     def field(name, target, unit, nominal, distribution, bounds, *, clock="per environment per episode"):
         domains[name] = dict(enabled=name in plan["enabled"], target=target, units=unit, nominal=nominal,
                              distribution=distribution if name in plan["enabled"] else "fixed",
                              baseline=bounds, sampling=clock)
 
-    for name, bounds in (("friction", limits.GROUND_FRICTION), ("restitution", limits.GROUND_RESTITUTION)):
+    contact = {"friction": mu, "restitution": bounce}
+    if wide:
+        contact["rolling_friction"] = limits.WIDE_ROLLING_FRICTION
+        scope = f"XPBD rigid robot–ground pair ({scope})"
+        field("payload", "BASELINK additive mass after link scaling", "kg", 0., "uniform", limits.WIDE_PAYLOAD_KG)
+        field("motor_strength", "12 leg PD efforts before URDF clamp", "scale", 1.,
+              "independent uniform per joint", limits.WIDE_MOTOR_STRENGTH)
+        field("pd_bias", "12 leg PD position offsets after command delay", "rad", 0.,
+              "independent uniform per joint", [-limits.WIDE_PD_BIAS, limits.WIDE_PD_BIAS])
+    for name, bounds in contact.items():
         field(name, scope, "coefficient", "USD material", "uniform", bounds)
         if plan["edge"] is not None:
             domains[name].update(distribution="fixed endpoint", value=bounds[plan["edge"]])
+        elif name == "friction" and "fixed_friction" in plan:
+            domains[name].update(distribution="fixed friction probe", value=plan["fixed_friction"])
+        elif wide and name == "friction" and domains[name]["enabled"]:
+            domains[name].update(distribution="two uniform intervals", split=limits.WIDE_FRICTION_SPLIT,
+                                 lower_interval_probability=limits.WIDE_LOW_PROBABILITY)
     field("mass_inertia", "robot links, independent mass and whole-tensor inertia factors", "scale", 1.,
-          "independent uniform per link and quantity", limits.INERTIAL_SCALE)
-    field("com", "link-local XYZ", "m", 0., "independent uniform per link and axis",
-          [-limits.COM_BOUND_M, limits.COM_BOUND_M])
+          "independent uniform per link and quantity", limits.WIDE_MASS_INERTIA if wide else limits.INERTIAL_SCALE)
+    field("com", "link-local XYZ", "m", 0., "independent uniform per link and axis", [-com, com])
     field("pd", "12 leg joints before effort clamp, wheel damping excluded", "Kp Nm/rad, Kd Nm s/rad",
           [versions["leg_kp_nm_per_rad"], versions["leg_kd_nm_s_per_rad"]],
           "independent uniform multipliers per joint and gain", limits.GAIN_SCALE)
     field("noise", "12 leg angles and base RPY only", "rad", 0., "independent Gaussian",
-          dict(mean=0., std=limits.SENSOR_STD_RAD), clock="reset primer and each Tracker sample")
+          dict(mean=0., std=noise), clock="reset primer and each Tracker sample")
     field("delay", "same noisy angle sample, primed on reset", "Tracker frames", 0, "discrete uniform",
           [0, limits.SENSOR_DELAY_MAX_FRAMES])
     domains["delay"]["seconds"] = [0, limits.SENSOR_DELAY_MAX_FRAMES / CONTROL_HZ] if domains["delay"]["enabled"] else [0]
-    field("action_delay", "delivery of the filtered joint position target to PD", "Tracker frames",
-          0, "discrete uniform", [0, 1])
+    field("action_delay", "delivery of the filtered joint position target to PD",
+          "physics ticks" if wide else "Tracker frames", 0, "discrete uniform",
+          limits.WIDE_ACTION_DELAY_TICKS if wide else [0, 1])
     field("bias", "encoder zero and IMU roll/pitch offset", "rad", 0.,
-          "independent uniform, fixed over episode", dict(encoder=[-limits.ENCODER_BIAS_RAD, limits.ENCODER_BIAS_RAD],
-          tilt=[-limits.TILT_BIAS_RAD, limits.TILT_BIAS_RAD]))
+          "independent uniform, fixed over episode", dict(encoder=[-encoder, encoder], tilt=[-tilt, tilt]))
     field("pulse", "BASELINK body XYZ force and torque rotated to world", "N, Nm", [0]*6,
           "independent uniform +/- bounds, uniformly placed once, may end early",
-          [*limits.FORCE_BOUND_N, *limits.TORQUE_BOUND_NM])
+          [*force, *limits.TORQUE_BOUND_NM])
     ticks = round(limits.PULSE_DURATION_S * PHYSICS_HZ) if domains["pulse"]["enabled"] else 0
     domains["pulse"].update(duration_s=ticks / PHYSICS_HZ, ticks=ticks)
     field("initial_state", "root and joint pose and velocity", "sim state", f"captured after {SETTLING_TICKS} settling ticks",
@@ -159,6 +200,17 @@ def readback(env):
                       ground_parameter_mu=body._mu[:n].tolist(), ground_parameter_restitution=body._restitution[:n].tolist(),
                       mass_kg=data.body_mass.torch[:n].tolist(),
                       inertia=data.body_inertia.torch[:n].tolist(), com_m=data.body_com_pos_b.torch[:n].tolist())
+        if body.dr["preset"].startswith("deploy-wide"):
+            result.pop("action_delay")  # legacy boolean would incorrectly imply zero delay
+            result.update(action_delay_ticks=action_delay_ticks(core, body)[:n].tolist(),
+                          motor_strength=body._motor_strength[:n].tolist(), pd_bias_rad=body._pd_bias[:n].tolist(),
+                          payload_kg=body._payload_kg[:n].tolist(), rolling_friction=body._material_rolling[idx].tolist(),
+                          ground_parameter_rolling=body._rolling[:n].tolist())
+            shared = body._shared_ground_rows
+            if shared.numel():
+                result.update(shared_ground_mu=body._material_mu[shared].tolist(),
+                              shared_ground_restitution=body._material_restitution[shared].tolist(),
+                              shared_ground_rolling=body._material_rolling[shared].tolist())
     return result
 
 
@@ -167,8 +219,8 @@ def record(out, env, *, role, spec, seeds, checkpoint, asset, no_pulse=False, ge
     body = env.body
     plan = resolve(body.randomize, spec, no_pulse=no_pulse)
     versions = body.versions
-    if role == "train" and plan["edge"] is not None:
-        raise ValueError("Contact edge presets are evaluation-only")
+    if role == "train" and (plan["edge"] is not None or "fixed_friction" in plan):
+        raise ValueError("Fixed contact presets are evaluation-only")
     scope = getattr(body, "_material_scope", "unchanged native scene")
     doc = dict(
         schema=1, role=role, plan=plan,
@@ -194,6 +246,15 @@ def record(out, env, *, role, spec, seeds, checkpoint, asset, no_pulse=False, ge
                      if versions["newton"] == "1.6.1" else "unverified",
                      shared_ground="robot shapes plus material offsets, friction >=0, restitution clipped to [0,1]"),
         extensions=dict(ball="not configured", vision="not configured"))
+    if plan["preset"].startswith("deploy-wide"):
+        ticks = limits.WIDE_ACTION_DELAY_TICKS if "action_delay" in plan["enabled"] else (0,)
+        doc["clock"].update(action_delay_ticks=ticks, action_delay_s=[t / PHYSICS_HZ for t in ticks],
+                            action_delay_frames=[t / PHYSICS_STEPS_PER_CONTROL for t in ticks])
+        doc["seeds_and_reset"]["rng"] += ", wide physics=seed XOR 0xA54FF53A"
+        doc["contact"]["shared_ground"] = (
+            "enabled ground coefficients fixed to minima, robot = 2 * target - ground"
+            if body._shared_ground_rows.numel() else "not used"
+        )
     # JSON syntax is a YAML 1.2 subset. Keep a per-start record when a run resumes.
     path = Path(out) / "dr_resolved.yaml"
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=out, delete=False) as tmp:

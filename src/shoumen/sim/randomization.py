@@ -25,6 +25,24 @@ TILT_BIAS_RAD = 0.010
 SENSOR_DELAY_MAX_FRAMES = 1
 PULSE_DURATION_S = 0.050
 
+# Engineering envelopes for deploy-wide. Keep historical deploy/baseline intact.
+# Contact coefficients here refer to the XPBD rigid robot–ground pair.
+WIDE_GROUND_FRICTION = (0.1, 4.5)
+WIDE_FRICTION_SPLIT = 1.5
+WIDE_LOW_PROBABILITY = 0.75
+WIDE_RESTITUTION = (0.0, 0.5)
+WIDE_ROLLING_FRICTION = (0.005, 0.030)
+WIDE_MASS_INERTIA = (0.80, 1.20)
+WIDE_COM = 0.010
+WIDE_PAYLOAD_KG = (-0.5, 1.0)
+WIDE_MOTOR_STRENGTH = (0.90, 1.20)
+WIDE_PD_BIAS = 0.010
+WIDE_ACTION_DELAY_TICKS = (0, 4, 5, 6, 7, 8, 10)
+WIDE_FORCE = (10.0, 10.0, 10.0)
+WIDE_SENSOR_STD_RAD = 0.0075
+WIDE_ENCODER_BIAS_RAD = 0.010
+WIDE_TILT_BIAS_RAD = 0.020
+
 
 class DynamicsRandomization:
     """Randomize a T1 and its ground from their immutable nominal values.

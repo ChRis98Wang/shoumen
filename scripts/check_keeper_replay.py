@@ -23,7 +23,7 @@ from shoumen.perception.relative_memory import front_toes
 from shoumen.play_skills import load_skill_actors
 from shoumen.sim import tracker_dr
 from shoumen.tasks.goalkeeper_direct.config.t1 import NEWTON_BATCH_TASK_ID
-from shoumen.timing import CONTROL_HZ, PREPARATION_STEPS
+from shoumen.timing import CONTROL_HZ, PHYSICS_STEPS_PER_CONTROL, PREPARATION_STEPS
 
 
 def _gap(feet):
@@ -51,7 +51,8 @@ def check(env, actors, exported, seed):
     replay = [KeeperReplay(exported) for _ in range(6)]
     for shadow, sample in zip(replay, core._sensors[:, -1], strict=True):
         shadow.reset(0., q=sample[:12], rpy=sample[12:])
-    lag = core._action_delay.clone()
+    lag = tracker_dr.action_delay_ticks(core, body).clone()
+    wide = body.dr["preset"].startswith("deploy-wide")
     live = torch.ones(6, dtype=torch.bool)
     windows, failures = torch.zeros(6, dtype=torch.int), torch.zeros(6, dtype=torch.int)
     previous = core._stance.repeat(6, 1)
@@ -88,11 +89,14 @@ def check(env, actors, exported, seed):
                 continue  # automatic reset has already replaced that row
             record("target_rad", step.target - env._control.target[i])
             record("filtered_rad", step.filtered - core._filtered[i])
-            record("transport_rad", (previous[i] if lag[i] else step.filtered) - env._control.filtered[i])
+            # By the last PD tick, partial delays have delivered the current target.
+            expected = previous[i] if lag[i] == PHYSICS_STEPS_PER_CONTROL else step.filtered
+            delivered = body._delivered_target[i] if wide else env._control.filtered[i]
+            record("transport_rad", expected - delivered)
             previous[i] = step.filtered
             windows[i] += 1
     print(json.dumps(dict(windows=windows.tolist(), failure_ids=failures.tolist(), max_error=errors,
-                          command_delay=lag.tolist()), allow_nan=False), flush=True)
+                          command_delay_ticks=lag.tolist()), allow_nan=False), flush=True)
     if (windows < launch).any():
         raise ValueError("Insufficient samples in one or more lanes")
     if max(errors[k] for k in ("observation", "target_rad", "filtered_rad", "transport_rad")) > 1e-5:
@@ -105,6 +109,7 @@ def main():
     parser.add_argument("--exported", type=Path, help="Output of export_keeper.py for the same checkpoint")
     parser.add_argument("--seed", type=int, default=482901)
     parser.add_argument("--usd-cache", type=Path, default=ROOT / ".cache/isaaclab-newton-kit-t1-usd")
+    tracker_dr.add_arguments(parser, evaluation=True)
     args = parser.parse_args()
     if bool(args.checkpoint_dir) != bool(args.exported):
         parser.error("Supply both checkpoint and export, or neither for an untrained check")
@@ -122,7 +127,7 @@ def main():
 
     cfg = parse_env_cfg(NEWTON_BATCH_TASK_ID, device="cpu", num_envs=6, use_fabric=False)
     cfg.skills, cfg.seed, cfg.randomize = (1, 2, 3), args.seed, True
-    cfg.tracker_dr = tracker_dr.request("deploy")
+    cfg.tracker_dr = tracker_dr.request(args.dr_preset or tracker_dr.DEFAULT_PRESET, args.dr_disable, evaluation=True)
     with TemporaryDirectory(prefix="keeper-replay-") as cache:
         shutil.copytree(args.usd_cache, cache, dirs_exist_ok=True)
         cfg.scene.robot.spawn.usd_dir = cache

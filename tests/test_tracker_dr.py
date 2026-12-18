@@ -210,3 +210,49 @@ def test_deployment_stress_edges_are_not_training_presets(preset, edge):
     assert plan["edge"] == edge
     body = make_body(request(preset, evaluation=True))
     assert body._mu.eq((.5,4.5)[edge]).all()
+
+
+def test_wide_feedback_preserves_issued_targets_and_does_not_stack_transport():
+    old = _transport("deploy")
+    wide = _transport("deploy-wide")
+    bias_only = _transport("deploy-wide", ["noise"])
+    unperturbed = _transport("deploy-wide", ["noise", "bias", "delay", "action_delay"])
+    assert not wide._action_delay_enabled and not wide._action_delay.any()
+    assert wide._sensor_std == .0075
+    assert not unperturbed._delay.any()
+    assert torch.equal(wide._start, old._start) and torch.equal(wide._points, old._points)
+    assert torch.equal(wide._delay, old._delay)
+    torch.testing.assert_close(wide._sensor_bias, 2 * old._sensor_bias)
+    assert not wide._sensor_bias[:, -1].any()
+    assert torch.equal(bias_only._sensor_bias, wide._sensor_bias)
+    torch.testing.assert_close(bias_only._sensors[:, -1], unperturbed._sensors[:, -1] + wide._sensor_bias)
+    for env in (unperturbed, wide):
+        output = env.begin_control(torch.full((4, 12), .25))
+        torch.testing.assert_close(output.filtered, env._filtered)
+    torch.testing.assert_close(wide._filtered, unperturbed._filtered)
+
+
+def test_wide_plan_explains_clock_and_locked_contact_edges():
+    from shoumen.sim.tracker_dr import describe
+
+    versions = dict(leg_kp_nm_per_rad=50., leg_kd_nm_s_per_rad=1.)
+    plan = resolve(True, request("deploy-wide"))
+    fields = describe(plan, versions, "per-world robot and ground")
+    assert set(plan["enabled"]) == {key for key, cfg in fields.items() if cfg["enabled"]}
+    assert fields["action_delay"]["units"] == "physics ticks"
+    assert fields["action_delay"]["baseline"] == (0, 4, 5, 6, 7, 8, 10)
+    assert fields["friction"]["lower_interval_probability"] == .75
+    assert fields["friction"]["split"] == 1.5
+    assert fields["pulse"]["ticks"] == 25
+    assert fields["noise"]["baseline"]["std"] == .0075
+    for edge, values in (("low", [.1, 0., .005]), ("high", [4.5, .5, .03])):
+        name = "deploy-wide-" + edge
+        with pytest.raises(ValueError):
+            request(name)
+        with pytest.raises(ValueError):
+            request(name, ["rolling_friction"], evaluation=True)
+        stress = describe(resolve(True, request(name, evaluation=True)), versions, "ground")
+        assert [stress[k]["value"] for k in ("friction", "restitution", "rolling_friction")] == values
+    for domain in ("rolling_friction", "payload", "motor_strength", "pd_bias"):
+        with pytest.raises(ValueError):
+            request("deploy", [domain])

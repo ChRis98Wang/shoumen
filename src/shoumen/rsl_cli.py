@@ -17,7 +17,7 @@ from shoumen.tasks.goalkeeper_direct.config.t1 import NEWTON_BATCH_TASK_ID, NEWT
 from shoumen.train import TRAINABLE_SKILLS
 
 
-DEFAULT_RUN = Path("runs/50-recovery-dr")
+DEFAULT_RUN = Path("runs/50-recovery-wide")
 
 
 def main(argv=None, *, native_kit=False):
@@ -76,7 +76,10 @@ def main(argv=None, *, native_kit=False):
     gui = args.pop("gui")
     physics = args.pop("physics")
     try:
-        custom = tracker_dr.request(args.pop("dr_preset"), args.pop("dr_disable"), nominal=args["nominal"])
+        preset, disabled = args.pop("dr_preset"), args.pop("dr_disable")
+        if disabled and preset is None:
+            preset = tracker_dr.DEFAULT_PRESET
+        custom = tracker_dr.request(preset, disabled, nominal=args["nominal"])
     except ValueError as exc:
         parser.error(str(exc))
     if custom:
@@ -115,7 +118,7 @@ def main(argv=None, *, native_kit=False):
             parser.error("Use a separate --output for a new 50hz Keeper run.")
     elif custom is None and args["resume_from"] is None and not args["nominal"]:
         # An existing run resumes with its saved spec, even if it was an ablation.
-        args["tracker_dr"] = tracker_dr.request("deploy")
+        args["tracker_dr"] = tracker_dr.request(tracker_dr.DEFAULT_PRESET)
         args["nominal"] = False
     from shoumen.rsl_runner import train_rsl_gpu
     from shoumen.tasks.goalkeeper_direct.config.t1.native_train_env import open_native_newton_task

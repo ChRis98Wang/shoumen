@@ -19,7 +19,7 @@ from shoumen.perception.relative_track import proprioception
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MILESTONE = ROOT / "runs/50-recovery-dr"
+DEFAULT_MILESTONE = ROOT / "runs/50-recovery-wide"
 SEED = 1044
 
 

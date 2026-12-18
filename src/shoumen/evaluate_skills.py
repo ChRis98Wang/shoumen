@@ -20,6 +20,7 @@ from shoumen.learning.front_pair import ALIGNMENT_TOLERANCE_M, GAP_TOLERANCE_M
 from shoumen.learning.imitation import (
     KEEPER_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
 )
+from shoumen.learning.keeper_compat import verify_runtime_imitation_identity
 from shoumen.learning.motion import DIVE, JUMP, MOTION_DURATION, SIDESTEP, SKILL_NAMES
 from shoumen.learning.policy import Policy
 from shoumen.learning.reward_profiles import (
@@ -58,9 +59,7 @@ def _frozen_identity(metadata, checkpoint):
     profile = reward_profile_from(metadata)
     if (mode == KEEPER_V1) != (profile == FIFTY_HZ):
         raise ValueError(f"The 50hz reward profile and Keeper prior must be used together at {checkpoint}")
-    expected = imitation_identity(mode)
-    verify_imitation_identity(metadata, expected, checkpoint)
-    return expected
+    return verify_runtime_imitation_identity(metadata, imitation_identity(mode), checkpoint)
 
 
 def load_policy(checkpoint, skill):

@@ -16,8 +16,12 @@ from shoumen.sim.gpu_physics import T1GPUFeedback
 from shoumen.sim.low_level import CONTROL_HZ, EPISODE_STEPS
 from shoumen.sim.randomization import (
     COM_BOUND_M, FORCE_BOUND_N, GAIN_SCALE, GROUND_FRICTION, GROUND_RESTITUTION, INERTIAL_SCALE,
-    PULSE_DURATION_S, TORQUE_BOUND_NM,
+    PULSE_DURATION_S, TORQUE_BOUND_NM, WIDE_ACTION_DELAY_TICKS, WIDE_COM, WIDE_FORCE,
+    WIDE_FRICTION_SPLIT, WIDE_GROUND_FRICTION, WIDE_LOW_PROBABILITY, WIDE_MASS_INERTIA,
+    WIDE_MOTOR_STRENGTH, WIDE_PAYLOAD_KG, WIDE_PD_BIAS, WIDE_RESTITUTION, WIDE_ROLLING_FRICTION,
 )
+
+_WIDE_SEED_XOR = 0xA54FF53A
 
 
 class T1NewtonContacts(NamedTuple):
@@ -158,6 +162,8 @@ class T1NewtonBody:
         self._pulse = self.stance.new_zeros((self.num_envs, 6))
         self._staged_pulse = torch.zeros_like(self._pulse)
         self._staged_pulse_wp = wp.from_torch(self._staged_pulse, dtype=wp.spatial_vector)
+        if self._wide:
+            self._configure_wide(env.cfg.seed)
         self._configure_buffers()
         self.manager.register_state_force_callback(self._apply_wrenches)
         self.manager.register_post_step_callback(self._sync_joint_coordinates)
@@ -181,9 +187,27 @@ class T1NewtonBody:
     def _float(self, value):
         return torch.as_tensor(value, device=self.device, dtype=torch.float32)
 
-    def _uniform(self, bounds, shape):
+    @property
+    def _wide(self):
+        return self.dr["preset"].startswith("deploy-wide")
+
+    def _configure_wide(self, seed):
+        # Keep the pre-reset settling trajectory nominal. The reset only
+        # changes completed lanes, including their filtered command history.
+        self._wide_rng = torch.Generator(device=self.device).manual_seed(seed ^ _WIDE_SEED_XOR)
+        self._base_link = self._body_names.index("BASELINK")
+        self._payload_kg = self.stance.new_zeros(self.num_envs)
+        self._motor_strength = torch.ones_like(self._gain[:, 0])
+        self._pd_bias = torch.zeros_like(self._motor_strength)
+        self._delay_choices = self._tick.new_tensor(WIDE_ACTION_DELAY_TICKS)
+        self._action_delay_ticks = torch.zeros_like(self._tick)
+        self._delivered_target = self.stance.expand(self.num_envs, -1).clone()
+        self._command_history = self._delivered_target.repeat(max(WIDE_ACTION_DELAY_TICKS) + 1, 1, 1)
+
+    def _uniform(self, bounds, shape, *, generator=None):
         lower, upper = bounds
-        return torch.rand(shape, generator=self._rng, device=self.device) * (upper - lower) + lower
+        generator = self._rng if generator is None else generator
+        return torch.rand(shape, generator=generator, device=self.device) * (upper - lower) + lower
 
     def _configure_buffers(self):
         model = self.model
@@ -237,27 +261,41 @@ class T1NewtonBody:
         restitution = wp.to_torch(model.shape_material_restitution)
         ground_rows = np.flatnonzero(ground)
         exact = (worlds[ground].min() >= 0 and len(np.unique(worlds[ground])) == self.num_envs)
-        if exact:
+        if exact and not self._wide:
             rows, lanes = ground_rows, worlds[ground]
         else:
             shape_bodies = model.shape_body.numpy()
             lanes = np.full(len(shape_bodies), -1, dtype=np.int32)
             on_bodies = shape_bodies >= 0
             lanes[on_bodies] = body_lane[shape_bodies[on_bodies]]
+            if exact:
+                # Newton XPBD averages the two rigid shapes. Include both
+                # surfaces so low friction is reachable even on grippy feet.
+                lanes[ground] = worlds[ground]
             rows = np.flatnonzero(lanes >= 0)
             lanes = lanes[rows]
         self._material_rows = torch.as_tensor(rows, device=self.device)
         self._material_lanes = torch.as_tensor(lanes, dtype=torch.long, device=self.device)
         self._material_mu = mu
         self._material_restitution = restitution
-        self._mu = self.stance.new_zeros(self.num_envs)
-        self._restitution = self.stance.new_zeros(self.num_envs)
-        if exact:
-            self._mu[self._material_lanes] = mu[self._material_rows]
-            self._restitution[self._material_lanes] = restitution[self._material_rows]
-        else:
-            self._mu.fill_(mu[ground_rows[0]])
-            self._restitution.fill_(restitution[ground_rows[0]])
+        ground_ids = torch.as_tensor(ground_rows, device=self.device)
+
+        def ground_values(material):
+            if not exact:
+                return material[ground_ids[0]].expand(self.num_envs).clone()
+            values = self.stance.new_zeros(self.num_envs)
+            values[torch.as_tensor(worlds[ground], dtype=torch.long, device=self.device)] = material[ground_ids]
+            return values
+
+        self._mu = ground_values(mu)
+        self._restitution = ground_values(restitution)
+        if self._wide:
+            self._material_rolling = wp.to_torch(model.shape_material_mu_rolling)
+            self._rolling = ground_values(self._material_rolling)
+            self._shared_ground_rows = ground_ids[:0] if exact else ground_ids
+            self._material_scope = ("per-world robot and ground" if exact else
+                                    "per-world robot against shared ground at lower bounds")
+            return
         if exact:
             self._mu_offset = self._restitution_offset = 0.0
         else:
@@ -297,27 +335,94 @@ class T1NewtonBody:
         zero, one = torch.zeros_like(yaw), torch.ones_like(yaw)
         self.axes = torch.stack((c, -s, zero, s, c, zero, zero, zero, one), dim=1).reshape(-1, 3, 3)
 
+    def _randomize_wide(self, ids):
+        """Draw all additions, even for disabled domains, on a separate stream."""
+        n = len(ids)
+        enabled = self.dr["enabled"]
+        payload = self._uniform(WIDE_PAYLOAD_KG, (n,), generator=self._wide_rng)
+        strength = self._uniform(WIDE_MOTOR_STRENGTH, (n, len(LEG_JOINTS)), generator=self._wide_rng)
+        bias = self._uniform((-WIDE_PD_BIAS, WIDE_PD_BIAS), strength.shape, generator=self._wide_rng)
+        delay = torch.randint(len(WIDE_ACTION_DELAY_TICKS), (n,), generator=self._wide_rng, device=self.device)
+        self._payload_kg[ids] = payload if "payload" in enabled else 0.
+        self._motor_strength[ids] = strength if "motor_strength" in enabled else 1.
+        self._pd_bias[ids] = bias if "pd_bias" in enabled else 0.
+        self._action_delay_ticks[ids] = self._delay_choices[delay] if "action_delay" in enabled else 0
+        self._command_history[:, ids] = self.stance
+        self._delivered_target[ids] = self.stance
+
+    def _material_mask(self, ids):
+        reset_lanes = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        reset_lanes[ids] = True
+        return reset_lanes[self._material_lanes]
+
+    def _wide_contacts(self, ids):
+        enabled, edge = self.dr["enabled"], self.dr["edge"]
+        # One draw as in deploy. Use the inverse CDF to emphasize low-friction
+        # terrain without dropping the old high-friction tail.
+        u = self._uniform((0., 1.), (len(ids),))
+        lo, hi = WIDE_GROUND_FRICTION
+        p, split = WIDE_LOW_PROBABILITY, WIDE_FRICTION_SPLIT
+        mu = torch.where(u < p, lo + (split - lo) * u / p, split + (hi - split) * (u - p) / (1 - p))
+        # Keep all other draws paired between the two friction-only probes.
+        if "fixed_friction" in self.dr:
+            mu.fill_(self.dr["fixed_friction"])
+        bounce = self._uniform(WIDE_RESTITUTION, (len(ids),))
+        rolling = self._uniform(WIDE_ROLLING_FRICTION, (len(ids),), generator=self._wide_rng)
+        shapes = self._material_mask(ids)
+        rows, lanes = self._material_rows[shapes], self._material_lanes[shapes]
+        changed = False
+        for name, values, sample, bounds, material in (
+            ("friction", self._mu, mu, WIDE_GROUND_FRICTION, self._material_mu),
+            ("restitution", self._restitution, bounce, WIDE_RESTITUTION, self._material_restitution),
+            ("rolling_friction", self._rolling, rolling, WIDE_ROLLING_FRICTION, self._material_rolling),
+        ):
+            if name not in enabled:
+                continue
+            values[ids] = sample if edge is None else bounds[edge]
+            target = values[lanes]
+            if self._shared_ground_rows.numel():
+                # Keep one constant floor across all lanes. XPBD then uses
+                # (floor + robot) / 2 = target for each robot-ground pair.
+                material[self._shared_ground_rows] = bounds[0]
+                target = 2 * target - bounds[0]
+            material[rows] = target
+            changed = True
+        if changed:
+            self.manager.add_model_change(newton.ModelFlags.SHAPE_PROPERTIES)
+
     def _randomize(self, ids):
         rows, bodies = len(ids), self.robot.num_bodies
+        force = WIDE_FORCE if self._wide else FORCE_BOUND_N
+        scale = WIDE_MASS_INERTIA if self._wide else INERTIAL_SCALE
+        offset = WIDE_COM if self._wide else COM_BOUND_M
         self._gain[ids] = self._uniform(GAIN_SCALE, (rows, 2, len(LEG_JOINTS)))
         self._pulse_start[ids] = torch.randint(
             self._episode_ticks - self._pulse_duration + 1, (rows,), generator=self._rng, device=self.device
         )
-        self._pulse[ids] = self._uniform((-1.0, 1.0), (rows, 6)) * self._float((*FORCE_BOUND_N, *TORQUE_BOUND_NM))
-        mass = self._nominal_mass[ids] * self._uniform(INERTIAL_SCALE, (rows, bodies))
-        inertia = self._nominal_inertia[ids] * self._uniform(INERTIAL_SCALE, (rows, bodies, 1))
-        com = self._nominal_com[ids] + self._uniform((-COM_BOUND_M, COM_BOUND_M), (rows, bodies, 3))
+        self._pulse[ids] = self._uniform((-1.0, 1.0), (rows, 6)) * self._float((*force, *TORQUE_BOUND_NM))
+        mass = self._nominal_mass[ids] * self._uniform(scale, (rows, bodies))
+        inertia = self._nominal_inertia[ids] * self._uniform(scale, (rows, bodies, 1))
+        com = self._nominal_com[ids] + self._uniform((-offset, offset), (rows, bodies, 3))
         # Always consume all draws in the historical order for paired ablations.
         enabled, edge = self.dr["enabled"], self.dr["edge"]
         if "pd" not in enabled:
             self._gain[ids] = 1
         if "pulse" not in enabled:
             self._pulse[ids] = 0
-        if "mass_inertia" in enabled:
+        if self._wide:
+            self._randomize_wide(ids)
+            if "mass_inertia" not in enabled:
+                mass = self._nominal_mass[ids]
+            mass[:, self._base_link] += self._payload_kg[ids]
+        if "mass_inertia" in enabled or "payload" in enabled:
             self.robot.set_masses_index(masses=mass, env_ids=ids)
+        if "mass_inertia" in enabled:
             self.robot.set_inertias_index(inertias=inertia, env_ids=ids)
         if "com" in enabled:
             self.robot.set_coms_index(coms=com, env_ids=ids)
+        if self._wide:
+            self._wide_contacts(ids)
+            return
         mu = self._uniform(GROUND_FRICTION, (rows,))
         bounce = self._uniform(GROUND_RESTITUTION, (rows,))
         if "friction" in enabled:
@@ -326,10 +431,8 @@ class T1NewtonBody:
             self._restitution[ids] = bounce if edge is None else GROUND_RESTITUTION[edge]
         if "friction" not in enabled and "restitution" not in enabled:
             return
-        reset_lanes = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        reset_lanes[ids] = True
         lanes = self._material_lanes
-        shapes = reset_lanes[lanes]
+        shapes = self._material_mask(ids)
         rows = self._material_rows[shapes]
         if "friction" in enabled:
             self._material_mu[rows] = (self._mu[lanes] + self._mu_offset)[shapes].clamp_min(0)
@@ -342,6 +445,8 @@ class T1NewtonBody:
         """Reset selected official articulation lanes, with independent domain samples."""
         if seed is not None:
             self._rng.manual_seed(seed)
+            if self._wide:
+                self._wide_rng.manual_seed(seed ^ _WIDE_SEED_XOR)
         ids = self._all_ids if env_ids is None else torch.as_tensor(env_ids, device=self.device)
         ids = ids.nonzero(as_tuple=True)[0] if ids.dtype == torch.bool else ids.long()
         if not ids.numel():
@@ -361,11 +466,21 @@ class T1NewtonBody:
     def control(self, target, *, diagnostics=None):
         """Stage one batch of leg effort commands for the pending 2 ms step."""
         joint_pos, joint_vel = self._joint_values()
+        if self.randomize and self._wide:
+            # Store one filtered position per physics tick. Keep q and dq
+            # current at the motor even when command transport is delayed.
+            history = self._command_history
+            history[self._tick % len(history), self._all_ids] = target
+            read = (self._tick - self._action_delay_ticks) % len(history)
+            self._delivered_target = history[read, self._all_ids]
+            target = self._delivered_target + self._pd_bias
         q_cmd = target.clamp(self.lower_limits, self.upper_limits)
         delta = q_cmd - joint_pos[:, self._backend_legs]
         dq = joint_vel[:, self._backend_legs]
         raw_torque = (HIP_KNEE_KP * self._gain[:, 0] * delta
                       - HIP_KNEE_KD * self._gain[:, 1] * dq)
+        if self.randomize and self._wide:
+            raw_torque *= self._motor_strength
         if getattr(self, "drive_window", None) is not None:
             self.drive_window.command(raw_torque, dq)
         torque = raw_torque.clamp(-self._max_effort, self._max_effort)

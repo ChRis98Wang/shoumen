@@ -15,7 +15,7 @@ from shoumen.learning.bezier_metrics import TOLERANCE_M
 from shoumen.learning.front_pair import ALIGNMENT_TOLERANCE_M, GAP_TOLERANCE_M
 from shoumen.learning.grip_v2 import GRIP
 from shoumen.learning.motion import SKILL_NAMES
-from shoumen.timing import KEY_STEPS, PREPARATION_STEPS
+from shoumen.timing import KEY_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, PREPARATION_STEPS
 
 FAILURES = (None, "fall", "self_contact", "tracking_error", "simulation_invalid")
 STAGES = ("wait", "skill", "recover")
@@ -44,6 +44,35 @@ def recovery_stats(recovered, clean_timeout):
     )
 
 
+def landing_diagnostics(trace, i, key, search_end, stop):
+    """Use complete 0.5 s paths, with no interpolation over gaps in observed load."""
+    intervals = CONTROL_HZ // 2
+    paths = []
+    touchdowns = 0
+    for toe in range(2):
+        loaded = trace["foot_load"][i, :stop, toe]
+        # Include a touchdown exactly on the key frame.
+        window = loaded[key-1:search_end]
+        edges = np.flatnonzero(~window[:-1] & window[1:])
+        if edges.size:
+            anchor = key + int(edges[0])
+            touchdowns += 1
+        elif stop >= search_end and loaded[key:search_end].all():
+            anchor = key  # continuous support on the other front foot
+        else:
+            continue
+        end = anchor + intervals + 1
+        if end > stop:
+            continue
+        contact = loaded[anchor:end]
+        pairs = contact[:-1] & contact[1:]
+        if pairs.any():
+            xy = trace["toe_xyz_m"][i, anchor:end, toe, :2]
+            paths.append(float(np.linalg.norm(np.diff(xy, axis=0)[pairs], axis=1).sum(dtype=np.float64)))
+    return dict(landing_front_touchdowns=touchdowns if stop > key else None,
+                landing_front_slip_m=max(paths) if touchdowns and len(paths) == 2 else None)
+
+
 def drive_diagnostics(row, trace, i, start, stop):
     """Summarize measured control windows only, excluding invalid states and reset padding."""
     landing = start + SKILL_STEPS
@@ -60,6 +89,11 @@ def drive_diagnostics(row, trace, i, start, stop):
         return float(values.mean(dtype=np.float64)) if values is not None else None
 
     descent = signal("grip_base_speed_z", slice(landing, stress.stop))
+    drift = None
+    if tail is not None and not row["terminated"] and "base_xy_m" in trace:
+        # 51 samples span exactly 50 control intervals.
+        xy = trace["base_xy_m"][i]
+        drift = float(np.linalg.norm(xy[stop-1] - xy[tail.start-1]))
     ready = no_limits = None
     if "strict_facing_pass" in row and all(name in trace for name in (
         "grip_support_duty", "grip_drive_saturation", "grip_drive_overspeed", "grip_base_speed_xy", "grip_base_speed_z"
@@ -74,7 +108,8 @@ def drive_diagnostics(row, trace, i, start, stop):
         no_limits = bool(ready and not trace["grip_drive_saturation"][i, :stop].any()
                          and not trace["grip_drive_overspeed"][i, :stop].any())
     return dict(
-        ready_without_limits=no_limits,
+        **landing_diagnostics(trace, i, start + row["key_step"] - 1, landing + CONTROL_HZ // 2, stop),
+        last_second_base_drift_m=drift, ready_without_limits=no_limits,
         stress_controls=max(0, stress.stop - stress.start),
         stress_saturation_fraction=mean("grip_drive_saturation", stress),
         stress_overspeed_fraction=mean("grip_drive_overspeed", stress),
@@ -146,6 +181,15 @@ def score_batch(cfg, trace, spec):
                    restitution=float(cfg["restitution"][i]) if "restitution" in cfg else None,
                    pulse_tick=int(cfg["pulse_tick"][i]) if "pulse_tick" in cfg else None,
                    kp_mean_scale=float(cfg["gain"][i, 0].mean()), kd_mean_scale=float(cfg["gain"][i, 1].mean()))
+        if "action_delay_ticks" in cfg:
+            ticks = int(cfg["action_delay_ticks"][i])
+            row.update(action_delay_ticks=ticks, action_delay_frames=ticks / PHYSICS_STEPS_PER_CONTROL,
+                       action_delay_ms=1000 * ticks / PHYSICS_HZ,
+                       feedback_delay_ms=1000 * row["delay_frames"] / CONTROL_HZ)
+        if "motor_strength" in cfg:
+            row.update(payload_kg=float(cfg["payload_kg"][i]), rolling_friction=float(cfg["rolling_friction"][i]),
+                       motor_strength_mean=float(cfg["motor_strength"][i].mean()),
+                       pd_bias_max_abs_rad=float(np.abs(cfg["pd_bias_rad"][i]).max()))
         row.update({k: episode[k] for k in (
             "skill_completed", "skill_motion_pass", "measured_skill_steps", "tracking_error_sum_m",
             "tracking_error_mean_m", "tracking_error_max_m", "airborne_control_windows",
@@ -232,7 +276,7 @@ def _deployment(rows):
         total = sum(r["stress_controls"] * r[key] for r in measured)
         result[key] = dict(controls=count, mean=total/count if count else None)
     for key in ("first_stable_s", "last_second_support_duty", "last_second_base_speed_xy_m_s",
-                "landing_peak_descent_m_s"):
+                "landing_peak_descent_m_s", "landing_front_slip_m", "last_second_base_drift_m"):
         data = [r[key] for r in rows if r.get(key) is not None]
         result[key] = dict(episodes=len(data), median=statistics.median(data) if data else None)
     return result
@@ -242,19 +286,25 @@ def _dr_bins(rows):
     """Marginal strata, not controlled interventions. The two delay sources act in series."""
     bins = {}
     for row in rows:
-        delay = (row["delay_frames"], row.get("action_delay_frames"))
-        bins.setdefault(("delay", delay), []).append(row)
+        wide = "action_delay_ticks" in row
+        if wide:
+            delay = ("delay_ms", (row["feedback_delay_ms"], row["action_delay_ms"]))
+        else:
+            delay = ("delay", (row["delay_frames"], row.get("action_delay_frames")))
+        bins.setdefault(delay, []).append(row)
         mu = row.get("friction")
         if mu is not None:
             band = "lt1" if mu < 1 else "1_to_2.5" if mu < 2.5 else "ge2.5"
+            if wide and mu < 1:
+                band = "lt0.5" if mu < .5 else "0.5_to_1"
             bins.setdefault(("friction", band), []).append(row)
 
     def order(item):
         domain, value = item[0]
-        if domain == "delay":
+        if domain in ("delay", "delay_ms"):
             feedback, action = value
             return 0, feedback, -1 if action is None else action
-        return 1, ("lt1", "1_to_2.5", "ge2.5").index(value), 0
+        return 1, ("lt0.5", "0.5_to_1", "lt1", "1_to_2.5", "ge2.5").index(value), 0
 
     return [dict(domain=domain, value=value, episodes=len(group), ready_pass=_rate(group, "ready_pass"),
                  ready_without_limits=_rate(group, "ready_without_limits"),

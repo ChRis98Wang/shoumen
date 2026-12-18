@@ -83,7 +83,13 @@ def _initial(env, spec):
                   gap=_numpy(core._gap_command)[keep], delay=_numpy(core._delay)[keep],
                   initial_yaw_rad=_numpy(core._initial.rpy[:, 2])[keep],
                   height=_numpy(core._initial_height)[keep], gain=_numpy(body._gain)[keep])
-    if getattr(core, "_action_delay", None) is not None:
+    if getattr(body, "_action_delay_ticks", None) is not None:
+        # This preset delays the target at the PD clock. The legacy 50 Hz
+        # transport bit on core stays false, even for a full 20 ms delay.
+        config.update(action_delay_ticks=_numpy(body._action_delay_ticks)[keep],
+                      motor_strength=_numpy(body._motor_strength)[keep], pd_bias_rad=_numpy(body._pd_bias)[keep],
+                      payload_kg=_numpy(body._payload_kg)[keep], rolling_friction=_numpy(body._rolling)[keep])
+    elif getattr(core, "_action_delay", None) is not None:
         config["action_delay"] = _numpy(core._action_delay)[keep]
     if getattr(core, "_sensor_bias", None) is not None:
         config["sensor_bias"] = _numpy(core._sensor_bias)[keep]
@@ -152,6 +158,8 @@ def collect(env, actors, spec, *, progress=None, no_pulse=False, on_reset=None):
         done = terminated | truncated
         reward, terms = score_window(rewarder, info, skills, terminated, truncated, info["simulation_invalid"])
         fields = {name: info[name] for name in FIELDS}
+        if "base_xy_m" in info:
+            fields["base_xy_m"] = info["base_xy_m"]
         # Minimal kinematic test adapters have no instrumented PD ticks.
         if hasattr(env.body, "drive_window"):
             fields.update({name: info[name] for name in DRIVE_FIELDS if name in info})
@@ -187,6 +195,8 @@ def validate_trace(config, trace):
     if np.any(trace["truncated"] & (t != EPISODE_STEPS - 1)):
         raise ValueError("Unexpected early timeout")
     valid &= ~trace["simulation_invalid"]
+    if "base_xy_m" in trace and trace["base_xy_m"].shape != (*valid.shape, 2):
+        raise ValueError("Expected one horizontal base position per control window")
     for name in DRIVE_FIELDS:
         if name not in trace:
             continue
