@@ -1,4 +1,4 @@
-"""Old Keeper milestones load on the reviewed DR extension, without relabelling weights."""
+"""Only explicit three-skill PPO transfers cross the recovery-controller boundary."""
 
 import json
 from contextlib import nullcontext
@@ -13,14 +13,15 @@ from shoumen.evaluate_skills import SKILL_IDS, _frozen_identity, load_policy
 from shoumen.learning.imitation import (
     KEEPER_V1, imitation_identity, saved_imitation_identity, verify_imitation_identity,
 )
-from shoumen.learning.keeper_compat import verify_runtime_imitation_identity
+from shoumen.learning.keeper_compat import verify_deploy_parent, verify_runtime_imitation_identity
 from shoumen.learning.motion import SKILL_NAMES
-from shoumen.learning.policy import Policy
-from shoumen.learning.reward_profiles import FIFTY_HZ, reward_identity
-from shoumen.learning.rsl_models import _ACTOR_KEYS, _CRITIC_KEYS
+from shoumen.learning.reward_profiles import FIFTY_HZ, reward_file_digest, reward_identity
 from shoumen.play_skills import load_skill_actors
 from shoumen.sim.tracker_dr import request
 from shoumen.train_gpu import _publish_round
+
+
+WIDE = "5c1c206d7ecdb0a847d7e1b11f3efd70cfc0ebedd2044b0b78f9067b353e2dad"
 
 
 @pytest.fixture
@@ -40,8 +41,10 @@ def test_compatibility_is_one_way_and_only_at_runtime(original):
     current = imitation_identity(KEEPER_V1)
     saved = saved_imitation_identity(original)
     assert saved != current
-    # A frozen policy can also be evaluated under nominal or baseline DR.
-    assert _frozen_identity(original, "old") == saved
+    # The previous DR-only revision could interpret the earlier controller.
+    assert verify_runtime_imitation_identity(original, dict(current, imitation_controller_sha256=WIDE), "old") == saved
+    with pytest.raises(ValueError, match="fingerprints differ"):
+        _frozen_identity(original, "old")
     with pytest.raises(ValueError, match="fingerprints differ"):
         verify_imitation_identity(original, current, "mixed generation")
     with pytest.raises(ValueError, match="fingerprints differ"):
@@ -53,87 +56,134 @@ def test_compatibility_is_one_way_and_only_at_runtime(original):
 @pytest.mark.parametrize("key,wrong", [
     ("trainer", "external"), ("imitation_reference_sha256", "a" * 64),
     ("imitation_controller_sha256", "b" * 64), ("imitation_reward_sha256", "c" * 64),
-    ("imitation_action_scale_rad", [1.] * 12),
+    ("imitation_action_scale_rad", [1.] * 12), ("reward_profile_sha256", "e" * 64),
+    ("physics_hz", 1000), ("control_hz", 30),
 ])
 def test_compatibility_retains_identity_checks(original, key, wrong):
-    with pytest.raises(ValueError, match="fingerprints differ"):
-        _frozen_identity(original | {key: wrong}, "bad")
+    with pytest.raises(ValueError):
+        verify_deploy_parent(original | {key: wrong}, imitation_identity(KEEPER_V1), reward_identity(FIFTY_HZ), "bad")
 
 
-def test_old_deploy_run_and_explicit_wide_import(original, tmp_path, monkeypatch):
+@pytest.mark.parametrize("preset", ["deploy", "deploy-wide"])
+def test_explicit_keeper_transfer_and_restart(original, tmp_path, monkeypatch, preset):
+    if preset == "deploy-wide":
+        original = dict(original, imitation_controller_sha256=WIDE)
+    # Real 438-input RSL-RL actors, critics and Adam state, without a GPU or physics.
+    fork_rng = torch.random.fork_rng
+    monkeypatch.setattr(torch.random, "fork_rng", lambda devices: fork_rng(devices=[]))
+    root = tmp_path / "parent"
+    root.mkdir()
+    output = tmp_path / "recovery"
+    output.mkdir()
     urdf = tmp_path / "robot.urdf"
     urdf.write_text("<robot />")
+    device = torch.device("cpu")
+    obs = torch.zeros(6, 438)
+    slices = {skill: slice(2*i, 2*i+2) for i, skill in enumerate(SKILL_IDS)}
+    env = SimpleNamespace(reset=lambda: obs, skill_slices=slices)
     factory = Mock(side_effect=RuntimeError("stop before simulation"))
 
-    def start(output, *, preset=None, parent=None, scratch=False):
-        output.mkdir(exist_ok=True)
-        with pytest.raises(RuntimeError, match="stop before simulation"):
-            rsl_runner._train_locked(
-                SKILL_IDS, output, None, resume_from=parent, total_updates=6, steps_per_skill=None,
-                num_envs=48, horizon=40, device=torch.device("cpu"), seed=None, skill_seeds=None, nominal=None, urdf=urdf,
-                milestone_base=None, milestone_every=None, env_factory=factory, view_skill=None, physics="newton",
-                imitation_mode=None, agent_cfg={"actor": {}, "critic": {}, "algorithm": {}} if scratch else None,
-                tracker_dr=request(preset),
-            )
-        run = json.loads((output / "run.json").read_text())
-        assert factory.call_args.kwargs["tracker_dr"] == run["tracker_dr"]
-        return run
+    def start(directory, source=None, selected=SKILL_IDS):
+        return rsl_runner._train_locked(
+            selected, directory, None, resume_from=source, total_updates=22750, steps_per_skill=None,
+            num_envs=6, horizon=40, device=device, seed=None, skill_seeds=None, nominal=None, urdf=urdf,
+            milestone_base=None, milestone_every=None, env_factory=factory, view_skill=None, physics="newton",
+            imitation_mode=None, agent_cfg=None, tracker_dr=request("deploy-wide"),
+        )
 
-    root = tmp_path / "deploy"
-    run = start(root, preset="deploy", scratch=True) | original
-    (root / "run.json").write_text(json.dumps(run))
+    configs = rsl_runner._lane_configs(SKILL_IDS, [None]*3, None, device, 40, None, None, 250,
+                                       rsl_runner.NEWTON_BATCH_TASK_ID, reward_profile=FIFTY_HZ)
     lanes = []
-    state = Policy(438).state_dict()
+    identity = dict(original, tracker_dr=request(preset))
     for skill in SKILL_IDS:
-        name = SKILL_NAMES[skill]
-        entry = dict(checkpoint=name + ".pt", seed=42, updates=5, sample_steps=80)
-        info = dict(original, **entry, tracker_dr=request("deploy"), format_version=1, skill_id=skill, obs_dim=438,
-                    rsl_updates=5, rsl_sample_steps=80, completed_episodes=1, simulator={"backend": "newton"},
-                    urdf=run["urdf"], urdf_sha256=run["urdf_sha256"], randomize=True, last_metric=None,
-                    agent_cfg=run["agent_cfgs"][name])
-        torch.save(dict(infos=info, iter=4, actor_state_dict={k: state[v] for k, v in _ACTOR_KEYS.items()},
-                        critic_state_dict={k: state[v] for k, v in _CRITIC_KEYS.items()}), root / entry["checkpoint"])
-        lanes.append(SimpleNamespace(name=name, updates=5, metadata=Mock(return_value=entry)))
-    _publish_round(root, lanes, run, 6, force_milestone=True)
-    frozen = root / "milestones/update_0000005"
-    _, actors, metadata = load_skill_actors(frozen)
-    assert len(actors) == 3
-    assert all(saved_imitation_identity(m) == saved_imitation_identity(original) for m in metadata.values())
-    for key, value, error in [("control_hz", 30, "500 Hz"), ("reward_profile_sha256", "d" * 64, "Reward profile")]:
-        payload = torch.load(frozen / "sidestep.pt", weights_only=True)
-        payload["infos"][key] = value
-        torch.save(payload, tmp_path / "bad.pt")
-        with pytest.raises(ValueError, match=error):
-            load_policy(tmp_path / "bad.pt", SKILL_IDS[0])
-    assert start(root) == run
-    with pytest.raises(ValueError, match="Tracker DR changed"):
-        start(root, preset="deploy-wide")
-
-    wide = tmp_path / "wide"
-    resumed = start(wide, preset="deploy-wide", parent=frozen)
+        lane = rsl_runner._Lane.create(skill, configs[SKILL_NAMES[skill]], device, slices[skill], obs, {}, root, None)
+        # Populate actual per-parameter moments on a synthetic rollout. Only
+        # the saved counters and parent identity stand in for the field run.
+        alg = lane.algorithm
+        sample = rsl_runner._policy_observations(obs[slices[skill]])
+        with torch.no_grad():
+            for _ in range(40):
+                actions = alg.act(sample)
+                alg.process_env_step(sample, -actions.square().mean(1), torch.zeros(2, dtype=torch.bool), {})
+            alg.compute_returns(sample)
+        alg.update()
+        lane.updates = lane.rsl_updates = 22750
+        lane.sample_steps = lane.rsl_sample_steps = 500000
+        lane.last_metric = {"previous": True}
+        lane.checkpoint(root, urdf, reward_file_digest(urdf), True, {"backend": "newton"}, identity)
+        lanes.append(lane)
+    run = dict(identity, milestone_base=0, milestone_every=250)
+    (root / "run.json").write_text(json.dumps(run))
+    _publish_round(root, lanes, run, 23000)
+    frozen = root / "milestones/update_0022750"
+    with pytest.raises(ValueError, match="fingerprints differ"):
+        load_skill_actors(frozen)
+    with pytest.raises(ValueError, match="fingerprints differ"):
+        start(root)
+    with pytest.raises(ValueError, match="synchronized three-skill"):
+        start(output, frozen, SKILL_IDS[:1])
+    factory.assert_not_called()
+    with pytest.raises(RuntimeError, match="stop before simulation"):
+        start(output, frozen)
+    resumed = json.loads((output / "run.json").read_text())
     assert resumed["tracker_dr"] == request("deploy-wide")
     assert saved_imitation_identity(resumed) == imitation_identity(KEEPER_V1)
-    assert start(wide) == resumed  # restart after writing run.json but before saving local weights
-    # Stop immediately before the first local checkpoint write. The old
-    # metric must not enter this run's JSONL as a deploy-wide sample.
-    env = SimpleNamespace(reset=lambda: torch.zeros(48, 438), skill_slices=dict.fromkeys(SKILL_IDS))
+    assert resumed["reward_profile_sha256"] == reward_identity(FIFTY_HZ)["reward_profile_sha256"]
+    assert resumed["keeper_transfer"]["reward_profile_sha256"] == original["reward_profile_sha256"]
+    assert resumed["keeper_transfer"]["updates"] == 22750
+    assert resumed["keeper_transfer"]["source"] == str(frozen)
+
+    # Retry after writing run.json but before the first local generation.
+    jump = frozen / "jump.pt"
+    raw = jump.read_bytes()
+    state = torch.load(jump, weights_only=True)
+    state["optimizer_state_dict"]["state"].popitem()
+    torch.save(state, jump)
+    with pytest.raises(ValueError, match="complete 50 Hz Keeper PPO"):
+        start(output)
+    jump.write_bytes(raw)
+    manifest = frozen / "manifest.json"
+    old = manifest.read_text()
+    manifest.write_text(old + "\n")
+    with pytest.raises(ValueError, match="keeper_transfer"):
+        start(output)
+    manifest.write_text(json.dumps(json.loads(old) | {"tracker_dr": request("baseline")}))
+    with pytest.raises(ValueError, match="disagree on Tracker DR"):
+        start(output)
+    manifest.write_text(old)
+
     factory.side_effect = None
     factory.return_value = nullcontext(env)
-    create = Mock(side_effect=lambda skill, *_: SimpleNamespace(name=SKILL_NAMES[skill], updates=5, last_metric={}))
-    commit = Mock(side_effect=RuntimeError("stop before simulation"))
-    monkeypatch.setattr(rsl_runner._Lane, "create", create)
-    monkeypatch.setattr(rsl_runner, "_commit_generation", commit)
-    assert start(wide) == resumed
-    imported = commit.call_args.args[1]
-    assert len(imported) == 3
-    for lane in imported:
-        assert lane.last_metric is None and lane.origin["tracker_dr"] == request("deploy")
-        assert lane.origin["imitation_controller_sha256"] == original["imitation_controller_sha256"]
+    result = start(output)
+    assert result["updates"] == 22750
+    assert factory.call_args.kwargs["tracker_dr"] == request("deploy-wide")
+    for lane in lanes:
+        name = lane.name + ".pt"
+        before = torch.load(frozen / name, weights_only=True)
+        after = torch.load(output / name, weights_only=True)
+        assert after["iter"] == before["iter"] == 22749
+        for k in ("actor_state_dict", "critic_state_dict", "optimizer_state_dict"):
+            torch.testing.assert_close(after[k], before[k], atol=0, rtol=0)
+        info = after["infos"]
+        for k in ("torch_rng_state", "cuda_rng_state", "sample_steps", "updates", "completed_episodes"):
+            torch.testing.assert_close(info[k], before["infos"][k])
+        assert info["last_metric"] is None and info["origin"]["kind"] == "keeper_transfer"
+        assert info["origin"]["imitation_controller_sha256"] == original["imitation_controller_sha256"]
+        assert info["origin"]["tracker_dr"] == identity["tracker_dr"]
+        assert resumed["keeper_transfer"]["checkpoint_sha256"][name] == reward_file_digest(frozen / name)
+        assert not (output / (lane.name + ".jsonl")).exists()
 
-    manifest = frozen / "manifest.json"
-    manifest.write_text(json.dumps(json.loads(manifest.read_text()) | {"tracker_dr": request("deploy-wide")}))
-    with pytest.raises(ValueError, match="disagree on Tracker DR"):
-        start(tmp_path / "mixed", preset="deploy-wide", parent=frozen)
+    # Once local checkpoints exist the parent is not required on restart.
+    frozen.rename(frozen.with_name("archived"))
+    assert start(output) == result
+    snapshot = output / "milestones/update_0022750"
+    assert len(load_skill_actors(snapshot)[1]) == 3
+    payload = torch.load(snapshot / "sidestep.pt", weights_only=True)
+    for key, value, error in [("control_hz", 30, "500 Hz"), ("reward_profile_sha256", "d" * 64, "Reward profile")]:
+        invalid = dict(payload, infos=payload["infos"] | {key: value})
+        torch.save(invalid, tmp_path / "bad.pt")
+        with pytest.raises(ValueError, match=error):
+            load_policy(tmp_path / "bad.pt", SKILL_IDS[0])
 
 
 def test_python_entry_defaults_only_fresh_randomized_keeper_to_wide(tmp_path, monkeypatch):
@@ -146,7 +196,7 @@ def test_python_entry_defaults_only_fresh_randomized_keeper_to_wide(tmp_path, mo
     monkeypatch.setattr(rsl_runner, "_train_locked", start)
     rsl_runner.train_rsl_gpu()
     output = start.call_args.args[1]
-    assert output == tmp_path / "runs/50-recovery-wide"
+    assert output == tmp_path / "runs/50-recovery-realign"
     assert start.call_args.kwargs["tracker_dr"] == request("deploy-wide")
     for options in ({"nominal": True}, {"resume_from": tmp_path / "frozen"}):
         rsl_runner.train_rsl_gpu(**options)

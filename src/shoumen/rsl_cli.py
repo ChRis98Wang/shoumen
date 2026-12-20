@@ -17,7 +17,7 @@ from shoumen.tasks.goalkeeper_direct.config.t1 import NEWTON_BATCH_TASK_ID, NEWT
 from shoumen.train import TRAINABLE_SKILLS
 
 
-DEFAULT_RUN = Path("runs/50-recovery-wide")
+DEFAULT_RUN = Path("runs/50-recovery-realign")
 
 
 def main(argv=None, *, native_kit=False):

@@ -37,10 +37,10 @@ class GripSettings:
     steady_steps: int = 2 * CONTROL_HZ
     steady_gain: float = 1.2 / CONTROL_HZ
     late_steady_gain: float = 0.42 / CONTROL_HZ
-    late_hold_gain: float = 0.36 / CONTROL_HZ
+    late_hold_gain: float = 0.24 / CONTROL_HZ
     # Provisional shaping scales for simulation, independent of the
     # acceptance thresholds and the actuator limits supplied by the model.
-    ready_gain: float = 0.36 / CONTROL_HZ
+    ready_gain: float = 0.48 / CONTROL_HZ
     intercept_ready_bonus: float = 0.75
     ready_support_duty: float = 0.80
     ready_speed_xy_mps: float = 0.20
@@ -60,8 +60,19 @@ class GripSettings:
     target_rate_scale: float = 2.5
     heading_tolerance_rad: float = radians(30)
     stable_tail_steps: int = CONTROL_HZ
-    stable_tail_bonus: float = 1.00
-    heading_tail_bonus: float = 0.25
+    stable_tail_bonus: float = 0.50
+    heading_tail_bonus: float = 0.75
+    # Shaping parameters, never acceptance thresholds or hardware limits.
+    yaw_turn_rate: float = 1.5
+    yaw_rate_scale: float = 1.5
+    steering_fraction: float = 0.20
+    slip_scale_mps: float = 0.25
+    slip_cost: float = 0.75 / CONTROL_HZ
+    streak_grace_ms: float = 4.0
+    streak_full_ms: float = 20.0
+    streak_cost_fraction: float = 0.12
+    gap_bias_half_window: int = 2
+    gap_bias_cost: float = 0.14
     fall_cost: float = 2.5
     self_contact_cost: float = 1.5
     lost_track_cost: float = 1.0
@@ -92,7 +103,11 @@ def posture_terms(
     """
     roll, pitch, yaw = rpy_delta.unbind(-1)
     yaw = torch.atan2(yaw.sin(), yaw.cos())
-    facing = _near(yaw, GRIP.heading_tolerance_rad)
+    facing = 0.7 * _near(yaw, GRIP.heading_tolerance_rad) + 0.15 * (1 + yaw.cos())
+    # World vertical spin should settle near zero when aligned. Away from
+    # zero prefer a moderate turn back, symmetrically for both directions.
+    turn_error = omega[:, 2] + GRIP.yaw_turn_rate * yaw.sin()
+    steering = _near(turn_error, GRIP.yaw_rate_scale)
     angular_speed = omega.norm(dim=-1)
     turn = _near(angular_speed, 5.0)
     upright = _near(torch.hypot(roll, pitch), radians(25))
@@ -108,7 +123,7 @@ def posture_terms(
         + 0.20 * turn
     )
     landing = (
-        0.25 * upright + 0.20 * height + 0.25 * turn + 0.20 * facing + 0.10 * support
+        0.22 * upright + 0.18 * height + 0.20 * turn + 0.30 * facing + 0.10 * support
     )
     # The worst joint determines acceptance. Still reward progress on each
     # other joint while that same joint remains the limiting one.
@@ -122,7 +137,7 @@ def posture_terms(
         up_z = roll.cos() * pitch.cos()
     level = (1 + (1 - up_z.clamp(-1, 1)) / (1 - cos(GRIP.tilt_scale_rad))).reciprocal()
     standing_height = _near(height_error, GRIP.height_scale_m)
-    body = 0.30 * level + 0.25 * standing_height + 0.35 * support.square() + 0.10 * facing
+    body = 0.25 * level + 0.20 * standing_height + 0.30 * support.square() + 0.25 * facing
     angular_still = _near(angular_speed, GRIP.angular_rate_scale)
     joint_still = (
         torch.ones_like(level) if joint_velocity is None
@@ -149,6 +164,8 @@ def posture_terms(
         "grip_joint_still": joint_still,
         "grip_target_still": target_still,
         "grip_facing": yaw.abs() <= GRIP.heading_tolerance_rad,
+        "grip_steering": steering,
+        "grip_yaw_abs_rad": yaw.abs(),
     }
 
 
@@ -214,7 +231,7 @@ class GripRewardV2(BezierReward):
         dense = recovery * ramp * rate
         stance, joints = info["grip_stance"], info["grip_joint_return"]
         # The base scorer counts this sample below, then resets finished rows.
-        # A one-second stand earns full posture credit at any heading.
+        # Retain a partial stand bonus even for a missed interception or turn.
         stable = info["recovered"] & recovery
         hold = stable & (self._recovery_streak >= BASE.stable_recovery_steps - 1)
         stand_held = truncated & stable & (self._recovery_streak >= cfg.stable_tail_steps - 1)
@@ -264,6 +281,30 @@ class GripRewardV2(BezierReward):
             cfg.drive_move_cost * (preparing | active) + cfg.drive_recovery_cost * recovery
             + cfg.drive_cost_fraction * (BASE.active_step_gain * distance * active + landing + posture)
         )
+        # The commanded opening/closing trajectory stays unchanged. Correct
+        # the observed directional bias only within two controls of the key.
+        key_weight = (1 - (age - key).abs() / (cfg.gap_bias_half_window + 1)).clamp_min(0)
+        gap_delta = info["pair_gap_actual_m"] - info["pair_gap_target_m"]
+        gap_bias = torch.where(skill == DIVE, gap_delta, -gap_delta).clamp_min(0)
+        gap_window = active & ((skill == DIVE) | (skill == JUMP))
+
+        # Keep pre-interception motion free. The slip signal averages ten
+        # ticks including zero for unloaded feet, independent of foot roll.
+        after_key = active & (age > key)
+        if "grip_front_slip_mps" in info:
+            slip = info["grip_front_slip_mps"]
+            slip_cost = cfg.slip_cost * (after_key | early) * (1 - _near(slip, cfg.slip_scale_mps))
+            longest = torch.maximum(info["grip_torque_streak_ms"], info["grip_speed_streak_ms"])
+            span_ms = cfg.streak_full_ms - cfg.streak_grace_ms
+            sustained = ((longest - cfg.streak_grace_ms) / span_ms).clamp(0, 1)
+        else:
+            # Kinematic adapters have no physics ticks. Native training
+            # rejects missing measurements before this scorer runs.
+            slip_cost = sustained = torch.zeros_like(error)
+        # Steer once the interception has passed. Charge a fraction of
+        # earned tracking/landing credit so failure cannot avoid a long debt.
+        steering_budget = BASE.active_step_gain * distance * after_key + landing + posture
+        stress_budget = BASE.active_step_gain * distance * active + landing + posture
         # Physical failure IDs are the native fall, self-contact, tracking
         # error. A numeric fault is rejected and never receives a penalty.
         failure = info["failure"]
@@ -273,6 +314,13 @@ class GripRewardV2(BezierReward):
             + cfg.lost_track_cost * (failure == 3)
         )
         terms = {
+            "grip_gap_bias_penalty": -cfg.gap_bias_cost * gap_window * key_weight * (
+                1 - _near(gap_bias, GAP_TOLERANCE_M)
+            ),
+            "grip_slip_penalty": -slip_cost,
+            "grip_steering_penalty": -cfg.steering_fraction * steering_budget * (1 - info["grip_steering"]),
+            "grip_streak_penalty": -sustained * (cfg.streak_cost_fraction * stress_budget
+                                                + 0.20 * cfg.drive_move_cost * preparing),
             "grip_opening_bonus": opening_gain * distance * opening,
             "grip_joint_key_bonus": cfg.joint_key_bonus * (at_key & pair_ok),
             "grip_air_bonus": cfg.jump_return_gain

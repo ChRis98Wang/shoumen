@@ -23,7 +23,8 @@ FIELDS = (
 )
 # Optional for earlier saved traces. These are pre-reset diagnostics, never observations.
 DRIVE_FRACTIONS = ("grip_drive_saturation", "grip_drive_overspeed", "grip_support_duty")
-DRIVE_FIELDS = (*DRIVE_FRACTIONS, "grip_base_speed_xy", "grip_base_speed_z")
+DRIVE_STREAKS = ("grip_torque_streak_ms", "grip_speed_streak_ms")
+DRIVE_FIELDS = (*DRIVE_FRACTIONS, "grip_base_speed_xy", "grip_base_speed_z", "grip_front_slip_mps", *DRIVE_STREAKS)
 
 
 def trial_plan(num_envs, trials_per_side, seed):
@@ -205,8 +206,10 @@ def validate_trace(config, trace):
         data = trace[name][valid]
         if name in DRIVE_FRACTIONS and ((data < 0) | (data > 1 + 1e-6)).any():
             raise ValueError(f"Out-of-range {name} fraction")
-        if name == "grip_base_speed_xy" and (data < 0).any():
-            raise ValueError("Negative horizontal speed")
+        if name in ("grip_base_speed_xy", "grip_front_slip_mps", *DRIVE_STREAKS) and (data < 0).any():
+            raise ValueError(f"Negative {name}")
+        if name in DRIVE_STREAKS and (valid & (trace[name] > (t + 1) * (1000 / CONTROL_HZ))).any():
+            raise ValueError(f"{name} exceeds elapsed time since reset")
     for name, data in trace.items():
         if data.dtype.kind == "f" and not np.isfinite(data[valid]).all():
             raise FloatingPointError(f"Nonfinite {name} in a valid control window")

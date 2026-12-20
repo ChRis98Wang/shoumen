@@ -22,6 +22,7 @@ from shoumen.sim.randomization import (
 )
 
 _WIDE_SEED_XOR = 0xA54FF53A
+_SLIP_MIN_NORMAL_N = 2.0  # Ignore grazing contacts without changing the support test.
 
 
 class T1NewtonContacts(NamedTuple):
@@ -49,6 +50,10 @@ def _contact_bits(
     count: wp.array[int], first_shape: wp.array[int], second_shape: wp.array[int],
     forces: wp.array[wp.spatial_vector], shape_body: wp.array[int], ground: wp.array[bool],
     body_lane: wp.array[int], body_support_bit: wp.array[int], output: wp.array[int],
+    point0: wp.array[wp.vec3], point1: wp.array[wp.vec3],
+    offset0: wp.array[wp.vec3], offset1: wp.array[wp.vec3], normal: wp.array[wp.vec3],
+    pose: wp.array[wp.transform], velocity: wp.array[wp.spatial_vector],
+    com: wp.array[wp.vec3], slip: wp.array[float],
 ):
     i = wp.tid()
     if i >= count[0]:
@@ -68,12 +73,34 @@ def _contact_bits(
         lane_a = body_lane[ba]
     if bb >= 0:
         lane_b = body_lane[bb]
-    if lane_a >= 0 and ground[b]:
-        wp.atomic_or(output, lane_a, body_support_bit[ba])
-    elif lane_b >= 0 and ground[a]:
-        wp.atomic_or(output, lane_b, body_support_bit[bb])
-    elif lane_a >= 0 and lane_a == lane_b:
-        wp.atomic_or(output, lane_a, 32)
+    body = ba
+    lane = lane_a
+    if not (lane_a >= 0 and ground[b]):
+        if lane_b >= 0 and ground[a]:
+            body = bb
+            lane = lane_b
+        else:
+            if lane_a >= 0 and lane_a == lane_b:
+                wp.atomic_or(output, lane_a, 32)
+            return
+    bit = body_support_bit[body]
+    wp.atomic_or(output, lane, bit)
+    if slip and (bit == 1 or bit == 2):
+        n = normal[i]
+        if wp.abs(wp.dot(force, n)) < _SLIP_MIN_NORMAL_N:
+            return
+        # Newton XPBD's friction anchor includes finite contact thickness.
+        # Use the randomized local COM and rotate the lever arm into world
+        # coordinates. This avoids subtracting large cloned world positions.
+        anchor = point0[i] + offset0[i]
+        if body == bb:
+            anchor = point1[i] + offset1[i]
+        r = wp.transform_vector(pose[body], anchor - com[body])
+        twist = velocity[body]
+        v = wp.spatial_top(twist) + wp.cross(wp.spatial_bottom(twist), r)
+        # The registered Ground is stationary. Keep the fastest loaded
+        # front contact across both feet and all manifold points in the lane.
+        wp.atomic_max(slip, lane, wp.length(v - wp.dot(v, n) * n))
 
 
 @wp.kernel(enable_backward=False)
@@ -227,6 +254,7 @@ class T1NewtonBody:
         self._support_bit = wp.array(support_bit, dtype=wp.int32, device=model.device)
         self._base_ids = wp.array(base_ids, dtype=wp.int32, device=model.device)
         self._contact_bits = wp.zeros(self.num_envs, dtype=wp.int32, device=model.device)
+        self._front_slip = wp.zeros(self.num_envs, dtype=wp.float32, device=model.device)
         self._foot_bits = torch.tensor((1, 2, 4, 8), device=self.device, dtype=torch.int32)
         # Exactly one small official sensor turns on the manager's force refresh.
         # Actual classification below reads the one shared Newton contact buffer.
@@ -521,15 +549,27 @@ class T1NewtonBody:
         """Read per-lane ground support and actual same-robot link contacts."""
         contacts = self.manager.get_contacts()
         self._contact_bits.zero_()
+        record_slip = getattr(getattr(self, "drive_window", None), "slip", None)
+        if record_slip is not None:
+            state = self.manager.get_state_0()
+            self._front_slip.zero_()
+            slip_inputs = (contacts.rigid_contact_point0, contacts.rigid_contact_point1,
+                           contacts.rigid_contact_offset0, contacts.rigid_contact_offset1,
+                           contacts.rigid_contact_normal, state.body_q, state.body_qd,
+                           self.model.body_com, self._front_slip)
+        else:
+            slip_inputs = (None,) * 9
         wp.launch(
             _contact_bits, contacts.rigid_contact_max,
             inputs=[contacts.rigid_contact_count, contacts.rigid_contact_shape0, contacts.rigid_contact_shape1,
                     contacts.force, self.model.shape_body, self._ground, self._body_lane, self._support_bit,
-                    self._contact_bits],
+                    self._contact_bits, *slip_inputs],
             device=self.model.device,
         )
         torch._assert_async(wp.to_torch(contacts.rigid_contact_count)[0] <= contacts.rigid_contact_max,
                             "Official Newton rigid contact buffer overflow")
+        if record_slip is not None:
+            record_slip(wp.to_torch(self._front_slip))
         bits = wp.to_torch(self._contact_bits)
         return T1NewtonContacts((bits[:, None] & self._foot_bits) != 0, (bits & 32) != 0, (bits & 16) != 0)
 

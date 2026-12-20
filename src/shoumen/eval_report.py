@@ -18,6 +18,12 @@ from shoumen.timing import ACTION_STEPS, CONTROL_HZ, EPISODE_STEPS, KEY_STEPS, P
 
 
 NATIVE_PROTOCOL = "native-keeper-50hz-v1"
+RECOVERY_DIAGNOSTICS = {
+    "landing_contact_slip_m": ("动作后前足接触点滑移 cm", 100),
+    "max_torque_streak_ms": ("最长连续力矩达限 ms", 1),
+    "max_speed_streak_ms": ("最长连续速度达限 ms", 1),
+    "last_second_max_yaw_error_deg": ("末秒最大偏航误差 °", 1),
+}
 VERIFY_STEPS = CONTROL_HZ // 10  # 100 ms, independent of training reward weights.
 
 
@@ -132,6 +138,22 @@ def _deployment_lines(report, labels):
             "每足取起点后 0.5 秒内相邻两帧均承重的足心水平路程之和，不跨越离地间隔，取两足较大值。"
             "两足均须有完整时间窗和有效承重帧对。50 Hz 足心位移只能估计滑移，也会包含足部转动。"
             "机身净漂移取正常到时前整整一秒的水平首尾位移。两项仅供诊断。", "",
+        ]
+    if any(overall["deployment"].get(key, {}).get("episodes") for key in RECOVERY_DIAGNOSTICS):
+        headers = [title for title, _ in RECOVERY_DIAGNOSTICS.values()]
+        lines.extend(["| 方向 | " + " | ".join(headers) + " |", "|---|" + "---:|" * len(headers)])
+        for row in [*report["table"], overall]:
+            values = [labels[row["side"]] + labels[row["skill"]] if "side" in row else "全部"]
+            for key, (_, scale) in RECOVERY_DIAGNOSTICS.items():
+                stat = row["deployment"].get(key)
+                values.append(f"{scale*stat['median']:.2f} / {scale*stat['p95']:.2f} ({stat['episodes']}/{row['episodes']})"
+                              if stat and stat["episodes"] else "—")
+            lines.append("| " + " | ".join(values) + " |")
+        lines += [
+            "", "每格为中位数 / 第 95 百分位数（有效回合数 / 总数）。动作结束后 0.5 秒内，每个物理步取两前足"
+            "承重接触点中最大的切向滑速，未接触时记零，再对时间积分。窗口不完整则缺测。"
+            "连续达限取回合实际观测期间单个腿关节最长的连续时间，可跨控制周期，提前结束只统计到最后有效步。"
+            "末秒偏航只取正常到时回合，使用相对初始朝向的最短角度绝对值。以上诊断不改变评分。", "",
         ]
     groups = overall["dr_bins"]
     if len(groups) > 1:

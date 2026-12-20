@@ -33,7 +33,7 @@ def test_cli_starts_without_old_run_or_parent(trainer, tmp_path):
     rsl_cli.main(["--from-scratch", "--total-updates", "2"], native_kit=True)
     assert trainer.call_args.args == (TRAINABLE_SKILLS,)
     forwarded = trainer.call_args.kwargs
-    assert str(forwarded["output"]) == "runs/50-recovery-wide"
+    assert str(forwarded["output"]) == "runs/50-recovery-realign"
     assert forwarded["tracker_dr"] == {"preset": "deploy-wide", "disable": []}
     assert forwarded["imitation_mode"] == KEEPER_V1 and forwarded["reward_profile"] == FIFTY_HZ
     assert forwarded["physics"] == "newton" and forwarded["resume_from"] is None
@@ -53,7 +53,7 @@ def test_cli_rejects_old_startup_modes(trainer, args):
 
 
 def test_cli_scratch_never_overwrites_a_run(trainer, tmp_path):
-    asset = tmp_path / "runs/50-recovery-wide/jump.pt"
+    asset = tmp_path / "runs/50-recovery-realign/jump.pt"
     asset.parent.mkdir(parents=True)
     asset.write_bytes(b"preserved")
     with pytest.raises(SystemExit):
@@ -69,3 +69,16 @@ def test_wide_cli_ablation_and_import_are_explicit(trainer):
     assert trainer.call_args.kwargs.get("tracker_dr") is None
     rsl_cli.main(["--resume-from", "old", "--dr-preset", "deploy-wide"], native_kit=True)
     assert trainer.call_args.kwargs["tracker_dr"] == {"preset": "deploy-wide", "disable": []}
+
+
+def test_cli_realigns_wide_milestone_with_cumulative_budget(trainer):
+    source = "runs/50-recovery-wide/milestones/update_0022750"
+    dest = "runs/50-recovery-realign"
+    rsl_cli.main(["--resume-from", source, "--dr-preset", "deploy-wide", "--output", dest,
+                  "--num-envs", "4096", "--horizon", "40", "--total-updates", "30000"], native_kit=True)
+    assert trainer.call_args.args == (TRAINABLE_SKILLS,)
+    args = trainer.call_args.kwargs
+    assert str(args["resume_from"]) == source and str(args["output"]) == dest
+    assert args["tracker_dr"] == {"preset": "deploy-wide", "disable": []}
+    assert args["total_updates"] == 30000 and args["steps_per_skill"] is None
+    assert args["num_envs"] == 4096 and args["horizon"] == 40

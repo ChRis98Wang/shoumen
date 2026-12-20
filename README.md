@@ -6,29 +6,34 @@
 
 本次更新直接保留在 `50-recovery`。低层使用带噪声和延迟的编码器计算足距，以复位时 IMU 航向为零，曲线只输入相对起点的偏移。训练时每个控制周期统计 10 次物理步的关节力矩、速度达限和四足支撑。新低层训练默认使用 `deploy-wide`，重点覆盖低摩擦、滚动摩擦、质量与质心误差、电机偏差和 2 ms 粒度的指令延迟。保留 `deploy` 和 `baseline` 供对照。建议同时查看六组方向的动作、恢复和驱动数据。
 
+## 从 22,750 轮继续训练
+
+这次调整了拦截后的回正、前足接触点滑移、连续触限和关键步足距奖励。恢复第 50 步可用调节幅度从 55% 提到 68.32%，末尾仍为 10%。新代码默认写入 `runs/50-recovery-realign`。原始权重和训练记录保留在原目录。
+
+使用已装好 Isaac Lab 的 Python 3.12 环境和原训练的 T1-V2、Keeper 参考。以下以 `79c64fa` 的归档快照为例。若训练目录名不同，只调整 CKPT。快照应包含 `manifest.json`、`sidestep.pt`、`dive.pt` 和 `jump.pt`，三份均须带原生 PPO 状态。
+
+```bash
+bash scripts/train_50hz.sh --check
+CKPT=runs/50-recovery-wide/milestones/update_0022750
+bash scripts/train_50hz.sh --resume-from "$CKPT" --dr-preset deploy-wide \
+  --output runs/50-recovery-realign --num-envs 4096 --horizon 40 --total-updates 30000
+```
+
+目标为累计 30,000 轮，即再训 7,250 轮。中断后在同一新目录用相同命令续训即可。建议从第 23,000 轮起每 250 轮留出评估一次。只看奖励曲线不能验证落地、朝向或拦截是否改善。
+
+- 仅在新目录显式导入 `79c64fa` 或 `f7ab86c` 的同代三技能快照。保留 Actor、Critic、优化器、策略随机状态与训练计数，重置环境和奖励的历史状态。旧指标不写入新训练日志。`run.json` 中的 `keeper_transfer` 记录父代来源和指纹，`dr_resolved.yaml` 记录实际随机域与首次复位读数。
+- 旧权重的原始表现用其对应提交评估。新目录中刚导入的同轮权重使用新版动作缩放，可作为微调前对照。不得将旧代码导出的 Actor 包与新版回放混用。
+- 训练侧姿态、接触及电机信号只用于打分和统计，Actor 仍使用同一 438 维观测，不读世界坐标或球真值。
+
 ## 从零训练
 
-使用已装好 Isaac Lab 的 Python 3.12 环境并准备好 T1-V2 模型。首次运行请先看[服务器安装](SERVER_REPRODUCTION.md)和[动作先验导入](docs/KEEPER.md)。原始动作、关节参考表、机器人资产和模型均由运行机器单独提供。
+首次运行请先看[服务器安装](SERVER_REPRODUCTION.md)和[动作先验导入](docs/KEEPER.md)。原始动作、关节参考表、机器人资产和模型均由运行机器单独提供。
 
 ```bash
 bash scripts/train_50hz.sh --check
 bash scripts/train_50hz.sh --from-scratch --skill-seeds 41 42 43 --dr-preset deploy-wide \
-  --num-envs 4096 --horizon 40 --total-updates 20000 --output runs/50-recovery-wide
+  --num-envs 4096 --horizon 40 --total-updates 20000 --output runs/50-recovery-scratch
 ```
-
-训练从第 0 轮的随机策略开始，每 250 轮保存一次。上面的 20,000 轮是一个示例预算。续训时使用同一目录与参数，去掉 `--from-scratch`，把 `--total-updates` 设为新的累计目标。训练与评估都会校验参考、控制、奖励和时钟指纹。原 `50` 的权重仍需在 `c587228` 上评估，更早的恢复策略使用 `ce65e0a`。
-
-## 从已有 deploy 快照扩大随机域
-
-可从 `50-recovery` 的 `f7ab86c` 原生三技能快照继续训练。以下命令假设旧快照在第 12,750 轮，包含 `manifest.json` 和三份完整 PPO 权重，且新目录尚未使用。先用旧权重在两个预设上跑下方的独立评估，记录未微调时的差距。
-
-```bash
-CKPT=runs/50-recovery-dr/milestones/update_0012750
-bash scripts/train_50hz.sh --resume-from "$CKPT" --dr-preset deploy-wide \
-  --output runs/50-recovery-wide --num-envs 4096 --horizon 40 --total-updates 20000
-```
-
-上限是累计 20,000 轮。导入时保留 PPO 优化器和更新计数，按新随机域重置环境，旧域的最后一条训练指标不会算到新域。原目录续训按 `run.json` 使用原预设。在新目录仅给 `--resume-from` 也会继承原预设，切换时请明确给出 `--dr-preset deploy-wide`。通过 `dr_resolved.yaml` 核对实际抽样范围与首次复位读数。
 
 ## 时序和输入
 
@@ -42,17 +47,17 @@ bash scripts/train_50hz.sh --resume-from "$CKPT" --dr-preset deploy-wide \
 
 ## 独立评估
 
-在同一 Python 环境中指定完整的三技能快照。以下以旧版第 12,750 轮为例。微调后将 `CKPT` 切到新的冻结快照，保持评估参数不变。每个技能左右各 64 次，共 384 个首回合。
+在同一 Python 环境中指定完整的三技能快照。以下以新版第 23,000 轮为例。比较微调前后的不同轮次时只替换快照，保持评估参数不变。每个技能左右各 64 次，共 384 个首回合。
 
 ```bash
-CKPT=runs/50-recovery-dr/milestones/update_0012750
-for dr in deploy deploy-wide deploy-wide-slick deploy-wide-grip; do
-  python scripts/eval.py --checkpoint-dir "$CKPT" --num-envs 96 --trials-per-side 64 \
+CKPT=runs/50-recovery-realign/milestones/update_0023000
+for dr in deploy-wide deploy-wide-slick deploy-wide-grip; do
+  python scripts/eval.py --checkpoint-dir "$CKPT" --num-envs 48 --trials-per-side 64 \
     --seed 482901 --dr-preset "$dr" --save-traces || break
 done
 
 # 同一套新权重，改用旧分支的目标曲线，其他参数不动
-python scripts/eval.py --checkpoint-dir "$CKPT" --num-envs 96 --trials-per-side 64 \
+python scripts/eval.py --checkpoint-dir "$CKPT" --num-envs 48 --trials-per-side 64 \
   --seed 482901 --dr-preset baseline --save-traces --baseline-curves
 ```
 

@@ -33,6 +33,12 @@ class GripTests(unittest.TestCase):
             "grip_age": torch.full_like(self.skill, age),
             "tracking_error_m": self.z,
             "pair_gap_error_m": self.z,
+            "pair_gap_actual_m": self.o * .25,
+            "pair_gap_target_m": self.o * .25,
+            "grip_front_slip_mps": self.z,
+            "grip_torque_streak_ms": self.z,
+            "grip_speed_streak_ms": self.z,
+            "grip_steering": self.o,
             "pair_gap_misalignment_m": self.z,
             "pair_gap_signed_lateral_m": self.o,
             "grip_air": self.o,
@@ -90,7 +96,7 @@ class GripTests(unittest.TestCase):
             expected = ramp * ((1 - tail) * 1.2 + tail * 0.42) / CONTROL_HZ
             dense = terms["grip_stance_bonus"] + terms["grip_return_bonus"]
             torch.testing.assert_close(dense, self.o * expected)
-            torch.testing.assert_close(terms["grip_hold_bonus"], self.o * tail * 0.36 / CONTROL_HZ)
+            torch.testing.assert_close(terms["grip_hold_bonus"], self.o * tail * 0.24 / CONTROL_HZ)
         torch.testing.assert_close(landing, torch.tensor([1.2, 2.4, 3.9]))
 
     def test_drive_cost_counts_only_executed_actions_and_is_bounded(self):
@@ -275,8 +281,8 @@ class GripTests(unittest.TestCase):
             )
             if t < CONTROL_HZ:
                 self.assertTrue(terms["grip_tail_bonus"].eq(0).all())
-        torch.testing.assert_close(terms["grip_tail_bonus"], torch.tensor([1.0, 0., 1.0]))
-        torch.testing.assert_close(terms["grip_heading_bonus"], torch.tensor([0.25, 0., 0.]))
+        torch.testing.assert_close(terms["grip_tail_bonus"], torch.tensor([0.5, 0., 0.5]))
+        torch.testing.assert_close(terms["grip_heading_bonus"], torch.tensor([0.75, 0., 0.]))
         self.assertTrue(self.step(ACTION_STEPS + 1)[0].eq(0).all())
 
     def test_missed_key_retains_late_joint_and_hold_reward_until_timeout(self):
@@ -302,6 +308,50 @@ class GripTests(unittest.TestCase):
                 torch.testing.assert_close(
                     terms["grip_hold_bonus"], torch.tensor([0., 0., GRIP.late_hold_gain])
                 )
+
+    def test_slip_and_steering_wait_for_each_key_and_ignore_unloaded_feet(self):
+        for t in range(1, ACTION_STEPS + GRIP.landing_steps + 2):
+            _, terms = self.step(t, grip_front_slip_mps=self.o * GRIP.slip_scale_mps, grip_steering=self.z)
+            after_key = t > torch.tensor(KEY_STEPS[1:])
+            slip_window = after_key & (t <= ACTION_STEPS + GRIP.landing_steps)
+            torch.testing.assert_close(terms["grip_slip_penalty"], -GRIP.slip_cost * 0.5 * slip_window)
+            torch.testing.assert_close(terms["grip_steering_penalty"] < 0, after_key)
+        self.r.reset()
+        for t in range(1, ACTION_STEPS + 2):
+            _, terms = self.step(t)
+            self.assertFalse(terms["grip_slip_penalty"].any())
+
+    def test_signed_gap_cost_preserves_stated_target_and_closure_window(self):
+        for sign in (-1., 1.):
+            self.r.reset()
+            for age in range(1, ACTION_STEPS + 1):
+                _, terms = self.step(age, pair_gap_actual_m=self.o * (.25 + sign * .05))
+                expected = [False, sign > 0 and abs(age-15) <= 2, sign < 0 and abs(age-12) <= 2]
+                self.assertEqual(terms["grip_gap_bias_penalty"].lt(0).tolist(), expected)
+
+    def test_streak_cost_respects_grace_period_cap_and_invalid_rows(self):
+        _, terms = self.step(1, grip_torque_streak_ms=torch.tensor([4., 20., 12.]),
+                             grip_speed_streak_ms=torch.tensor([2., 0., 60.]))
+        torch.testing.assert_close(terms["grip_streak_penalty"],
+                                   -GRIP.streak_cost_fraction * BASE.active_step_gain * torch.tensor([0., 1., 1.]))
+        reward, terms = self.step(2, invalid=self.on, grip_speed_streak_ms=self.o * float("nan"))
+        self.assertFalse(reward.any())
+        self.assertFalse(terms["grip_streak_penalty"].any())
+
+    def test_heading_mirrors_and_prefers_braking_towards_reset(self):
+        def measure(yaw, rate):
+            return posture_terms(
+                skill=self.skill, rpy_delta=torch.stack([self.z, self.z, yaw], 1),
+                height_error=self.z, reference=torch.zeros(3, 4), omega=torch.stack([self.z, self.z, rate], 1),
+                joint_error=torch.zeros(3, 12), loaded=torch.ones(3, 4),
+            )
+        terms = measure(torch.tensor([.8, -.8, .8]), torch.tensor([-1., 1., 1.]))
+        steering = terms["grip_steering"]
+        self.assertAlmostEqual(steering[0].item(), steering[1].item())
+        self.assertGreater(steering[0], steering[2])
+        terms = measure(self.o * radians(360), self.z)
+        torch.testing.assert_close(terms["grip_steering"], self.o)
+        self.assertTrue(terms["grip_facing"].all())
 
     def test_invalid_and_partial_reset(self):
         for age in range(1, ACTION_STEPS + 1):

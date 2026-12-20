@@ -52,12 +52,12 @@ def test_residual_tapers_after_landing_without_changing_actor_samples(task):
     assert torch.all(scale[ages <= 49] == 1)
     assert torch.all(scale[1:] <= scale[:-1])
     assert torch.all(scale[ages == 50] < 1)
-    assert scale[ages == 74].item() == pytest.approx(.55)
+    assert scale[ages == 74].item() == pytest.approx(.6832)
     torch.testing.assert_close(scale[ages >= 99], torch.full_like(scale[ages >= 99], RETURN_FLOOR))
     task._frame = task._start + torch.tensor([24, 49, 74, 99])
     samples = torch.full((4, 12), .2)
     control = task.begin_control(samples)
-    expected = task._stance + samples * task._action_scale * torch.tensor([1., 1., .55, .10])[:, None]
+    expected = task._stance + samples * task._action_scale * torch.tensor([1., 1., .6832, .10])[:, None]
     torch.testing.assert_close(task._raw_target, expected)
     torch.testing.assert_close(control.target, expected)
     assert (samples == .2).all()

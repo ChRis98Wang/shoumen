@@ -64,6 +64,8 @@ class GoalkeeperNativeEnv(DirectRLEnv):
         self.robot = self.scene.articulations["robot"]
         self.body = self._make_body()
         self._settle_initial_pose()
+        if self.cfg.reward_profile == FIFTY_HZ:
+            self._drive_streaks = self.body._max_effort.new_zeros((2, self.num_envs, self.body._max_effort.numel()))
         args = dict(skills=self.cfg.skills or (self.cfg.skill,), seed=self.cfg.seed, randomize=self.cfg.randomize,
                     device=self.device, physics=self.body, imitation_mode=self.cfg.imitation_mode)
         if self.cfg.reward_profile in GRIP_PROFILES:
@@ -127,7 +129,7 @@ class GoalkeeperNativeEnv(DirectRLEnv):
         self._control = self.core.begin_control(actions)
         if self.cfg.reward_profile == FIFTY_HZ:
             self.body.drive_window = DriveWindow(self.body._max_effort, self.body._max_velocity,
-                                                 self.num_envs, self._control.substeps)
+                                                 self.num_envs, self._control.substeps, self._drive_streaks)
         self._after_tick = False
         self._collision = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._airborne = torch.zeros_like(self._collision)
@@ -158,6 +160,8 @@ class GoalkeeperNativeEnv(DirectRLEnv):
         window = T1GPUStep(self.body.feedback(), self._torque, loaded, self._collision, self._airborne)
         self._reward, terminated, truncated, info = self.core.finish_control(self._control, window)
         if self.cfg.reward_profile == FIFTY_HZ:
+            if "grip_front_slip_mps" not in info:
+                raise RuntimeError("50 Hz training requires front-foot Newton contact measurements")
             self.body.drive_window = None
         if self.record_evaluation:
             # DirectRLEnv resets done rows before step() returns. Preserve the
@@ -180,6 +184,8 @@ class GoalkeeperNativeEnv(DirectRLEnv):
     def _reset_idx(self, env_ids) -> None:
         super()._reset_idx(env_ids)
         self.body.reset(env_ids, seed=self._reset_seed)
+        if self.cfg.reward_profile == FIFTY_HZ:
+            self._drive_streaks[:, env_ids] = 0
         side = self._episode_reset_side(env_ids)
         if self._full_reset:
             self.core.reset_buffers(seed=self._reset_seed, side=side)

@@ -6,7 +6,7 @@ import statistics
 
 import numpy as np
 
-from shoumen.eval_report import VERIFY_STEPS
+from shoumen.eval_report import RECOVERY_DIAGNOSTICS, VERIFY_STEPS
 from shoumen.evaluate_skills import (
     CONTROL_HZ, SKILL_IDS, SKILL_STEPS, Sample, SkillCriteria, front_key_pose_hit,
     summarize_episode, summarize_side,
@@ -88,6 +88,14 @@ def drive_diagnostics(row, trace, i, start, stop):
         values = signal(name, region)
         return float(values.mean(dtype=np.float64)) if values is not None else None
 
+    def peak(name):
+        values = signal(name, slice(0, stop))
+        return float(values.max()) if values is not None else None
+
+    # Speed is already averaged over the ten physical ticks of each window.
+    # Preserve a measured zero during flight. Never extrapolate a truncated integral.
+    landing_end = landing + CONTROL_HZ // 2
+    slip = signal("grip_front_slip_mps", slice(landing, landing_end)) if stop >= landing_end else None
     descent = signal("grip_base_speed_z", slice(landing, stress.stop))
     drift = None
     if tail is not None and not row["terminated"] and "base_xy_m" in trace:
@@ -109,6 +117,9 @@ def drive_diagnostics(row, trace, i, start, stop):
                          and not trace["grip_drive_overspeed"][i, :stop].any())
     return dict(
         **landing_diagnostics(trace, i, start + row["key_step"] - 1, landing + CONTROL_HZ // 2, stop),
+        landing_contact_slip_m=float(slip.sum(dtype=np.float64) / CONTROL_HZ) if slip is not None else None,
+        max_torque_streak_ms=peak("grip_torque_streak_ms"),
+        max_speed_streak_ms=peak("grip_speed_streak_ms"),
         last_second_base_drift_m=drift, ready_without_limits=no_limits,
         stress_controls=max(0, stress.stop - stress.start),
         stress_saturation_fraction=mean("grip_drive_saturation", stress),
@@ -212,7 +223,8 @@ def score_batch(cfg, trace, spec):
             row["max_skill_yaw_change_deg"] = episode["max_yaw_change_deg"]
             row.update(heading_stats(trace["rpy_rad"][i, :stop, 2], cfg["initial_yaw_rad"][i],
                                      row["stable_last_second"], row["strict_pass"],
-                                     invalid=failure == "simulation_invalid"))
+                                     invalid=failure == "simulation_invalid",
+                                     full_timeout=truncated and not terminated and stop - start - SKILL_STEPS >= CONTROL_HZ))
         row.update(drive_diagnostics(row, trace, i, start, stop))
         row.update({k: errors[j] if j < len(errors) else None for j, k in enumerate(ERROR_COLUMNS)})
         rows.append(row)
@@ -221,14 +233,17 @@ def score_batch(cfg, trace, spec):
     return rows
 
 
-def heading_stats(yaw_rad, initial_rad, stable, strict, *, invalid=False):
+def heading_stats(yaw_rad, initial_rad, stable, strict, *, invalid=False, full_timeout=True):
     """Wrap about the reset heading, independently of any biased preparation."""
     yaw = np.asarray(yaw_rad, dtype=np.float64) - float(initial_rad)
     absolute = np.abs(np.arctan2(np.sin(yaw), np.cos(yaw)))
     valid = not invalid and len(absolute) > 0 and np.isfinite(absolute).all()
     facing = bool(valid and stable and len(absolute) >= CONTROL_HZ
                   and np.all(absolute[-CONTROL_HZ:] <= math.radians(30) + 1e-7))
+    peak = (math.degrees(float(absolute[-CONTROL_HZ:].max()))
+            if valid and full_timeout and len(absolute) >= CONTROL_HZ else None)
     return dict(terminal_yaw_error_deg=math.degrees(float(absolute[-1])) if valid else None,
+                last_second_max_yaw_error_deg=peak,
                 stable_facing_last_second=facing, strict_facing_pass=bool(strict and facing))
 
 
@@ -276,9 +291,12 @@ def _deployment(rows):
         total = sum(r["stress_controls"] * r[key] for r in measured)
         result[key] = dict(controls=count, mean=total/count if count else None)
     for key in ("first_stable_s", "last_second_support_duty", "last_second_base_speed_xy_m_s",
-                "landing_peak_descent_m_s", "landing_front_slip_m", "last_second_base_drift_m"):
+                "landing_peak_descent_m_s", "landing_front_slip_m", "last_second_base_drift_m",
+                *RECOVERY_DIAGNOSTICS):
         data = [r[key] for r in rows if r.get(key) is not None]
         result[key] = dict(episodes=len(data), median=statistics.median(data) if data else None)
+        if key in RECOVERY_DIAGNOSTICS:
+            result[key]["p95"] = float(np.quantile(data, .95)) if data else None
     return result
 
 

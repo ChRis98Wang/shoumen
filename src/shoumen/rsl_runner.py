@@ -23,7 +23,9 @@ from shoumen.learning.grip_v2 import GripRewardV2, score_window
 from shoumen.learning.imitation import (
     KEEPER_V1, VIDEO_V1, imitation_identity, imitation_mode_from, saved_imitation_identity, verify_imitation_identity,
 )
-from shoumen.learning.keeper_compat import verify_runtime_imitation_identity
+from shoumen.learning.keeper_compat import (
+    is_deploy_parent, verify_deploy_parent, verify_runtime_imitation_identity,
+)
 from shoumen.learning.reward_profiles import (
     BEZIER_V2, FIFTY_HZ, GRIP_PROFILES, GRIP_V1, GRIP_V2, MIGRATION_PARENTS, PAPER_V1, policy_observation_dim,
     reward_file_digest, reward_identity, reward_profile_from,
@@ -42,7 +44,7 @@ from shoumen.train_gpu import (
 )
 
 
-DEFAULT_OUTPUT = Path("runs/50-recovery-wide")
+DEFAULT_OUTPUT = Path("runs/50-recovery-realign")
 TRAINER = "rsl_rl"
 
 
@@ -259,6 +261,10 @@ class _RolloutMetrics(Rollout):
             # Keep long stretches of idle stance from diluting actuator stress.
             fields = {"drive_saturation": moving, "drive_overspeed": moving, "support_duty": recovery,
                       "base_speed_xy": recovery}
+            if "grip_front_slip_mps" in self.info:
+                landing = recovery & (age <= ACTION_STEPS + GRIP.landing_steps)
+                fields.update(front_slip_mps=landing, yaw_abs_rad=recovery,
+                              torque_streak_ms=moving, speed_streak_ms=moving)
             counts = torch.stack([mask.sum() for mask in fields.values()])
             sums = torch.stack([torch.where(mask, self.info[f"grip_{key}"], 0).sum()
                                 for key, mask in fields.items()])
@@ -540,6 +546,14 @@ def _read_source(path, skill, *, resume_physics=None, require_ppo_state=False):
         raise ValueError(f"Frozen milestone manifest disagrees with {checkpoint}")
     if min(payload["updates"], payload["sample_steps"], payload["completed_episodes"], payload["seed"]) < 0:
         raise ValueError(f"Invalid cumulative counters in {checkpoint}")
+    if resume_physics is not None and is_deploy_parent(payload):
+        require_ppo_state = True
+        optimizer = saved.get("optimizer_state_dict") or {}
+        parameters = {p for group in optimizer.get("param_groups", ()) for p in group["params"]}
+        if (not saved.get("actor_state_dict") or not saved.get("critic_state_dict")
+                or not parameters or parameters != set(optimizer.get("state", {}))
+                or not {"origin", "last_metric", "agent_cfg"} <= payload.keys()):
+            raise ValueError(f"Expected a complete 50 Hz Keeper PPO checkpoint at {checkpoint}")
     if require_ppo_state:
         optimizer = saved.get("optimizer_state_dict", {})
         rng = [payload.get(key) for key in ("torch_rng_state", "cuda_rng_state")]
@@ -581,6 +595,29 @@ def _reward_migration(source, skills, checkpoints, imitation, profile):
         "reward_profile_sha256": expected.get("reward_profile_sha256", imitation["imitation_reward_sha256"]),
         "manifest_sha256": hashes.pop("manifest.json"),
         "checkpoint_sha256": hashes,
+    }
+
+
+def _keeper_transfer(source, output, skills, checkpoints, imitation, reward):
+    """Pin the exact three PPO states used to initialize the new recovery run."""
+    manifest_path = source / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    names = {SKILL_NAMES[s] for s in TRAINABLE_SKILLS}
+    if (set(skills) != set(TRAINABLE_SKILLS) or set(manifest["skills"]) != names
+            or manifest["all_skills_at_update"] is not True):
+        raise ValueError("Keeper transfer requires one synchronized three-skill milestone")
+    if output.is_relative_to(source) or source.is_relative_to(output):
+        raise ValueError("Use a separate --output for Keeper transfer")
+    hashes = {}
+    for path, parent, native in checkpoints:
+        if not native or path.parent != source or parent["updates"] != manifest["updates"]:
+            raise ValueError(f"Expected one frozen native PPO generation at {source}")
+        verify_deploy_parent(parent, imitation, reward, path)
+        hashes[path.name] = reward_file_digest(path)
+    return {
+        "source": str(source), "updates": manifest["updates"],
+        "manifest_sha256": reward_file_digest(manifest_path), "checkpoint_sha256": hashes,
+        **saved_imitation_identity(manifest), **saved_reward_identity(manifest),
     }
 
 
@@ -772,10 +809,18 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         if prior and not local and (output / "progress.json").is_file():
             raise ValueError(f"Missing 50hz checkpoint generation in {output}")
     importing = profile == FIFTY_HZ and resume_from is not None and not local
-    check_identity = verify_runtime_imitation_identity if importing else verify_imitation_identity
-    for checkpoint in checkpoints:
-        if checkpoint is not None:
-            check_identity(checkpoint[1], imitation, checkpoint[0])
+    transfer = prior.get("keeper_transfer") if local else None
+    changing_recovery = importing and is_deploy_parent(payloads[0])
+    if changing_recovery:
+        if agent_cfg is not None:
+            raise ValueError("Use the saved PPO configuration for Keeper transfer")
+        transfer = _keeper_transfer(resume_from, output, skills, checkpoints, imitation, reward_identity(profile))
+    else:
+        if importing and prior.get("keeper_transfer"):
+            raise ValueError("The Keeper transfer source changed before the first local checkpoint")
+        for checkpoint in checkpoints:
+            if checkpoint is not None:
+                verify_imitation_identity(checkpoint[1], imitation, checkpoint[0])
 
     migration = None
     if profile in MIGRATION_PARENTS:
@@ -789,7 +834,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
     if run_path.exists():
         verify_reward_identity(prior, reward_metadata, run_path)
     for checkpoint in checkpoints:
-        if checkpoint is not None:
+        if checkpoint is not None and not changing_recovery:
             expected = reward_identity(MIGRATION_PARENTS[profile]) if migration is not None and not local else reward_metadata
             verify_reward_identity(checkpoint[1], expected, checkpoint[0])
     identity = {**imitation, **reward_metadata}
@@ -829,6 +874,8 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         "source": str(source) if source is not None else None, "agent_cfgs": configs,
         "resume_from": str(resume_from) if resume_from is not None else None,
     }
+    if transfer is not None:
+        options["keeper_transfer"] = transfer
     if profile == GRIP_V2:
         from shoumen.learning.grip_v2 import reward_settings
 
@@ -899,13 +946,21 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         initial_lanes = [lane for lane, checkpoint in zip(lanes, checkpoints, strict=True)
                          if checkpoint is None or checkpoint[0] != output / f"{lane.name}.pt"]
         if importing:
+            # The runner reloads the models after simulator setup. Never commit
+            # a different checkpoint than the generation validated at startup.
+            if changing_recovery and transfer != _keeper_transfer(
+                resume_from, output, skills, checkpoints, imitation, reward_metadata
+            ):
+                raise ValueError("Keeper transfer source changed while loading PPO states")
             for lane, (path, parent, _) in zip(lanes, checkpoints, strict=True):
-                if (parent.get("tracker_dr") != tracker_dr or parent["randomize"] != randomize
+                if (changing_recovery or parent.get("tracker_dr") != tracker_dr or parent["randomize"] != randomize
                         or parent["imitation_controller_sha256"] != imitation["imitation_controller_sha256"]):
                     # Do not publish the parent's last measurements under the new preset.
                     lane.last_metric = None
                     lane.origin = {
-                        "kind": "tracker_resume", "checkpoint": str(path), "updates": lane.updates,
+                        "kind": "keeper_transfer" if changing_recovery else "tracker_resume",
+                        "checkpoint": str(path), "updates": lane.updates,
+                        "reward_profile_sha256": parent["reward_profile_sha256"],
                         "tracker_dr": parent.get("tracker_dr"), "randomize": parent["randomize"],
                         "imitation_controller_sha256": parent["imitation_controller_sha256"],
                     }

@@ -25,6 +25,9 @@ RETURN_FLOOR = 0.10
 def residual_scale(age):
     """Scale the stance residual before clipping, counting already completed steps."""
     t = ((age - ACTIVE_STEPS + 1 - RETURN_HOLD_STEPS) / RETURN_RAMP_STEPS).clamp(0, 1)
+    # Keep the same phase, end time and floor. Delay part of the taper to
+    # leave more room for steering during the first second after landing.
+    t = t * (0.6 + 0.4 * t)
     return 1.0 - (1.0 - RETURN_FLOOR) * t.square() * (3.0 - 2.0 * t)
 
 

@@ -520,3 +520,69 @@ def test_landing_paths_exclude_gaps_and_drift_uses_full_second_before_timeout():
     rendered = markdown(dict(config=dict(update=1, randomize=True, suppress_pulse=False, seed=41,
                                          trials_per_side=1), **report))
     assert "6.50 (2/6)" in rendered and "5.00 (5/6)" in rendered
+
+
+def test_contact_slip_integral_drive_streaks_and_wraparound_heading(tmp_path):
+    import csv
+    from shoumen.eval_native import DRIVE_FIELDS
+
+    cfg, trace = _drive_fixture()
+    for name in ("grip_front_slip_mps", "grip_torque_streak_ms", "grip_speed_streak_ms"):
+        assert name in DRIVE_FIELDS
+        trace[name] = np.zeros((6, 500), dtype=np.float32)
+    # Only indices 35..59 correspond to the first 0.5 s after this skill.
+    trace["grip_front_slip_mps"][0, [34, 35, 59, 60]] = [9., .5, 1., 9.]
+    trace["grip_torque_streak_ms"][0, 3:6] = [18, 38, 40]
+    trace["grip_speed_streak_ms"][0, 239] = 6
+    cfg["initial_yaw_rad"][0] = np.deg2rad(179.)
+    trace["rpy_rad"][0, -50:, 2] = np.deg2rad(-179.)
+    trace["rpy_rad"][0, -50, 2] = np.deg2rad(-140.)
+    # One partial landing, one complete landing but early fall.
+    trace["terminated"][1, 58] = trace["terminated"][2, 300] = True
+    trace["failure"][1, 58] = trace["failure"][2, 300] = 1
+    trace["grip_torque_streak_ms"][1, 58:60] = [12., 32.]
+    # No valid physical sample in this launch.
+    trace["simulation_invalid"][3, 0] = trace["terminated"][3, 0] = True
+    trace["failure"][3, 0] = 4
+    trace["grip_speed_streak_ms"][3, 0] = np.nan
+    trim_after_done(trace)
+    validate_trace(cfg, trace)
+    spec = trial_plan(6, 1, 41)[0]
+    rows = score_batch(cfg, trace, spec)
+    assert rows[0]["landing_contact_slip_m"] == .03
+    assert rows[0]["max_torque_streak_ms"] == 40 and rows[0]["max_speed_streak_ms"] == 6
+    np.testing.assert_allclose(rows[0]["last_second_max_yaw_error_deg"], 41.)
+    assert rows[0]["strict_pass"] and not rows[0]["strict_facing_pass"]
+    assert rows[1]["landing_contact_slip_m"] is None and rows[1]["max_torque_streak_ms"] == 12
+    assert rows[2]["landing_contact_slip_m"] == 0 and rows[2]["last_second_max_yaw_error_deg"] is None
+    assert rows[3]["max_speed_streak_ms"] is None and rows[3]["last_second_max_yaw_error_deg"] is None
+    summary = summarize_all(rows)
+    deployment = summary["overall"]["deployment"]
+    assert deployment["landing_contact_slip_m"]["episodes"] == 4
+    assert deployment["max_speed_streak_ms"]["episodes"] == 5
+    assert deployment["last_second_max_yaw_error_deg"]["episodes"] == 3
+    np.testing.assert_allclose(deployment["max_torque_streak_ms"]["p95"], np.quantile([40, 12, 0, 0, 0], .95))
+    out = EvaluationOutput(tmp_path, False)
+    out.configure(dict(seed=41, trials_per_side=1, update=1, randomize=True, suppress_pulse=False), "test", "now")
+    (tmp_path / "runtime.json").write_text("{}")
+    out.finish(rows, [], summary)
+    out.lock.close()
+    with (tmp_path / "episodes.csv").open() as stream:
+        episodes = list(csv.DictReader(stream))
+    assert episodes[1]["landing_contact_slip_m"] == "" and float(episodes[2]["landing_contact_slip_m"]) == 0.
+    assert "3.00 / 3.00 (1/1)" in (tmp_path / "summary.md").read_text()
+
+
+def test_contact_telemetry_missing_is_distinct_from_measured_zero():
+    cfg, trace = _drive_fixture()
+    trim_after_done(trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    deployment = summarize_all(rows)["overall"]["deployment"]
+    for field in ("landing_contact_slip_m", "max_torque_streak_ms", "max_speed_streak_ms"):
+        assert deployment[field] == dict(episodes=0, median=None, p95=None)
+    for name, value in (("grip_front_slip_mps", -.1), ("grip_torque_streak_ms", 22), ("grip_speed_streak_ms", -2)):
+        trace[name] = np.zeros((6, 500))
+        trace[name][1, 0] = value
+        with TestCase().assertRaisesRegex(ValueError, name):
+            validate_trace(cfg, trace)
+        del trace[name]

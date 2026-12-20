@@ -88,6 +88,8 @@ def check(env, seed, updates, policy_seed):
     stages = torch.zeros((num_envs, 3), dtype=torch.long)
     drive_fields = ("grip_drive_saturation", "grip_drive_overspeed", "grip_support_duty")
     duty = torch.zeros((num_envs, len(drive_fields)))
+    peaks = torch.zeros(num_envs, 3)
+    signals = ("grip_front_slip_mps", "grip_torque_streak_ms", "grip_speed_streak_ms")
     width = PHYSICS_STEPS_PER_CONTROL + 1
     lag = torch.zeros(2 * width, dtype=torch.long)
     ends = torch.zeros(num_envs, dtype=torch.long)
@@ -107,6 +109,10 @@ def check(env, seed, updates, policy_seed):
                 if not ((measurements >= 0) & (measurements <= 1)).all():
                     raise FloatingPointError("Invalid drive or contact evidence")
                 duty += measurements
+                extra = torch.stack([info[k] for k in signals], dim=1)
+                if not torch.isfinite(extra).all() or (extra < 0).any():
+                    raise FloatingPointError("Invalid contact or per-joint streak evidence")
+                torch.maximum(peaks, extra, out=peaks)
                 obs = batch["policy"]
                 invalid = info["simulation_invalid"]
                 bad = invalid | ~obs.isfinite().all(dim=1)
@@ -149,6 +155,7 @@ def check(env, seed, updates, policy_seed):
         results[SKILL_NAMES[skill]] = dict(
             stages=dict(zip(("wait", "skill", "recover"), counts.tolist(), strict=True)),
             mean_duty=dict(zip(drive_fields, (duty[rows].mean(0) / (updates * horizon)).tolist(), strict=True)),
+            peak_signals=dict(zip(signals, peaks[rows].amax(0).tolist(), strict=True)),
             episodes_ended=int(ends[rows].sum()),
             failures=dict(zip(("fall", "self_contact", "tracking_error", "invalid"),
                               failures[rows, 1:].sum(dim=0).tolist(), strict=True)),

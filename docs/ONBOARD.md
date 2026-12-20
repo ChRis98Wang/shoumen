@@ -53,14 +53,14 @@ if action is not None:
 
 ## 50-recovery 的低层接口
 
-机载包只输出高层请求。下游低层只读取已提交的指令与本体测量。提交后的 10 个准备步立即传入完整曲线和负相位，再执行 25 个动作步。恢复开始后前 25 步保持全幅，随后 50 步逐渐收至 10%。缩放只作用于相对站姿的偏移，回填的关节目标为缩放、限位后且低通前的值。详细时序和公式见 [Keeper 控制约定](KEEPER.md)。高层相位仍在 0 到 1 之间。更换低层后，应重新训练并评估配套 Planner。
+机载包只输出高层请求。下游低层只读取已提交的指令与本体测量。提交后的 10 个准备步立即传入完整曲线和负相位，再执行 25 个动作步。恢复开始后前 25 步保持全幅，随后 50 步按新版平滑曲线收至 10%，第 50 个恢复步仍有 68.32% 调节幅度。用配套代码重新导出权重并核对回放。缩放只作用于相对站姿的偏移，回填的关节目标为缩放、限位后且低通前的值。详细时序和公式见 [Keeper 控制约定](KEEPER.md)。高层相位仍在 0 到 1 之间。更换低层后，应重新训练并评估配套 Planner。
 
 ### 三技能导出与离线回放
 
 在装有仿真环境的工作站执行以下命令。使用同一份 50 Hz 先验、T1-V2 资产和当前分支训练的三技能快照。导出检查关节顺序、限位、权重指纹和 Actor 数值，文件只包含三个 CPU Actor 的参数和接口信息。输出路径必须为新文件。
 
 ```bash
-CKPT=runs/50-recovery-wide/milestones/update_0003750
+CKPT=runs/50-recovery-realign/milestones/update_0023000
 python scripts/export_keeper.py --checkpoint-dir "$CKPT" --output keeper-3750.pt
 python scripts/check_keeper_replay.py --checkpoint-dir "$CKPT" --exported keeper-3750.pt
 ```

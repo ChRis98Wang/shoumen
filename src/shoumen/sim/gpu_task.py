@@ -281,7 +281,8 @@ class T1GPUEnv:
             duty = window.loaded.all(1).float()
         else:
             saturation, overspeed, duty = stats.fractions()
-        return dict(grip_drive_saturation=saturation, grip_drive_overspeed=overspeed,
+        return dict(**(stats.diagnostics() if stats is not None else {}),
+                    grip_drive_saturation=saturation, grip_drive_overspeed=overspeed,
                     grip_support_duty=duty, grip_base_speed_xy=velocity[:, :2].norm(dim=1),
                     grip_base_speed_z=velocity[:, 2].clone())
 
