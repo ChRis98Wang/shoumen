@@ -212,6 +212,8 @@ def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command
         shutil.copyfile(env.cfg.calibration, launch_dir / "calibration.json")
     with ZipFile(launch_dir / "source.zip", "w", compression=ZIP_DEFLATED) as bundle:
         paths = sorted((ROOT / "src" / "shoumen").rglob("*.py"))
+        if "ego_profile" in identity:
+            paths.extend((ROOT / "scripts/ego_planner.py", ROOT / "scripts/prepare_ego_start.py"))
         for source in (*paths, ROOT / "scripts/planner.py", ROOT / "pyproject.toml"):
             bundle.write(source, source.relative_to(ROOT))
     launches.append({
@@ -289,6 +291,9 @@ def _train(env, app, args, command):
         "num_envs": env.num_envs, "rollout_steps": args.rollout_steps, "device": str(env.device),
         "ppo": asdict(config), "actor_widths": [256, 128], "critic_widths": [256, 128], "activation": "ELU",
     }
+    if getattr(args, "ego_profile", False):
+        from shoumen.ego_training import PROFILE
+        identity.update(ego_profile=PROFILE, tof_batch=args.tof_batch)
     latest = args.out_dir / "latest.pt"
     metrics = args.out_dir / "metrics.jsonl"
     run_path = args.out_dir / "run.json"
@@ -299,6 +304,12 @@ def _train(env, app, args, command):
         expected = identity.copy()
         if args.resume != latest:
             expected.pop("num_envs")
+        if "ego_profile" in expected and "ego_profile" not in checkpoint["identity"]:
+            # Historical 12/22 checkpoints predate these two metadata fields.
+            expected.pop("ego_profile")
+            expected.pop("tof_batch")
+        elif "ego_profile" not in expected and "ego_profile" in checkpoint["identity"]:
+            raise ValueError("Use scripts/ego_planner.py for the ToF/gyro training profile")
         _verify_identity(checkpoint["identity"], expected)
     if latest.exists() and args.resume != latest:
         raise ValueError(f"Use --resume {latest} to continue this output directory or choose a new --out-dir")
@@ -317,6 +328,10 @@ def _train(env, app, args, command):
     torch.manual_seed(args.seed)
     policy = make_env_policy(env, allowed_skills)
     optimizer = torch.optim.Adam(policy.parameters(), lr=config.lr)
+    if getattr(args, "warm_start", None) is not None:
+        warm = _load_checkpoint(args.warm_start)
+        _verify_identity(warm["identity"], _environment_identity(env) | {"skills": list(allowed_skills)})
+        policy.load_state_dict(warm["policy"], strict=True)
     generator = torch.Generator(device=env.device).manual_seed(args.seed)
     updates = planner_samples = control_samples = ppo_samples = 0
     if checkpoint is not None:
@@ -370,6 +385,11 @@ def _train(env, app, args, command):
             elif updates >= target_updates:
                 break
             obs, rollout, diagnostics = collect_rollout(env, policy, obs, steps, generator)
+            if getattr(args, "ego_profile", False):
+                from shoumen.ego_training import check_rollout, verify_replay
+                check_rollout(rollout, diagnostics)
+                if verifier is not None:
+                    verify_replay(policy, rollout[0], diagnostics)
             stats = update_policy(policy, optimizer, rollout, config, generator)
             if verifier is not None:
                 diagnostics["first_update_verification"] = verifier.verify()

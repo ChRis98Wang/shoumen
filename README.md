@@ -12,5 +12,6 @@
 
 ## 自身坐标 Planner 与 Grip V2
 
+- [12/22 服务器训练、私有输入、热启动与配对评估](docs/EGO_PLANNER.md)
 - [机载 ToF、IMU、编码器接入和推理包导出](docs/ONBOARD.md)
 - [Grip V2 动作参考导入、校验和续训](docs/KEEPER.md)

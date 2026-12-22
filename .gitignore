@@ -61,3 +61,6 @@ venv/
 *.pem
 *.key
 *.p12
+
+# Server-only Planner inputs (including calibration and symlinks)
+/private/ego/

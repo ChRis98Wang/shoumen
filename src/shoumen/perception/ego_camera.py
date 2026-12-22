@@ -10,6 +10,8 @@ from shoumen.perception.planner_camera import _quat_product
 
 
 class EgoDepthCamera:
+    training_chunk = 256
+
     def __init__(self, model, calibration, *, randomize, generator):
         import newton
 
@@ -92,8 +94,8 @@ class EgoDepthCamera:
         if ids is not None:
             raw = raw[ids]
         detections = []
-        for start in range(0, raw.shape[0], 256):
-            chunk = slice(start, start + 256)
+        for start in range(0, raw.shape[0], self.training_chunk):
+            chunk = slice(start, start + self.training_chunk)
             detections.append(self._measure(raw[chunk], chunk if ids is None else ids[chunk]))
         return tuple(torch.cat(group, 0) for group in zip(*detections))
 
