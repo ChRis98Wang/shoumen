@@ -320,6 +320,16 @@ def _train(env, app, args, command):
         if checkpoint["identity"].get("ego_profile") != expected.get("ego_profile"):
             raise ValueError("Resume with the same Planner training entry and ToF profile")
         _verify_identity(checkpoint["identity"], expected)
+    selection = None
+    if ego:
+        from shoumen.learning.selection import SelectionObjective, selection_identity
+
+        # Check the execution interface and frozen assets above independently
+        # of this training-only objective. An older run may opt in once.
+        profile = selection_identity(args.selection_reward, checkpoint)
+        if profile is not None:
+            identity["selection_reward"] = profile
+            selection = SelectionObjective(env.device)
     if latest.exists() and args.resume != latest:
         raise ValueError(f"Use --resume {latest} to continue this output directory or choose a new --out-dir")
     if metrics.exists() and not latest.exists():
@@ -336,6 +346,8 @@ def _train(env, app, args, command):
 
     torch.manual_seed(args.seed)
     policy = make_env_policy(env, allowed_skills)
+    if selection is not None:
+        policy.ppo_auxiliary_loss = selection.auxiliary_loss
     optimizer = torch.optim.Adam(policy.parameters(), lr=config.lr)
     if ego and args.init_dot_actor:
         init_dot_actor(policy, args.init_dot_actor, expected_sha=args.dot_actor_sha)
@@ -403,6 +415,8 @@ def _train(env, app, args, command):
                 check_rollout(rollout, diagnostics)
                 if verifier is not None:
                     verify_replay(policy, rollout[0], rollout[-1], diagnostics)
+            if selection is not None:
+                selection.shape_rollout(rollout, diagnostics)
             stats = update_policy(policy, optimizer, rollout, config, generator)
             if verifier is not None:
                 diagnostics["first_update_verification"] = verifier.verify()

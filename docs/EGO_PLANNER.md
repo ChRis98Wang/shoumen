@@ -66,6 +66,29 @@ bash scripts/train_ego_50hz.sh --resume runs/planner/ego50-formal/latest.pt \
 
 查看 `invalid_transitions` 和 `invalid_fraction`。异常轮额外记录受影响的环境数 `invalid_lanes` 和最多 8 个从零开始的 [步序号, 环境序号] 示例 `invalid_step_lane_examples`。整批无效、计数不一致、无效样本未终止、策略输入或输出非有限时仍会报错。若无效率持续上升，需另查物理状态和传感器输入。
 
+## 按来球奖励技能和方向
+
+Dot 入口新训练默认启用。旧快照按原目标续训，显式加 `--selection-reward` 可以在新目录开启奖励，保留原高层权重、Adam、计数、ToF 进度、冻结技能和感知模型。开启后续训自动继承，不能直接切回旧目标。做对照时，从同一份原始快照分别加 `--no-selection-reward` 与 `--selection-reward`，其他参数保持一致。
+
+```bash
+bash scripts/train_ego_50hz.sh --resume runs/planner/ego50-formal/latest.pt \
+  --selection-reward --updates 341 --out-dir runs/planner/ego50-selection
+```
+
+仅在有效出手时记一次分。每种技能使用出手前已送达的 ToF、IMU 和编码器融合预测，比较球与该技能关键步双前足中点命令范围的距离。范围由当前 Keeper 曲线和系数上下限计算，只代表指令可达范围，实际接触仍由物理仿真评分。
+
+| 技能 | 从出手到关键步 | 横向绝对偏移 | 向上偏移 |
+|---|---:|---:|---:|
+| 侧移 | 460 ms | 8.5–25.3 cm | 4.5–9.5 cm |
+| 侧扑 | 500 ms | 50.6–89.1 cm | 25.1–43.6 cm |
+| 跳跃 | 440 ms | 4.5–31.1 cm | 67.4–97.4 cm |
+
+- 每个预测点按到命令范围的轴向距离计算高斯分数，前后、左右、上下尺度为 30、18、18 cm。分数不超过 0.20 或预测已越过前足中点后方 7 cm 时，该技能匹配度为零。其余分数线性映射到 0 至 1。
+- 技能奖励为 `0.24 × (所选匹配度 − 三者平均匹配度)`。三个时刻的预测都偏左超过 8 cm 或都偏右超过 8 cm 时，方向正确加 `0.18 × 所选匹配度`，反向扣同样的分数。方向不明确时方向项为零。两项相加最高 0.34。没有技能配额，也不要求左右各半。
+- 为让很少采到的动作也能学习，在出手样本上额外优化三技能条件交叉熵和方向系数的单侧平滑损失，按最高匹配度加权。训练权重分别为 0.010、0.005。等待动作不参与，采样概率和部署动作接口保持一致。原 `catch_v2` 的进球、摔倒、前足接触和抱稳评分全部保留。
+
+看 `metrics.jsonl` 时，`decision_counts.skills` 按等待、侧移、侧扑、跳跃排列。按窗口求和后用 `selection.matched / scored` 看有匹配范围的出手中选择最高匹配技能的比例。分别用 `correct_left / left_targets` 和 `correct_right / right_targets` 检查两个方向。分母为零时跳过。另看 `scored / commits`、`commits / eligible` 是否下降，避免只在简单来球上出手。用 `base_reward_mean` 比较原奖励，用配对评估核实扑救效果。
+
 ## 有球配对评估
 
 使用同一 Kit Python，选择两份固定的 50 Hz 高层快照。每个种子 256 个环境，各跑 60 次决策。两组使用相同初始射门、相机和扰动记录，并通过空门对照筛选射正。结果见 `comparison.json`，分别看进球、触球、持球、摔倒及未决回合。低层无球命中率不能换算为扑救率。

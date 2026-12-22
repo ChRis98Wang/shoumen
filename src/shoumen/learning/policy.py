@@ -255,7 +255,10 @@ def ppo_update(
     if policy.skill_head is not None:
         actor_parameters.extend(policy.skill_head.parameters())
     critic_parameters = list(policy.critic.parameters())
+    auxiliary = getattr(policy, "ppo_auxiliary_loss", None)
     totals = obs.new_zeros(6)
+    if auxiliary is not None:
+        auxiliary_total = obs.new_zeros(())
     minibatches = min(config.minibatches, batch_size)
 
     for _ in range(config.epochs):
@@ -280,6 +283,10 @@ def ppo_update(
             value_loss = squared_error.mean() * 0.5
             mean_entropy = entropy.mean()
             loss = policy_loss + config.value_coef * value_loss - config.entropy * mean_entropy
+            if auxiliary is not None:
+                extra = auxiliary(policy, obs[batch], actions[batch])
+                loss = loss + extra
+                auxiliary_total.add_(extra.detach() * batch.numel())
             _check_finite("PPO predictions, probability ratios or loss", log_prob, ratio, loss)
 
             optimizer.zero_grad(set_to_none=True)
@@ -296,4 +303,7 @@ def ppo_update(
 
     _check_finite("PPO statistics", totals)
     names = ("loss", "policy_loss", "value_loss", "entropy", "approx_kl", "clip_fraction")
-    return dict(zip(names, (totals / (batch_size * config.epochs)).tolist()))
+    result = dict(zip(names, (totals / (batch_size * config.epochs)).tolist()))
+    if auxiliary is not None:
+        result["auxiliary_loss"] = float(auxiliary_total / (batch_size * config.epochs))
+    return result

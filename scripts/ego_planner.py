@@ -52,6 +52,9 @@ def parse_args(argv):
     train.add_argument("--tof-batch", type=int, help="Detector batch, default min(4096, num_envs)")
     train.add_argument("--updates", type=int, default=987, help="Additional PPO updates")
     train.add_argument("--seed", type=int)
+    train.add_argument("--selection-reward", action=argparse.BooleanOptionalAction, default=None,
+                       help="Reward matching the forecast to skill and side. On for new runs. "
+                            "Use --selection-reward to opt in when resuming an older checkpoint.")
     start = train.add_mutually_exclusive_group()
     start.add_argument("--init-dot-actor", type=Path,
                        help="Initialize only the actor and action heads from a 30 Hz Dot V4 training checkpoint")

@@ -196,6 +196,9 @@ def preflight(args):
                 raise ValueError("Inconsistent Planner counters")
             report.update(adam_states=len(opt.state), generator_bytes=ck["generator_state"].numel())
     if args.mode == "train":
+        from shoumen.learning.selection import selection_identity
+
+        report["selection_reward"] = selection_identity(args.selection_reward, ck if args.resume else None)
         report.update(
             rollout_steps=args.rollout_steps,
             updates=args.updates,
