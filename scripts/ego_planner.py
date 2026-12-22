@@ -10,37 +10,63 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 
-def parse_args(argv):
+def _set_defaults(args):
+    """Prefer the interrupted run's recorded settings and archived camera pair.
+
+    Explicit CLI paths win. The normal preflight still validates all identities
+    against the actual checkpoint before Kit starts.
+    """
     from shoumen.ego_assets import DEFAULT_CALIBRATION, DEFAULT_LOW_LEVEL, DEFAULT_PREDICTOR
 
+    defaults = dict(low_level_dir=DEFAULT_LOW_LEVEL, predictor=DEFAULT_PREDICTOR, calibration=DEFAULT_CALIBRATION,
+                    num_envs=5120, rollout_steps=16, seed=1044)
+    if args.resume:
+        root = args.resume.expanduser().resolve().parent
+        record = root / "run.json"
+        if record.is_file():
+            run = json.loads(record.read_text(encoding="utf-8"))
+            launch = run["launches"][-1]
+            defaults.update({k: run["training"][k] for k in ("seed", "num_envs", "rollout_steps", "tof_batch")})
+            defaults.update(low_level_dir=Path(launch["low_level_directory"]), predictor=root / "predictor.pt",
+                            calibration=(root / launch["source_snapshot"]).with_name("calibration.json"))
+    for key, value in defaults.items():
+        if getattr(args, key, None) is None:
+            setattr(args, key, value)
+
+
+def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     train = modes.add_parser("train", help="Run the frozen sensor profile and high-level PPO")
     play = modes.add_parser("play", help="Record one paired evaluation arm")
     for mode in (train, play):
-        mode.add_argument("--low-level-dir", type=Path, default=DEFAULT_LOW_LEVEL)
-        mode.add_argument("--predictor", type=Path, default=DEFAULT_PREDICTOR)
-        mode.add_argument("--calibration", type=Path, default=DEFAULT_CALIBRATION)
+        mode.add_argument("--low-level-dir", type=Path)
+        mode.add_argument("--predictor", type=Path)
+        mode.add_argument("--calibration", type=Path)
         mode.add_argument("--smoke", action="store_true", help="CPU asset and network test, no Kit or output")
     train.add_argument("--prepare-if-missing", action="store_true",
                        help="Build the default 50 Hz predictor on the server before new PPO training")
     train.add_argument("--out-dir", type=Path, default=Path("runs/planner/ego-50hz"))
-    train.add_argument("--num-envs", type=int, default=5120)
-    train.add_argument("--rollout-steps", type=int, default=16)
+    train.add_argument("--num-envs", type=int)
+    train.add_argument("--rollout-steps", type=int)
     train.add_argument("--tof-batch", type=int, help="Detector batch, default min(4096, num_envs)")
     train.add_argument("--updates", type=int, default=987, help="Additional PPO updates")
-    train.add_argument("--seed", type=int, default=1044)
+    train.add_argument("--seed", type=int)
     start = train.add_mutually_exclusive_group()
     start.add_argument("--init-dot-actor", type=Path,
                        help="Initialize only the actor and action heads from a 30 Hz Dot V4 training checkpoint")
     start.add_argument("--warm-start", type=Path, help="Load local actor and critic only, reset Adam and counters")
-    start.add_argument("--resume", type=Path, help="Restore full compatible PPO state into a new directory")
+    start.add_argument("--resume", type=Path, help="Restore PPO and use adjacent run.json defaults in a new directory")
     play.add_argument("--out-dir", type=Path, required=True)
     play.add_argument("--seed", type=int, required=True, choices=(202612220, 202612221))
     play.add_argument("--checkpoint", type=Path, required=True)
     play.add_argument("--reference", type=Path)
     play.set_defaults(init_dot_actor=None, num_envs=256, tof_batch=256, steps=60, warm_start=None, resume=None)
     args = parser.parse_args(argv)
+    try:
+        _set_defaults(args)
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        parser.error(f"Cannot read resume settings from run.json: {exc}")
     if args.tof_batch is None:
         args.tof_batch = min(4096, args.num_envs)
     if not 1 <= args.tof_batch <= args.num_envs or not 0 <= args.seed < 2**31:

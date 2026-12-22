@@ -45,13 +45,26 @@ bash scripts/train_ego_50hz.sh --smoke
 
 - `--init-dot-actor` 读取可信的 30 Hz Dot V4 高层训练快照，只导入 Actor 主干、技能头和连续动作均值头。Critic、探索方差、优化器、计数和环境重新初始化。
 - `--warm-start` 从同配置 50 Hz Planner 加载策略和价值网络，优化器和计数从头开始。
-- `--resume` 从本入口生成的 50 Hz 快照继续，恢复 PPO、采样与 ToF 随机状态和扰动进度，仿真重新开局。保持种子、rollout 长度、ToF 批大小与资产一致。`--updates` 是新增轮数。
+- `--resume` 从本入口生成的 50 Hz 快照继续，恢复 PPO、采样与 ToF 随机状态和扰动进度，仿真重新开局。若快照旁有 `run.json`，自动沿用环境数量、种子、rollout 长度、ToF 批大小、底层路径以及本轮归档的 `predictor.pt` 和相机标定。显式参数优先，仍会核对资产指纹与训练配置。`--updates` 是新增轮数。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 bash scripts/train_ego_50hz.sh \
   --num-envs 2048 --tof-batch 1024 --updates 1000 \
   --resume runs/planner/ego-50hz/latest.pt --out-dir runs/planner/ego-50hz-more
 ```
+
+### 中断后恢复
+
+每轮在打印指标前保存 `latest.pt`。假设第 659 轮已完成，原训练目录为 `runs/planner/ego50-formal`，可先恢复到第 1000 轮。保持原训练的 Python、GPU 选择和机器人路径。运行前可在同一条命令末尾加上 `--smoke` 进行 CPU 预检，核对 `source_update`。
+
+```bash
+bash scripts/train_ego_50hz.sh --resume runs/planner/ego50-formal/latest.pt \
+  --updates 341 --out-dir runs/planner/ego50-r659
+```
+
+环境会终止并复位出现无效物理步的并行环境。训练器在无效样本前截断该环境的 GAE，保留上一正常步的价值估计。PPO、首次推理复核和 `decision_counts` 只使用有效样本。`planner_decisions` 统计所有采样，`ppo_samples` 统计累计有效样本。`environment_metrics_mean` 仍是仿真器原始统计，可能包含异常终止。
+
+查看 `invalid_transitions` 和 `invalid_fraction`。异常轮额外记录受影响的环境数 `invalid_lanes` 和最多 8 个从零开始的 [步序号, 环境序号] 示例 `invalid_step_lane_examples`。整批无效、计数不一致、无效样本未终止、策略输入或输出非有限时仍会报错。若无效率持续上升，需另查物理状态和传感器输入。
 
 ## 有球配对评估
 

@@ -60,10 +60,10 @@ def restore_camera(camera, checkpoint):
 
 
 @torch.inference_mode()
-def verify_replay(policy, obs, diagnostics):
+def verify_replay(policy, obs, valid, diagnostics):
     from shoumen.onboard import _Actor
 
-    ready = (obs[..., 158] > .5) & (obs[..., 186] > .5)
+    ready = valid & (obs[..., 158] > .5) & (obs[..., 186] > .5)
     x = obs[ready][:4096]
     diagnostics["replay_rows"] = len(x)
     if not len(x):
@@ -77,20 +77,45 @@ def verify_replay(policy, obs, diagnostics):
 
 
 def check_rollout(rollout, diagnostics):
-    obs, action, log_prob, value, latent = rollout[:5]
-    if obs.shape[-1] != 205 or action.shape != (*obs.shape[:2], 14) or latent.shape != (*obs.shape[:2], 13):
+    """Accept isolated, terminated physics failures only under the PPO validity mask."""
+    obs, action, log_prob, value, latent, next_value, reward, terminated, truncated, valid = rollout
+    shape = obs.shape[:2]
+    if obs.ndim != 3 or obs.shape[-1] != 205 or action.shape != (*shape, 14) or latent.shape != (*shape, 13):
         raise ValueError("Expected [T,N,205] observations and [T,N,14] actions")
-    if value.shape != log_prob.shape or value.shape != obs.shape[:2] or diagnostics["invalid_transitions"]:
-        raise FloatingPointError("Invalid transition or scalar layout, discarding rollout")
+    for name, tensor in (("log_prob", log_prob), ("value", value), ("next_value", next_value),
+                         ("reward", reward), ("terminated", terminated), ("truncated", truncated), ("valid", valid)):
+        if tensor.shape != shape:
+            raise ValueError(f"Expected {name} shape {tuple(shape)}, received {tuple(tensor.shape)}")
+    if any(t.dtype != torch.bool for t in (terminated, truncated, valid)):
+        raise ValueError("Expected boolean terminated, truncated and valid masks")
+
+    # PlannerEnv ends and resets the affected lane. update_policy cuts its GAE
+    # trace and selects only valid rows before normalization and optimization.
+    invalid = ~valid
+    count = int(invalid.sum())
+    if count != diagnostics["invalid_transitions"] or valid.numel() - count != diagnostics["valid_ppo_samples"]:
+        raise ValueError("Planner sample counts disagree with the validity mask")
+    if count == valid.numel():
+        raise FloatingPointError(f"No valid physics transitions in this planner update ({count} invalid)")
+    diagnostics["invalid_fraction"] = count / valid.numel()
+    if count:
+        if (invalid & (~terminated | truncated)).any():
+            raise ValueError("Invalid physics transition without a terminal reset")
+        diagnostics["invalid_lanes"] = int(invalid.any(0).sum())
+        diagnostics["invalid_step_lane_examples"] = invalid.nonzero()[:8].tolist()
+
+    # A bad policy output is a training error even when physics also failed.
+    if not torch.stack([t.isfinite().all() for t in (obs, action, log_prob, value, latent)]).all():
+        raise FloatingPointError("Non-finite Planner observation, action, log probability, value or latent")
     ready = (obs[..., 158] > 0.5) & (obs[..., 186] > 0.5)
     chosen = action[..., 0] != 0
     if (chosen & ~ready).any() or (action[~chosen][:, 1:] != 0).any():
         raise ValueError("Conditional command violated the relative forecast gate")
     diagnostics["decision_counts"] = dict(
-        eligible=int(ready.sum()),
-        commits=int(chosen.sum()),
-        left=int(((action[..., 5] >= 0) & chosen).sum()),
-        skills=torch.bincount(action[..., 0].long().flatten(), minlength=4).tolist(),
+        eligible=int((ready & valid).sum()),
+        commits=int((chosen & valid).sum()),
+        left=int(((action[..., 5] >= 0) & chosen & valid).sum()),
+        skills=torch.bincount(action[..., 0][valid].long(), minlength=4).tolist(),
     )
 
 

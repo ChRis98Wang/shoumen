@@ -402,7 +402,7 @@ def _train(env, app, args, command):
             if ego:
                 check_rollout(rollout, diagnostics)
                 if verifier is not None:
-                    verify_replay(policy, rollout[0], diagnostics)
+                    verify_replay(policy, rollout[0], rollout[-1], diagnostics)
             stats = update_policy(policy, optimizer, rollout, config, generator)
             if verifier is not None:
                 diagnostics["first_update_verification"] = verifier.verify()
