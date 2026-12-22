@@ -10,35 +10,38 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from shoumen.perception.depth_cnn import CNN_PROTOCOL, load_detector
-from shoumen.perception.ego_fusion import fusion_layout, fused_history
+from shoumen.perception.ego_fusion import FORECAST_STEPS, fusion_layout, fused_history
+from shoumen.timing import PLANNER_HZ
 from shoumen.perception.head_camera import CameraMount
 from shoumen.perception.relative_memory import relative_measurement
 
 
 @torch.no_grad()
-def encode(source, detector, calibration, out):
+def encode(source, detector, calibration, out, *, device="cuda"):
     d = torch.load(source, weights_only=True, map_location="cpu", mmap=True)
+    if tuple(d["forecast_steps"]) != FORECAST_STEPS:
+        raise ValueError(f"Collect a fresh dataset at 50 Hz for {FORECAST_STEPS}")
     if d["calibration_sha256"] != sha256(calibration.read_bytes()).hexdigest():
         raise ValueError("Camera calibration mismatch")
     payload = torch.load(detector, weights_only=True, map_location="cpu")
-    cnn = load_detector(payload, "cuda", d["calibration_sha256"])
+    cnn = load_detector(payload, device, d["calibration_sha256"])
     mount = CameraMount.from_json(calibration)
     t, n = d["depth"].shape[:2]
-    readings = [cnn(b.cuda().float()) for b in d["depth"].flatten(0, 1).split(128)]
+    readings = [cnn(b.to(device).float()) for b in d["depth"].flatten(0, 1).split(128)]
     xyz, ok, visual = (torch.cat(g).unflatten(0, (t, n)) for g in zip(*readings))
-    ok &= d["received"].cuda()
-    body = d["body"].cuda()
-    q = body[..., 3:15] + d["stance"].cuda()
+    ok &= d["received"].to(device)
+    body = d["body"].to(device)
+    q = body[..., 3:15] + d["stance"].to(device)
     geom = relative_measurement(xyz, q, body[..., :2], mount)
     raw = torch.cat((geom, body[..., 3:], visual), -1)
-    delay = d["delay"].cuda()
-    rows = torch.arange(n, device="cuda")[:, None]
+    delay = d["delay"].to(device)
+    rows = torch.arange(n, device=device)[:, None]
     windows = []
     for i in range(2, t):
-        newest = i - (delay * 10).ceil().long()
-        ids = newest[:, None] + torch.arange(-3, 1, device="cuda")
+        newest = i - (delay * PLANNER_HZ).ceil().long()
+        ids = newest[:, None] + torch.arange(-3, 1, device=device)
         idx = ids.clamp_min(0)
-        ages = ((i-idx) / 10).masked_fill(ids < 0, -1.)
+        ages = ((i-idx) / PLANNER_HZ).masked_fill(ids < 0, -1.)
         windows.append(fused_history(raw[idx, rows], ages, ok[idx, rows] & (ids >= 0)))
     x = torch.stack(windows, 1).cpu()
     if not x.isfinite().all() or not x[..., 36:].any() or x[..., 36:][x[..., 7] == 0].any():

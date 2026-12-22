@@ -1,0 +1,65 @@
+# 用 50 Hz Keeper 训练 Dot 自视角 Planner
+
+使用 `50-recovery` 的三技能和 `catch_v2`，移植自 `experiment/ego-planner` 的 ToF 随机化、分批检测、PPO 检查和配对评估。默认从零初始化高层。底层权重、相机标定、预测器和训练记录均留在运行机器上。
+
+## 服务器启动
+
+在仓库根目录沿用[底层训练环境](../SERVER_REPRODUCTION.md)，需要 Isaac Lab 3.0.0、Isaac Sim 6.2.0.0、Newton、可用的 CUDA 卡和 T1-V2 资产。脚本先读 `SHOUMEN_ISAACSIM_PYTHON`，其次查找 `.runtime/isaaclab-3.0-kit/bin/python`，最后用当前环境的 Python。机器人路径沿用 `SHOUMEN_T1_URDF`。
+
+默认读取 `runs/50-recovery-realign/milestones/update_0030000`，可用 `--low-level-dir` 指定其他归档。目录中应有同一轮的 `manifest.json`、`sidestep.pt`、`dive.pt`、`jump.pt`。启动前检查 50 Hz、`keeper_v1`、三技能 438 维输入及模型指纹。
+
+建议先跑两轮确认显存、首轮冻结检查和日志，再用新的输出目录正式训练。已有配套预测器时会直接复用。以下示例选择物理卡 0。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/train_ego_50hz.sh \
+  --num-envs 512 --tof-batch 256 --updates 2 --out-dir runs/planner/ego50-probe
+
+CUDA_VISIBLE_DEVICES=0 bash scripts/train_ego_50hz.sh \
+  --num-envs 2048 --tof-batch 1024 --updates 1000 --out-dir runs/planner/ego-50hz
+```
+
+`--tof-batch` 控制每批送入深度检测器的相机数量。训练默认每轮采样 16 次高层决策，每轮保存 `latest.pt`。输出目录还包含 `ego.json`、`run.json`、`metrics.jsonl` 和冻结预测器副本。若需比较多轮，请及时把各轮的 `latest.pt` 复制到不同文件。
+
+## 首次构建感知模型
+
+训练脚本在新训练缺少默认 `private/ego-50hz/predictor.pt` 时，先用四个独立种子采集深度，训练 32×32 CNN 和 4×52 GRU，在两个保留种子上报告近球预测误差。为采集数据和中间文件预留至少 5 GiB。报告在对应的 `runs/ego-50hz-*/fit/result.json`。检查有效预测数、中位误差和 P90，成功写出模型只说明格式和基本有效性通过检查。
+
+优先用 `--calibration` 指定实测外参。未指定时依次使用 `private/ego-50hz/head_camera.json`、`runs/calibration/head_camera.json`，两者都缺失时生成带 `simulation_example` 标记的**仅供仿真**示例。预测器和标定文件按原始字节校验，换标定要重新构建配套模型。自备模型时同时传 `--predictor` 和 `--calibration`。
+
+```bash
+# 只列出构建步骤，不启动仿真
+bash scripts/prepare_ego_predictor_50hz.sh --dry-run
+# 已有配套模型时可只做 CPU 预检
+bash scripts/train_ego_50hz.sh --smoke
+```
+
+## 时序和训练边界
+
+- ToF 和 Planner 为 10 Hz，每次决策覆盖 5 个 50 Hz 控制周期，每周期 10 个 500 Hz 物理步。跳跃、侧移和侧扑使用的预测时刻由技能关键步加准备期决定。预测器按 22、23、25 个控制步输出，即 440、460、500 ms。旧 30 Hz 预测器会被拒绝。
+- 高层使用机身视角深度、IMU、关节反馈以及本地历史与命令状态。球真值用于生成仿真图像、监督标签和环境评分，不进入策略输入。高层每次输出一个技能选择和 13 维连续指令，含双前足距离。预测或执行条件不满足时等待。
+- PPO 期间冻结检测器、预测器和三份 438→12 底层 Actor。沿用高层球场的 `deploy` 随机域和 Dot 的 ToF 扰动。底层可来自 `deploy-wide`，其训练历史与当前球场随机域分别记录。
+
+## 初始化和续训
+
+下列三种选项互斥，省略时高层从零训练。所有训练都使用全新输出目录。
+
+- `--init-dot-actor` 读取可信的 30 Hz Dot V4 高层训练快照，只导入 Actor 主干、技能头和连续动作均值头。Critic、探索方差、优化器、计数和环境重新初始化。
+- `--warm-start` 从同配置 50 Hz Planner 加载策略和价值网络，优化器和计数从头开始。
+- `--resume` 从本入口生成的 50 Hz 快照继续，恢复 PPO、采样与 ToF 随机状态和扰动进度，仿真重新开局。保持种子、rollout 长度、ToF 批大小与资产一致。`--updates` 是新增轮数。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/train_ego_50hz.sh \
+  --num-envs 2048 --tof-batch 1024 --updates 1000 \
+  --resume runs/planner/ego-50hz/latest.pt --out-dir runs/planner/ego-50hz-more
+```
+
+## 有球配对评估
+
+使用同一 Kit Python，选择两份固定的 50 Hz 高层快照。每个种子 256 个环境，各跑 60 次决策。两组使用相同初始射门、相机和扰动记录，并通过空门对照筛选射正。结果见 `comparison.json`，分别看进球、触球、持球、摔倒及未决回合。低层无球命中率不能换算为扑救率。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/eval_ego_pair.py \
+  --baseline runs/planner/ego-50hz/latest.pt \
+  --candidate runs/planner/ego-50hz-more/latest.pt \
+  --out-dir runs/planner/ego-50hz-pair
+```

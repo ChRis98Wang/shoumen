@@ -10,6 +10,8 @@ from shoumen.perception.planner_camera import _quat_product
 
 
 class EgoDepthCamera:
+    training_chunk = 256
+
     def __init__(self, model, calibration, *, randomize, generator):
         import newton
 
@@ -87,14 +89,16 @@ class EgoDepthCamera:
         self.model.bvh_refit_shapes(state)
         self.sensor.update(state, wp.from_torch(gl, dtype=wp.transformf), self.rays,
                            forward_depth_image=self.depth)
-        raw = wp.to_torch(self.depth)[:, 0]
-        # Bound temporary ray and noise tensors even for thousands of cameras.
-        if ids is not None:
-            raw = raw[ids]
+        return self._measure_chunks(wp.to_torch(self.depth)[:, 0], ids)
+
+    def _measure_chunks(self, raw, ids):
+        """Bound the detector and noise workset while preserving camera order."""
+        count = raw.shape[0] if ids is None else len(ids)
         detections = []
-        for start in range(0, raw.shape[0], 256):
-            chunk = slice(start, start + 256)
-            detections.append(self._measure(raw[chunk], chunk if ids is None else ids[chunk]))
+        for start in range(0, count, self.training_chunk):
+            chunk = slice(start, start + self.training_chunk)
+            rows = chunk if ids is None else ids[chunk]
+            detections.append(self._measure(raw[rows], rows))
         return tuple(torch.cat(group, 0) for group in zip(*detections))
 
     @torch.no_grad()

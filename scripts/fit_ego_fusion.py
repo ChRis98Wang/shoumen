@@ -56,7 +56,7 @@ def fit(name, data, batches, seed, out, calibration, detector=None):
     if not fused:
         x = old_features(x)
     with_body, with_cnn = x.shape[-1] >= 36, x.shape[-1] == 52
-    model = (ProprioGRU(cnn=with_cnn) if with_body else RelativePredictor("gru", forecast_steps=FORECAST_STEPS)).cuda()
+    model = (ProprioGRU(cnn=with_cnn) if with_body else RelativePredictor("gru", forecast_steps=FORECAST_STEPS)).to(x.device)
     optim = torch.optim.Adam(model.parameters(), lr=.001)
     start = {k: p.detach().clone() for k, p in model.named_parameters()}
     curve = []
@@ -86,7 +86,7 @@ def fit(name, data, batches, seed, out, calibration, detector=None):
                     protocol=CNN_PROTOCOL if with_cnn else (FUSED_PROTOCOL if with_body else PROTOCOL),
                     layout=fusion_layout(cnn=with_cnn, pooled=pooled) if with_body else None,
                     detector=detector if with_cnn else None), path)
-    restored = RelativeTrack(1, "cuda", path).predictor
+    restored = RelativeTrack(1, x.device, path).predictor
     with torch.no_grad():
         torch.testing.assert_close(restored(x[:256])[0], model(x[:256])[0], rtol=0, atol=0)
     losses = torch.stack(curve).cpu()

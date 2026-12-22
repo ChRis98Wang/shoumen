@@ -1,0 +1,119 @@
+"""Build a new 50 Hz predictor with no pretrained model. Run from the repository root."""
+import argparse
+from datetime import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+# Approximate mount published in experiment/ego-planner/docs/EGO_ASSETS.md.
+# This is an example for simulation and does not calibrate a physical camera.
+SIM_MOUNT = dict(translation_m=[0.230649, 0.000900, 0.083382], rotation_xyz_deg=[0., 0., 0.],
+                 simulation_example=True)
+SPLITS = ((1811, 1024), (1812, 384), (9311, 512), (9312, 512))
+
+
+def stages(work, mount):
+    images = [work / f"depth_{seed}.pt" for seed, _ in SPLITS]
+    for (seed, count), image in zip(SPLITS, images, strict=True):
+        yield ["collect_ego_fusion.py", "--images", "--seed", seed, "--num-envs", count,
+               "--calibration", mount, "--output", image]
+    network, encoded = work / "network", work / "encoded"
+    yield ["train_depth_cnn.py", "--train", images[0], "--validation", images[1], "--test", *images[2:],
+           "--seed", 41, "--batch", 64, "--steps", 600, "--out", network]
+    # The validation seed selects the CNN threshold only. It never trains the GRU.
+    inputs = [images[0], *images[2:]]
+    yield ["encode_depth_cnn.py", "--detector", network / "detector.pt", "--calibration", mount,
+           "--sources", *inputs, "--out", encoded]
+    yield ["fit_ego_fusion.py", "--train", encoded / images[0].name, "--test",
+           *(encoded / p.name for p in images[2:]), "--seed", 41, "--batch", 256, "--steps", 300,
+           "--out", work / "fit"]
+
+
+def publish(work, destination):
+    """Verify the actual saved bundle against the rollout loader before exposing it."""
+    from shoumen.perception.relative_track import RelativeTrack
+
+    mount = work / "head_camera.json"
+    model = work / "fit/fused.pt"
+    report = json.loads((work / "fit/result.json").read_text())
+    track = RelativeTrack(1, "cpu", model)
+    if (not track.pooled or track.input_dim != 52 or track.sha256 != report["checks"]["fused"]["sha256"]
+            or track.calibration_sha256 != sha256(mount.read_bytes()).hexdigest()):
+        raise ValueError("Expected a matched pool32 CNN and 4x52 GRU")
+    for seed, _ in SPLITS[2:]:
+        near = report["heldout"][str(seed)]["normal"]["near"]
+        if not near["valid"]:
+            raise ValueError(f"No valid held-out near-ball predictions for seed {seed}")
+        print(f"Seed {seed}, near-ball forecasts {near['valid']}/{near['total']}, "
+              f"median {near['fused']['median_cm']:.2f} cm, P90 {near['fused']['p90_cm']:.2f} cm")
+    destination.mkdir(parents=True, exist_ok=True)
+    # Stage on the target filesystem and install without overwriting any prior asset.
+    with TemporaryDirectory(dir=destination) as td:
+        for source, name in ((mount, "head_camera.json"), (model, "predictor.pt")):
+            target = destination / name
+            if name == "head_camera.json" and target.exists() and target.read_bytes() == source.read_bytes():
+                continue
+            temp = Path(td) / name
+            temp.write_bytes(source.read_bytes())
+            os.link(temp, target)
+    print(f"Verified {destination / 'predictor.pt'} and matching {destination / 'head_camera.json'}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--output-dir", type=Path, default=Path("private/ego-50hz"), help="New predictor and paired camera")
+    p.add_argument("--calibration", type=Path, help="Existing camera JSON. Bytes are preserved.")
+    p.add_argument("--work-dir", type=Path, default=Path("runs") / datetime.now().strftime("ego-50hz-%Y%m%d-%H%M%S"),
+                   help="New directory for datasets and reports. Allow 5 GiB of free space.")
+    p.add_argument("--dry-run", action="store_true", help="Print all commands without writing or using a GPU")
+    args = p.parse_args(argv)
+    work, output = args.work_dir, args.output_dir
+    existing = output / "head_camera.json"
+    source = args.calibration or next((f for f in (existing, Path("runs/calibration/head_camera.json"))
+                                      if f.is_file()), None)
+    if source is not None and not source.is_file():
+        p.error(f"Missing camera calibration {source}")
+    data = source.read_bytes() if source else (json.dumps(SIM_MOUNT) + "\n").encode()
+    if existing.exists() and existing.read_bytes() != data:
+        p.error(f"Camera already exists at {existing} with different bytes. Use a new --output-dir.")
+    if (output / "predictor.pt").exists() and not args.dry_run:
+        p.error("Refusing to overwrite predictor.pt. Use a new --output-dir.")
+    if source:
+        from shoumen.perception.head_camera import CameraMount
+        try:
+            CameraMount.from_json(source)
+        except ValueError as exc:
+            p.error(str(exc))
+    if source is None or json.loads(data).get("simulation_example"):
+        print("Simulation-only approximate T1 camera mount. Pass --calibration for a measured camera.")
+    else:
+        print(f"Using camera {source}")
+    print(f"Building pool32, 4x52 GRU, control steps 22/23/25. Reports and raw data in {work}")
+    mount = work / "head_camera.json"
+    if not args.dry_run:
+        from shoumen.perception.ego_fusion import FORECAST_STEPS
+        from shoumen.ego_assets import check_robot
+        from shoumen.timing import CONTROL_HZ, PHYSICS_HZ, PLANNER_HZ
+        if (PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ, FORECAST_STEPS) != (10, 50, 500, (22, 23, 25)):
+            p.error("Requires 10/50/500 Hz with the prepared Keeper forecast offsets")
+        check_robot()
+        work.mkdir(parents=True, exist_ok=False)
+        mount.write_bytes(data)
+    for script, *options in stages(work, mount):
+        command = [sys.executable, "-B", "-u", f"scripts/{script}", *map(str, options)]
+        print(shlex.join(command), flush=True)
+        if not args.dry_run:
+            subprocess.run(command, check=True)
+    if not args.dry_run:
+        publish(work, output)
+
+
+if __name__ == "__main__":
+    main()

@@ -64,3 +64,6 @@ venv/
 
 # Local runtime may be a symlink in an isolated checkout.
 /.runtime
+
+# Local Planner calibration and private inputs
+/private/

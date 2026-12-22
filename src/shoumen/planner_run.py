@@ -116,6 +116,11 @@ def _environment_identity(env) -> dict:
                                             else "relative-depth-cnn-proprio-gru-v3"),
                       cnn_input=[1, *encoder.input_hw], cnn_feature_map=[16, *encoder.output_hw],
                       cnn_threshold=env._track.detector.threshold, cnn_frozen=True)
+    if hasattr(env._camera, "dot_profile"):
+        from shoumen.ego_training import PROFILE
+        # Record actual corruption parameters, not the base camera defaults.
+        vision["ego_depth"] = env._camera.dot_profile()
+        vision.update(ego_profile=PROFILE, tracker_dr=env.cfg.tracker_dr)
     vision.update(catch_identity())
     return {
         "task": planner_task(env.cfg.vision_mode), "vision_mode": env.cfg.vision_mode, "calibration_sha256": calibration_hash,
@@ -217,6 +222,8 @@ def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command
         shutil.copyfile(env.cfg.calibration, launch_dir / "calibration.json")
     with ZipFile(launch_dir / "source.zip", "w", compression=ZIP_DEFLATED) as bundle:
         paths = sorted((ROOT / "src" / "shoumen").rglob("*.py"))
+        if "ego_profile" in identity:
+            paths.extend((ROOT / "scripts/ego_planner.py", ROOT / "scripts/eval_ego_pair.py"))
         for source in (*paths, ROOT / "scripts/planner.py", ROOT / "pyproject.toml"):
             bundle.write(source, source.relative_to(ROOT))
     launches.append({
@@ -294,6 +301,12 @@ def _train(env, app, args, command):
         "num_envs": env.num_envs, "rollout_steps": args.rollout_steps, "device": str(env.device),
         "ppo": asdict(config), "actor_widths": [256, 128], "critic_widths": [256, 128], "activation": "ELU",
     }
+    ego = getattr(args, "ego_profile", False)
+    if ego:
+        from shoumen.ego_training import PROFILE, check_rollout, init_dot_actor, restore_camera, verify_replay
+        if identity.get("ego_profile") != PROFILE:
+            raise ValueError("Dot training requires the matched ToF randomization profile")
+        identity.update(tof_batch=args.tof_batch)
     latest = args.out_dir / "latest.pt"
     metrics = args.out_dir / "metrics.jsonl"
     run_path = args.out_dir / "run.json"
@@ -304,6 +317,8 @@ def _train(env, app, args, command):
         expected = identity.copy()
         if args.resume != latest:
             expected.pop("num_envs")
+        if checkpoint["identity"].get("ego_profile") != expected.get("ego_profile"):
+            raise ValueError("Resume with the same Planner training entry and ToF profile")
         _verify_identity(checkpoint["identity"], expected)
     if latest.exists() and args.resume != latest:
         raise ValueError(f"Use --resume {latest} to continue this output directory or choose a new --out-dir")
@@ -322,6 +337,12 @@ def _train(env, app, args, command):
     torch.manual_seed(args.seed)
     policy = make_env_policy(env, allowed_skills)
     optimizer = torch.optim.Adam(policy.parameters(), lr=config.lr)
+    if ego and args.init_dot_actor:
+        init_dot_actor(policy, args.init_dot_actor, expected_sha=args.dot_actor_sha)
+    if getattr(args, "warm_start", None) is not None:
+        warm = _load_checkpoint(args.warm_start)
+        _verify_identity(warm["identity"], _environment_identity(env) | {"skills": list(allowed_skills)})
+        policy.load_state_dict(warm["policy"], strict=True)
     generator = torch.Generator(device=env.device).manual_seed(args.seed)
     updates = planner_samples = control_samples = ppo_samples = 0
     if checkpoint is not None:
@@ -349,8 +370,11 @@ def _train(env, app, args, command):
             "policy": policy.state_dict(), "optimizer": optimizer.state_dict(), "generator_state": generator.get_state(),
             "updates": updates, "control_transitions": control_samples, "planner_decisions": planner_samples,
             "ppo_samples": ppo_samples, "last_metric": last_metric,
+            **({"tof_rng_state": env._camera.profile_rng.get_state()} if ego else {}),
         })
 
+    if ego:
+        restore_camera(env._camera, checkpoint)
     # A starting checkpoint also makes a hard stop before the first interval recoverable.
     if not latest.exists():
         save(None)
@@ -375,6 +399,10 @@ def _train(env, app, args, command):
             elif updates >= target_updates:
                 break
             obs, rollout, diagnostics = collect_rollout(env, policy, obs, steps, generator)
+            if ego:
+                check_rollout(rollout, diagnostics)
+                if verifier is not None:
+                    verify_replay(policy, rollout[0], diagnostics)
             stats = update_policy(policy, optimizer, rollout, config, generator)
             if verifier is not None:
                 diagnostics["first_update_verification"] = verifier.verify()
