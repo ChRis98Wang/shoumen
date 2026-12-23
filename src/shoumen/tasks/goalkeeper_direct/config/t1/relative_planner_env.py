@@ -7,6 +7,7 @@ import torch
 
 from isaaclab.utils.configclass import configclass
 
+from shoumen.learning.keeper_interception import CaptureRewardMixin
 from shoumen.learning.shot_reward import CATCH_V2
 from shoumen.perception.ego_fusion import exposure
 from shoumen.perception.head_camera import CameraMount
@@ -26,7 +27,7 @@ class RelativePlannerEnvCfg(PlannerEnvCfg):
     planner_reward: str = CATCH_V2
 
 
-class RelativePlannerEnv(PlannerEnv):
+class RelativePlannerEnv(CaptureRewardMixin, PlannerEnv):
     default_cfg_type = RelativePlannerEnvCfg
 
     def __init__(self, cfg=None, render_mode=None, **kwargs):

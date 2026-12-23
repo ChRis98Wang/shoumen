@@ -11,19 +11,19 @@ sys.path.insert(0, str(ROOT / "src"))
 
 
 def _set_defaults(args):
-    """Prefer the interrupted run's recorded settings and archived camera pair.
+    """Reuse recorded settings and archived sensors for resume or a fresh comparison.
 
     Explicit CLI paths win. The normal preflight still validates all identities
-    against the actual checkpoint before Kit starts.
+    against the checkpoint or the recorded frozen assets before Kit starts.
     """
     from shoumen.ego_assets import DEFAULT_CALIBRATION, DEFAULT_LOW_LEVEL, DEFAULT_PREDICTOR
 
     defaults = dict(low_level_dir=DEFAULT_LOW_LEVEL, predictor=DEFAULT_PREDICTOR, calibration=DEFAULT_CALIBRATION,
                     num_envs=5120, rollout_steps=16, seed=1044)
-    if args.resume:
-        root = args.resume.expanduser().resolve().parent
+    if args.resume or args.assets_from:
+        root = args.resume.expanduser().resolve().parent if args.resume else args.assets_from.expanduser().resolve()
         record = root / "run.json"
-        if record.is_file():
+        if args.assets_from or record.is_file():
             run = json.loads(record.read_text(encoding="utf-8"))
             launch = run["launches"][-1]
             defaults.update({k: run["training"][k] for k in ("seed", "num_envs", "rollout_steps", "tof_batch")})
@@ -55,7 +55,11 @@ def parse_args(argv):
     train.add_argument("--selection-reward", action=argparse.BooleanOptionalAction, default=None,
                        help="Reward matching the forecast to skill and side. On for new runs. "
                             "Use --selection-reward to opt in when resuming an older checkpoint.")
+    train.add_argument("--interception-reward", action=argparse.BooleanOptionalAction, default=None,
+                       help="Train timing, mirrored selection and bilateral capture. Inherited on resume.")
     start = train.add_mutually_exclusive_group()
+    start.add_argument("--assets-from", type=Path,
+                       help="Reuse only the recorded frozen skills, sensors and sampling settings from a run directory")
     start.add_argument("--init-dot-actor", type=Path,
                        help="Initialize only the actor and action heads from a 30 Hz Dot V4 training checkpoint")
     start.add_argument("--warm-start", type=Path, help="Load local actor and critic only, reset Adam and counters")
@@ -64,17 +68,20 @@ def parse_args(argv):
     play.add_argument("--seed", type=int, required=True, choices=(202612220, 202612221))
     play.add_argument("--checkpoint", type=Path, required=True)
     play.add_argument("--reference", type=Path)
-    play.set_defaults(init_dot_actor=None, num_envs=256, tof_batch=256, steps=60, warm_start=None, resume=None)
+    play.add_argument("--tof-profile", choices=("light", "full"), default="light")
+    play.set_defaults(assets_from=None, init_dot_actor=None, num_envs=256, tof_batch=256, steps=60, warm_start=None, resume=None)
     args = parser.parse_args(argv)
     try:
         _set_defaults(args)
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
-        parser.error(f"Cannot read resume settings from run.json: {exc}")
+        parser.error(f"Cannot read training settings from run.json: {exc}")
     if args.tof_batch is None:
         args.tof_batch = min(4096, args.num_envs)
     if not 1 <= args.tof_batch <= args.num_envs or not 0 <= args.seed < 2**31:
         parser.error("Expected 1 <= tof-batch <= num-envs and 0 <= seed < 2^31")
     if args.mode == "train":
+        if args.interception_reward and args.selection_reward is False:
+            parser.error("--interception-reward requires the skill and direction reward")
         if min(args.rollout_steps, args.updates) < 1 or args.rollout_steps * args.num_envs < 4:
             parser.error("Positive rollout and updates required, with at least four samples per update")
     for name, path in vars(args).items():
@@ -85,6 +92,16 @@ def parse_args(argv):
         parser.error("Expected an existing trusted local checkpoint file")
     args.skills, args.save_every, args.ego_profile = "all", 1, True
     return args
+
+
+def _verify_assets(root, assets):
+    expected = json.loads((root / "run.json").read_text(encoding="utf-8"))["training"]
+    actual = dict(low_level_sha256={k: v["sha256"] for k, v in assets["low_level"].items()},
+                  predictor_sha256=assets["predictor"]["sha256"],
+                  calibration_sha256=assets["predictor"]["calibration_sha256"])
+    for name, digest in actual.items():
+        if expected.get(name) != digest:
+            raise ValueError(f"Frozen asset mismatch against {root / 'run.json'} for {name}")
 
 
 def main(argv=None):
@@ -100,7 +117,8 @@ def main(argv=None):
     if not args.smoke and args.out_dir.exists():
         raise SystemExit(f"Choose a fresh --out-dir. Already exists: {args.out_dir}")
     if (args.mode == "train" and args.prepare_if_missing and not args.predictor.exists()
-            and args.predictor == DEFAULT_PREDICTOR.resolve() and not args.smoke and not args.source):
+            and args.predictor == DEFAULT_PREDICTOR.resolve() and not args.smoke and not args.source
+            and not args.assets_from):
         # Fail before collecting images if a stale, missing or mixed milestone is supplied.
         import subprocess
 
@@ -120,6 +138,8 @@ def main(argv=None):
         subprocess.run(build, cwd=ROOT, check=True)
     try:
         assets = check_assets(args.low_level_dir, args.predictor, args.calibration)
+        if args.assets_from:
+            _verify_assets(args.assets_from, assets)
     except ValueError as exc:
         raise SystemExit(f"Planner preflight failed: {exc}") from exc
     report = preflight(args)

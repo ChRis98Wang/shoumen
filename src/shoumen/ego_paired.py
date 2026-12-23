@@ -13,6 +13,7 @@ from shoumen.learning.planner import policy_observation
 from shoumen.learning.shot_reward import CATCH
 from shoumen.planner_run import _environment_identity, _load_checkpoint, _verify_identity, make_env_policy
 from shoumen.perception.ego_fusion import FORECAST_STEPS
+from shoumen.perception.ego_tof import RAMP_CONTROLS
 from shoumen.timing import ACTIVE_STEPS, PHYSICS_HZ, PLANNER_HZ, PREPARATION_STEPS
 from shoumen.soccer.shooting import sample_shots
 
@@ -68,6 +69,15 @@ def _pack(records):
     }
 
 
+def _reset_camera_profile(cam, state, profile):
+    """Replay the same camera draws at either end of the ToF curriculum."""
+    require(profile in ("light", "full"), "Unknown ToF profile")
+    steps = RAMP_CONTROLS if profile == "full" else 0
+    cam.profile_rng.set_state(state)
+    cam.steps.fill_(steps)
+    return steps
+
+
 @torch.inference_mode()
 def play(env, app, args):
     """Play one paired seed in an initialized ToF environment."""
@@ -81,7 +91,8 @@ def play(env, app, args):
     out, reference = args.out_dir, args.reference
     ckpt = _load_checkpoint(args.checkpoint)
     _verify_identity(ckpt["identity"], _environment_identity(env))
-    _stamp(out, "checkpoint", update=ckpt["updates"], seed=args.seed, path=str(args.checkpoint))
+    _stamp(out, "checkpoint", update=ckpt["updates"], seed=args.seed, path=str(args.checkpoint),
+           tof_profile=args.tof_profile)
     policy = make_env_policy(env, tuple(ckpt["identity"]["skills"])).eval()
     policy.load_state_dict(ckpt["policy"])
     cam, core, body = env._camera, env.core, env.body
@@ -132,12 +143,11 @@ def play(env, app, args):
         for arm in ("A",) if reference is not None else ("A", "empty"):
             _stamp(out, "reset", arm=arm)
             env.episode_seconds = HORIZON_MS / 1000
-            cam.profile_rng.set_state(profile)
-            # The paired first-shot protocol uses the same light ToF profile for each arm.
-            cam.steps.zero_()
+            profile_steps = _reset_camera_profile(cam, profile, args.tof_profile)
             obs, _ = env.reset(seed=args.seed)
             require(env._ticks == 0, "Nonzero launch time")
             initial = _fixture(env, obs)
+            require((initial["steps"] == profile_steps).all(), "ToF ramp changed at reset")
             _archive(out, f"{arm}_initial", initial)
             if reference is not None:
                 with np.load(reference / "A_initial.npz", allow_pickle=False) as saved:

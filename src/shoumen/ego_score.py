@@ -29,6 +29,7 @@ FORECAST_MS = np.array([PREPARATION_STEPS + KEY_STEPS[i] for i in (3, 1, 2)]) * 
 BALL_RADIUS_M = 0.61 / (2 * math.pi)
 SKILLS = ("stand", "sidestep", "dive", "jump")
 HIGH_M = 0.40
+SIDE_DEADBAND_M = 0.08
 CAMERA_WIDTH, CAMERA_HEIGHT = 288, 190
 # Same 87 x 58 degree D435i projection scaled to EGO depth resolution.
 CAMERA_FX = CAMERA_WIDTH / (2 * math.tan(math.radians(87 / 2)))
@@ -295,6 +296,19 @@ def decode_commit(i, d, initial, commit, stop, c, packet):
     return skill, target, side, float(gap), frame, active_ms, key_ms
 
 
+def bilateral_evidence(contact, goal_ms):
+    """Count simultaneous FL and FR contact ticks, excluding the goal tick."""
+    if goal_ms is not None:
+        contact = contact[:max(0, goal_ms // TICK_MS - 1)]
+    both = (contact & 24) == 24
+    edges = np.flatnonzero(np.diff(np.r_[False, both, False]))
+    durations = (edges[1::2] - edges[::2]) * TICK_MS
+    longest = int(durations.max(initial=0))
+    return dict(bilateral_before_goal=longest > 0, bilateral_100ms=longest >= 100,
+                first_bilateral_ms=(int(edges[0]) + 1) * TICK_MS if longest else None,
+                longest_bilateral_ms=longest, total_bilateral_ms=int(durations.sum()))
+
+
 def trace_arm(label, fixture, draw, c, d, p, packet=None):
     count = len(fixture["pos"])
     validate_timeline(label, c, d, p, count)
@@ -338,6 +352,7 @@ def trace_arm(label, fixture, draw, c, d, p, packet=None):
                    touch_at_or_after_goal=bool(goal is not None and touch is not None and touch >= goal),
                    ground_ms=event_ms(c["ground"][end, i]), post_ms=event_ms(c["post"][end, i]),
                    held_at_end=bool(c["held"][end, i]) if not invalid else None, non_goal_evidence=safe_evidence)
+        row.update(bilateral_evidence(contact, goal))
         if label == "A":
             diagnostics, error = diagnose_action(i, fixture, c, d, p, j, end, stop, ball, packet, invalid)
             row.update(diagnostics)
@@ -408,6 +423,8 @@ def diagnose_action(i, initial, c, d, p, j, end, stop, ball, packet, invalid):
                 first_valid_forecast_ms=int(d["ms"][first_valid]) if first_valid is not None else None,
                 rejected_moving_proposals=int(denied.sum()), submit_ms=submit_ms, first_actor_control_ms=submit_ms,
                 skill=skill, skill_name=SKILLS[skill] if skill is not None else None, command_direction=side,
+                commit_yaw_rad=float(d["yaw"][commit, i]) if commit is not None else None,
+                commit_mid_m=d["mid"][commit, i] if commit is not None else None,
                 target_m=target, target_direction=direction(target[1]) if target is not None else None,
                 command_gap_m=command_gap, first_active_ms=active_ms if active_ms is not None and active_ms < stop else None,
                 key_ms=key_ms, key_observed=key_error is not None, key_error_m=key_error,
@@ -453,8 +470,21 @@ def pair_shots(rows, empty, fixture, empty_physics):
             outcome = "off_target"
         else:
             outcome = "unresolved"
+        # Only the offline scorer sees this counterfactual trajectory. Omit
+        # central shots and already-passed planes from the side comparison.
+        empty_side = None
+        if empty_cross is not None and row["submit_ms"] is not None and row["submit_ms"] < empty_cross:
+            dx, dy, _ = empty_at_cross - row["commit_mid_m"]
+            yaw = row["commit_yaw_rad"]
+            lateral = math.cos(yaw) * dy - math.sin(yaw) * dx
+            if abs(lateral) > SIDE_DEADBAND_M:
+                empty_side = direction(lateral)
         row.update(empty_on_target=on_target, empty_goal_ms=ref["goal_ms"], empty_plane_ms=empty_cross,
                    empty_plane_xyz_m=empty_at_cross, empty_goal_line_xyz_m=ref["goal_line_cross_xyz_m"],
+                   empty_intercept_side=empty_side,
+                   direction_correct=row["command_direction"] == empty_side if empty_side is not None else None,
+                   key_minus_empty_ms=difference(row["key_ms"], empty_cross),
+                   arrival_minus_empty_ms=difference(row["first_within_10cm_ms"], empty_cross),
                    estimate_minus_empty_ms=difference(row["submission_estimate_ms"], empty_cross)
                    if row["submit_ms"] is not None and empty_cross is not None and row["submit_ms"] < empty_cross else None,
                    conservative_save=conservative_save, unresolved=outcome in ("unresolved", "invalid"), outcome=outcome)
@@ -465,6 +495,7 @@ def pair_shots(rows, empty, fixture, empty_physics):
 
 COUNT_FIELDS = ("goal", "fall", "invalid", "conservative_save", "unresolved", "capture_censored", "horizon_reached",
                 "truncated", "any_touch", "touch_before_goal", "front_before_end", "then_goal", "touch_at_or_after_goal",
+                "bilateral_before_goal", "bilateral_100ms",
                 "held_at_end", "key_observed", "within_10cm", "active_window_censored", "target_side_mismatch")
 
 
@@ -479,6 +510,17 @@ def counts(rows):
     result["cross_observed"] = sum(x.get("cross_ms") is not None for x in rows)
     result["nearest_observed"] = sum(x.get("nearest_mid_ms") is not None for x in rows)
     result["committed"] = sum(x.get("submit_ms") is not None for x in rows)
+    result["longest_bilateral_ms_when_present"] = stats(
+        x["longest_bilateral_ms"] for x in rows if x.get("bilateral_before_goal"))
+    result["timing"] = {
+        field: stats(x.get(field) for x in rows)
+        for field in ("key_minus_empty_ms", "arrival_minus_empty_ms", "estimate_minus_empty_ms",
+                      "key_minus_ball_ms", "arrival_minus_ball_ms", "estimate_minus_ball_ms")
+    }
+    result["directions"] = {}
+    for side in ("left", "right"):
+        sided = [x for x in rows if x.get("empty_intercept_side") == side]
+        result["directions"][side] = dict(n=len(sided), correct=sum(x["direction_correct"] for x in sided))
     return result
 
 
@@ -501,6 +543,7 @@ def summarize(rows, empty, toe_error):
                          first_hit_ms=stats(x["first_hit_ms"] for x in camera))
     timing_fields = ("first_ready_ms", "submit_ms", "first_active_ms", "key_ms", "submission_estimate_ms", "cross_ms",
                      "first_within_10cm_ms", "arrival_minus_ball_ms", "nearest_mid_ms", "estimate_minus_ball_ms", "estimate_minus_empty_ms", "key_minus_ball_ms",
+                     "key_minus_empty_ms", "arrival_minus_empty_ms", "gap_error_m",
                      "nearest_minus_ball_ms", "target_to_ball_at_plane_m", "nearest_error_m", "camera_delay_ms",
                      "minimum_toe_ball_clearance_m", "min_active_toe_ball_clearance_m")
     timing = {field: stats(x[field] for x in rows) for field in timing_fields}
@@ -525,6 +568,9 @@ def summarize(rows, empty, toe_error):
             stopped="Final 0.5 s of controls had x > ball radius and speed < 0.02 m/s.",
             moving_away="Final 0.5 s of controls had x > 1 m and vx > 0.",
             contact_clock="Native 500 Hz. Contact at or after the exact goal tick is not pre-goal contact.",
+            bilateral="Simultaneous FL and FR ball contact before goal. The 100 ms threshold requires consecutive ticks. Held at end is scored separately.",
+            directions=f"Empty ball crossing after commit, relative to front midpoint and yaw at commit for |Y| > {SIDE_DEADBAND_M} m.",
+            timing="Scheduled key or first front midpoint within 10 cm of target minus ball arrival at command X. Negative is early. Empty uses the unblocked trajectory.",
             camera="Center projection with sampled camera extrinsics and 0.25–6 m axial range. Exposure 0 through commit or first 1 s, clipped at first-shot observation stop. Range and FOV flags may overlap.",
             eta="Offline linear interpolation/extrapolation of the 22/23/25-step frozen forecast. Uncertainty unavailable.",
         ),

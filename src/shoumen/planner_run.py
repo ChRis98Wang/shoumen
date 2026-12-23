@@ -322,14 +322,21 @@ def _train(env, app, args, command):
         _verify_identity(checkpoint["identity"], expected)
     selection = None
     if ego:
+        from shoumen.learning.keeper_interception import InterceptionObjective, interception_identity
         from shoumen.learning.selection import SelectionObjective, selection_identity
 
         # Check the execution interface and frozen assets above independently
         # of this training-only objective. An older run may opt in once.
         profile = selection_identity(args.selection_reward, checkpoint)
+        interception = interception_identity(args.interception_reward, profile, checkpoint)
         if profile is not None:
             identity["selection_reward"] = profile
-            selection = SelectionObjective(env.device)
+            if interception is not None:
+                identity["interception_reward"] = interception
+                selection = InterceptionObjective(env.device)
+                env.enable_capture_reward()
+            else:
+                selection = SelectionObjective(env.device)
     if latest.exists() and args.resume != latest:
         raise ValueError(f"Use --resume {latest} to continue this output directory or choose a new --out-dir")
     if metrics.exists() and not latest.exists():

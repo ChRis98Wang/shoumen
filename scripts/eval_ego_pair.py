@@ -15,7 +15,8 @@ from shoumen.ego_score import N_ENVS, SEEDS, STEPS, counts, require, score
 
 
 LAUNCHER = ROOT / "scripts/ego_planner.py"
-SCORE_FIELDS = ("conservative_save", "goal", "touch_before_goal", "front_before_end", "held_at_end", "fall", "unresolved")
+SCORE_FIELDS = ("conservative_save", "goal", "touch_before_goal", "front_before_end",
+                "bilateral_before_goal", "bilateral_100ms", "held_at_end", "fall", "unresolved")
 
 
 def _write(path, value):
@@ -48,7 +49,8 @@ def _capture(seed_dir, seed, arm, checkpoint, assets, reference=None):
     analysis = capture / "analysis"
     score(capture, reference, analysis)
     audit = _read(analysis / "pair_checks.json")
-    required = {"pos", "vel", "spin", "first_image_features", "obs", "_sensor_bias", "_action_delay", "_gain"}
+    required = {"pos", "vel", "spin", "first_image_features", "obs", "_sensor_bias", "_action_delay", "_gain",
+                "steps", "scale", "sigma", "rect", "holes", "miss"}
     require(audit["A_rng_archive_checked_decisions"] == STEPS and required <= set(audit["empty_fixture_exact_fields"]),
             f"{capture}: incomplete fixture or A replay")
     if reference is not None:
@@ -90,6 +92,8 @@ def main():
     parser.add_argument("--low-level-dir", type=Path, default=DEFAULT_LOW_LEVEL)
     parser.add_argument("--predictor", type=Path, default=DEFAULT_PREDICTOR)
     parser.add_argument("--calibration", type=Path, default=DEFAULT_CALIBRATION)
+    parser.add_argument("--tof-profile", choices=("light", "full"), default="light",
+                        help="ToF ramp at reset. Full uses the final training mixture (70%% heavy).")
     args = parser.parse_args()
 
     baseline, candidate = args.baseline.resolve(), args.candidate.resolve()
@@ -102,6 +106,7 @@ def main():
         "--low-level-dir", str(args.low_level_dir.resolve()),
         "--predictor", str(args.predictor.resolve()),
         "--calibration", str(args.calibration.resolve()),
+        "--tof-profile", args.tof_profile,
     ]
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -121,6 +126,7 @@ def main():
     total = compare(old_shots, new_shots)
     require(total["baseline"]["empty_on_target_n"] > 480, "Fewer than 481 verified on-target shots")
     report = dict(
+        tof_profile=args.tof_profile,
         per_seed=per_seed,
         all=total,
         empty_on_target=_on_target(old_shots, new_shots, lambda row: True),
@@ -147,6 +153,7 @@ def main():
         row = result[arm]
         print(f"{arm}: {row['conservative_save']} conservative saves, {row['goal']} goals, "
               f"{row['touch_before_goal']} touches before goal, {row['held_at_end']} holds at end, "
+              f"{row['bilateral_before_goal']} bilateral contacts ({row['bilateral_100ms']} sustained for >=100 ms), "
               f"{row['fall']} falls, {row['unresolved']} unresolved")
     print(out / "comparison.json")
 
