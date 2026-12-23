@@ -67,11 +67,14 @@ if sys.version_info[:2] != (3, 12):
     raise SystemExit("Expected Python 3.12")
 # Source distributions use individual package versions, not the Lab release number.
 for name, expected in {"isaaclab": "52.2.1", "isaaclab-newton": "21.1.2", "newton": "1.9.0",
-                       "warp-lang": "1.20.1", "torch": "2.11.0+cu130", "usd-exchange": "3.0.1"}.items():
+                       "warp-lang": "1.20.1", "torch": "2.11.0+cu130", "usd-exchange": "3.0.1",
+                       "mujoco": "4.1.0", "mujoco-core": "4.1.0", "mujoco-studio": "4.1.0"}.items():
     if version(name) != expected:
         raise SystemExit(f"Expected {name} {expected}, got {version(name)}")
 from isaaclab.utils.version import standalone_importers_available
 from isaaclab_newton.physics import XPBDSolverCfg
+import mujoco._specs
+from isaaclab_newton.assets.articulation import Articulation
 
 if not standalone_importers_available() or XPBDSolverCfg().solver_type != "xpbd":
     raise SystemExit("Missing standalone URDF importer or Newton XPBD")

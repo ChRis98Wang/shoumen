@@ -2,8 +2,10 @@
 
 from contextlib import contextmanager
 from functools import lru_cache
+from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 import os
+import shlex
 import sys
 
 
@@ -32,6 +34,27 @@ def is_lab31():
     return current_lab() == "3.1"
 
 
+def _check_newton_articulation():
+    """Resolve the lazy native asset before gym.make creates a pitch or a run."""
+    try:
+        # Lab 3.1 imports the MJWarp actuator bridge even for XPBD. Package
+        # metadata can survive the loss of a compiled extension.
+        import_module("mujoco._specs")
+    except ImportError as exc:
+        cause = exc.__cause__ or exc
+        name = getattr(cause, "name", None) or ""
+        if name != "mujoco" and not name.startswith("mujoco.") and "mujoco-core" not in str(exc):
+            raise  # Unrelated dependencies need their own diagnostics.
+        repair = shlex.join(["uv", "pip", "install", "--python", sys.executable, "--reinstall", "--no-deps",
+                             "mujoco==4.1.0", "mujoco-core==4.1.0", "mujoco-studio==4.1.0"])
+        raise RuntimeError(
+            f"Lab 3.1 cannot load the MuJoCo bindings required by Newton Articulation ({cause}). "
+            f"Repair this Lab environment using the v3.1.0 lock, then retry:\n{repair}"
+        ) from cause
+    # Importing the package alone does not resolve actuator_control or its bridge.
+    getattr(import_module("isaaclab_newton.assets.articulation"), "Articulation")
+
+
 def runtime_info():
     """Check dependencies before writing a run or starting predictor collection."""
     release = current_lab()
@@ -49,7 +72,9 @@ def runtime_info():
         if not standalone_importers_available() or not _installed("physx-usd-schemas"):
             raise RuntimeError("Keeper needs the Lab 3.1 standalone URDF importer and PhysX USD schemas. "
                                "Use scripts/setup_ego_lab31.sh in a separate environment without Isaac Sim.")
-        return dict(lab_release=release, runtime="headless-newton", solver="xpbd", camera="SensorCamera/warp")
+        _check_newton_articulation()
+        return dict(lab_release=release, runtime="headless-newton", solver="xpbd", camera="SensorCamera/warp",
+                    mujoco=_installed("mujoco"), mujoco_core=_installed("mujoco-core"))
     if release == "3.0" and _installed("isaacsim") == "6.2.0.0":
         return dict(lab_release=release, runtime="kit", solver="xpbd", camera="SensorTiledCamera")
     raise RuntimeError(f"Use Isaac Lab 3.1.0 with standalone importers or Lab 3.0.0 with Isaac Sim 6.2.0.0. "

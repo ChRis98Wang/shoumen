@@ -33,6 +33,25 @@
 
 跨版本比较时两份快照都在 3.1 上重新跑[有球配对评估](#有球配对评估)，用 `bash scripts/ego_lab31.sh eval` 替换下文的 `python scripts/eval_ego_pair.py`。在相同射门和传感器扰动下比较扑救、前足触球、持球、摔倒和时差。短训的成功仅验证训练流程。
 
+### 预检提示缺少 `mujoco._specs`
+
+Lab 3.1 加载 Newton 的 `Articulation` 时也会导入 MuJoCo 执行器桥。即使使用 XPBD，缺少二进制绑定也会让场景创建失败。安装检查和 3.1 预检会实际导入该绑定和关节类。预检只读取环境，不会安装软件。
+
+如果缺少 `mujoco._specs` 或报告 `mujoco-core` 版本不匹配，在使用该环境的任务退出后，按 [Isaac Lab v3.1.0 锁文件](https://github.com/isaac-sim/IsaacLab/blob/v3.1.0/uv.lock) 修复这三个包。已有环境时先将 `SHOUMEN_LAB31_PYTHON` 指向实际解释器。
+
+```bash
+PY="${SHOUMEN_LAB31_PYTHON:-$PWD/.runtime/isaaclab-3.1/bin/python}"
+uv pip install --python "$PY" --reinstall --no-deps \
+  mujoco==4.1.0 mujoco-core==4.1.0 mujoco-studio==4.1.0 &&
+"$PY" -I - <<'PY'
+import mujoco._specs
+from isaaclab_newton.assets.articulation import Articulation
+print("MuJoCo and Newton OK", Articulation.__name__)
+PY
+```
+
+验证成功后重跑原命令，已有的回放目录需要更换新名称。若后续仍报错，查看最早的导入异常，末尾的 `Could not import module for backend 'newton'` 也可能来自其他依赖。
+
 ## Isaac Lab 3.0 兼容入口
 
 在仓库根目录沿用[底层训练环境](../SERVER_REPRODUCTION.md)，需要 Isaac Lab 3.0.0、Isaac Sim 6.2.0.0、Newton、可用的 CUDA 卡和 T1-V2 资产。脚本先读 `SHOUMEN_ISAACSIM_PYTHON`，其次查找 `.runtime/isaaclab-3.0-kit/bin/python`，最后用当前环境的 Python。机器人路径沿用 `SHOUMEN_T1_URDF`。
