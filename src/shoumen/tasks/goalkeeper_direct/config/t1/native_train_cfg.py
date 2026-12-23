@@ -10,7 +10,6 @@ from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab_newton.physics import NewtonCfg, XPBDSolverCfg
-from isaaclab_physx.physics import PhysxCfg
 from isaaclab_visualizers.kit import KitVisualizerCfg
 
 from shoumen.assets.asset import DEFAULT_URDF
@@ -23,7 +22,7 @@ from shoumen.timing import CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_
 from shoumen.sim.newton_feedback import make_newton_robot_cfg
 from shoumen.sim.physx_feedback import make_ground_cfg, make_robot_cfg
 
-from .inspect_cfg import GoalkeeperInspectSceneCfg
+from .inspect_cfg import GoalkeeperInspectSceneCfg, PhysxCfg
 
 
 def training_overview(num_envs: int, spacing: float) -> KitVisualizerCfg:

@@ -2,7 +2,38 @@
 
 使用 `50-recovery` 的三技能和 `catch_v2`，移植自 `experiment/ego-planner` 的 ToF 随机化、分批检测、PPO 检查和配对评估。默认从零初始化高层。底层权重、相机标定、预测器和训练记录均留在运行机器上。
 
-## 服务器启动
+## Isaac Lab 3.1 服务器启动
+
+在 `50-recovery` 的仓库根目录执行。使用 Python 3.12、Newton 1.9 XPBD 和独立 URDF 导入器，训练、采集、配对评估均可无界面运行。旧的 3.0 Kit 环境可以保留。只迁移自视角 Planner，低层训练继续用原环境。
+
+1. 准备 `uv`、可用的 CUDA GPU、T1-V2 URDF 及配套网格。设置 `SHOUMEN_T1_URDF` 或使用仓库内的 `.cache/assets/primebot-t1-urdf/urdf/T1-V2.urdf`。在新工作树中复制旧版的 `T1_Keeper_Motions.zip` 或 `incoming/keeper_v1.npz` 到相同位置，动作文件及其父目录不能用软链接。
+2. 首次安装运行 `bash scripts/setup_ego_lab31.sh`。它从官方 v3.1.0 标签创建 `.runtime/isaaclab-3.1.src`，通过上游锁文件安装到 `.runtime/isaaclab-3.1`，包含 Torch 2.11.0+cu130、Warp 1.20.1。保留两个目录。可用 `--source /path/to/IsaacLab` 从带 v3.1.0 标签的本地 Git 仓库克隆。脚本拒绝覆盖已有目录。
+3. 已有匹配环境时跳过安装，设置 `export SHOUMEN_LAB31_PYTHON=/path/to/venv/bin/python`。启动脚本从源码加载 Shoumen，勿在 3.1 环境执行 `pip install -e .`，根项目的依赖仍服务于 3.0 低层训练。
+
+以下示例复用原第 1000 轮训练的三份 50 Hz Actor、CNN、GRU、相机标定和采样设置。把 `OLD` 指向实际含 `run.json`、`launches/`、`predictor.pt` 的目录。原记录里的底层路径已移动时，在 `args` 里追加 `--low-level-dir` 和实际路径，仍会校验哈希。
+
+```bash
+(
+  set -e
+  P=/home/agiuser/hometrain/shoumen/runs/planner
+  OLD="$P/ego50-selection"
+  NEW="$P/ego50-lab31"
+  args=(--assets-from "$OLD" --interception-reward)
+  bash scripts/ego_lab31.sh smoke "${args[@]}"
+  bash scripts/ego_lab31.sh probe "${args[@]}"
+  bash scripts/ego_lab31.sh train "${args[@]}" --updates 1000 --out-dir "$NEW"
+)
+```
+
+- `smoke` 在 CPU 上检查资产、网络和 3.1 场景配置。核对 `start_update=0`、`headless_config_checked=true`、`clock_hz=[10,50,500]`，确认冻结底层与预期轮次一致。
+- `probe` 默认使用 128 个环境、ToF 批大小 128、每轮 16 次决策，强制只做两轮 GPU PPO。默认输出到独立的 `runs/planner/ego31-probe-*`。两轮中需有有效检测和预测，首轮需通过冻结检查，并写出 `latest.pt`。失败会返回非零状态，示例中的正式训练随即跳过。
+- `train` 使用新的输出目录，重新初始化高层，不加载短训权重。可用 `CUDA_VISIBLE_DEVICES` 选择物理卡。显存不足时可先减小 `--tof-batch`，再调整 `--num-envs`。若从未训练过高层，可省略 `--assets-from` 并分别指定底层、标定与预测器。单独构建感知用 `bash scripts/ego_lab31.sh prepare`。
+
+新环境保留 2 ms 物理步、每步外部关节控制、35 次 XPBD 迭代和回弹。启动时校验 T1 布局、接触力缓冲区与每个球场的 288×190 轴向深度图。Newton 使用 Warp 相机，回合部分复位时只更新指定球场。每次高层决策校验 50 个物理步，每轮 16 次决策应记录 `lab31.physics_ticks=800`。同一日志还记录采样耗时 `collect_ms`、每秒高层样本量 `planner_samples_per_s`、更新耗时 `ppo_ms` 和 PyTorch 分配峰值 `peak_torch_mib`。峰值未包含全部 Newton 和 Warp 显存。
+
+跨版本比较时两份快照都在 3.1 上重新跑[有球配对评估](#有球配对评估)，用 `bash scripts/ego_lab31.sh eval` 替换下文的 `python scripts/eval_ego_pair.py`。在相同射门和传感器扰动下比较扑救、前足触球、持球、摔倒和时差。短训的成功仅验证训练流程。
+
+## Isaac Lab 3.0 兼容入口
 
 在仓库根目录沿用[底层训练环境](../SERVER_REPRODUCTION.md)，需要 Isaac Lab 3.0.0、Isaac Sim 6.2.0.0、Newton、可用的 CUDA 卡和 T1-V2 资产。脚本先读 `SHOUMEN_ISAACSIM_PYTHON`，其次查找 `.runtime/isaaclab-3.0-kit/bin/python`，最后用当前环境的 Python。机器人路径沿用 `SHOUMEN_T1_URDF`。
 
@@ -115,7 +146,7 @@ bash scripts/train_ego_50hz.sh --assets-from "$OLD" --interception-reward \
 
 ## 有球配对评估
 
-使用同一 Kit Python，选择两份固定的 50 Hz 高层快照。每个种子 256 个环境，各跑 60 次决策。两组使用相同初始射门、相机和扰动记录，并通过空门对照筛选射正。结果见 `comparison.json`，分别看进球、触球、持球、摔倒及未决回合。低层无球命中率不能换算为扑救率。
+在同一套仿真环境中，选择两份固定的 50 Hz 高层快照。每个种子 256 个环境，各跑 60 次决策。两组使用相同初始射门、相机和扰动记录，并通过空门对照筛选射正。结果见 `comparison.json`，分别看进球、触球、持球、摔倒及未决回合。低层无球命中率不能换算为扑救率。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/eval_ego_pair.py \

@@ -9,7 +9,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from shoumen.kit_process import open_native_kit
+from shoumen.lab_runtime import open_ego_scene
 from shoumen.perception.head_camera import CameraMount, rotation_from_xyzw
 from shoumen.perception.relative_memory import level, front_toes
 from shoumen.perception.ego_fusion import (
@@ -133,12 +133,23 @@ if __name__ == "__main__":
     args.output.parent.mkdir(parents=True, exist_ok=True)
     sys.argv[:] = sys.argv[:1]
     torch.set_num_threads(1)
-    with open_native_kit("cuda:0", True, num_envs=args.num_envs, physics="newton"):
-        from shoumen.tasks.goalkeeper_direct.config.t1.planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
+
+    def make_cfg():
+        from shoumen.tasks.goalkeeper_direct.config.t1.planner_pitch import PlannerPitchEnvCfg
+
         cfg = PlannerPitchEnvCfg()
         cfg.scene.num_envs = args.num_envs
         cfg.seed = args.seed
-        env = PlannerPitchEnv(cfg)
+        return cfg
+
+    with open_ego_scene(make_cfg, args.num_envs) as (cfg, _):
+        from shoumen.sim.lab31_backend import KeeperPitchRuntime
+        from shoumen.tasks.goalkeeper_direct.config.t1.planner_pitch import PlannerPitchEnv
+
+        class CollectionPitch(KeeperPitchRuntime, PlannerPitchEnv):
+            pass
+
+        env = CollectionPitch(cfg)
         try:
             env.reset(seed=args.seed)
             collect(env, args)

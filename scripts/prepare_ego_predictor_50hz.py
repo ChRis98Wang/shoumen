@@ -103,6 +103,9 @@ def main(argv=None):
         from shoumen.timing import CONTROL_HZ, PHYSICS_HZ, PLANNER_HZ
         if (PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ, FORECAST_STEPS) != (10, 50, 500, (22, 23, 25)):
             p.error("Requires 10/50/500 Hz with the prepared Keeper forecast offsets")
+        from shoumen.lab_runtime import runtime_info
+
+        runtime_info()
         check_robot()
         work.mkdir(parents=True, exist_ok=False)
         mount.write_bytes(data)

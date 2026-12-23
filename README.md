@@ -8,7 +8,9 @@
 
 ## 已有 50 Hz 三技能，训练 Dot 高层
 
-使用 [Dot 自视角 Planner 训练与评估](docs/EGO_PLANNER.md)。入口 `bash scripts/train_ego_50hz.sh` 默认读取本机第 30,000 轮三技能归档，缺少预测器时先构建 50 Hz 配套的 CNN 和 GRU。进入 PPO 后只训练 10 Hz 高层，保留 50 Hz Keeper 和 500 Hz 物理设置。
+**Isaac Lab 3.1** 请按 [Dot 自视角 Planner 训练与评估](docs/EGO_PLANNER.md) 使用 `bash scripts/ego_lab31.sh`。在独立环境里依次执行 `smoke`、`probe` 和 `train`，可复用旧训练的冻结资产，从零重训高层。
+
+Isaac Lab 3.0 入口 `bash scripts/train_ego_50hz.sh` 默认读取本机第 30,000 轮三技能归档，缺少预测器时先构建 50 Hz 配套的 CNN 和 GRU。进入 PPO 后只训练 10 Hz 高层，保留 50 Hz Keeper 和 500 Hz 物理设置。
 
 ## 从 22,750 轮继续训练
 

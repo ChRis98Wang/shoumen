@@ -101,7 +101,7 @@ def open_native_kit(device, headless, *, num_envs=1, physics="physx", kit_args="
                          "if you have already accepted it.") from None
 
     options = dict(headless=headless, visualizer=[] if headless else ["kit"], device=device)
-    if version("isaaclab") == "3.0.0":
+    if version("isaaclab") in ("3.0.0", "28.0.0"):
         from isaaclab.app import launch_simulation
         from isaaclab.sim import SimulationCfg
         from shoumen.timing import PHYSICS_HZ

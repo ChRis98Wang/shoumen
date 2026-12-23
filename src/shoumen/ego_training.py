@@ -3,11 +3,11 @@
 from dataclasses import asdict
 from hashlib import sha256
 from io import BytesIO
-from importlib.metadata import version
 
 import torch
 
 from shoumen import planner_run as runner
+from shoumen.lab_runtime import configure_headless, is_lab31, open_ego_scene, runtime_info
 from shoumen.learning.planner import SKILLS, make_policy
 from shoumen.learning.policy import PpoConfig
 from shoumen.learning.shot_reward import catch_identity
@@ -137,6 +137,7 @@ def preflight(args):
         seed=args.seed,
         mode=args.mode,
         versions=runner._versions(),
+        simulator=runtime_info() if not args.smoke or is_lab31() else {"runtime": "cpu-preflight"},
     )
     if args.init_dot_actor:
         report["dot_actor"] = init_dot_actor(policy, args.init_dot_actor)
@@ -215,32 +216,37 @@ def preflight(args):
         from shoumen.ego_smoke import smoke
 
         report.update(smoke(args, policy))
+        if is_lab31():
+            from isaaclab.app.sim_launcher import validate_launch
+
+            cfg = configure_headless(_environment_cfg(args))
+            _, kit_sources = validate_launch(cfg, {"device": "cuda:0", "visualizer": []})
+            if kit_sources or cfg.sim.visualizer_cfgs:
+                raise RuntimeError(f"Unexpected Kit or visualizer dependency in headless Keeper: {kit_sources}")
+            report["headless_config_checked"] = True
     return report
 
 
+def _environment_cfg(args):
+    from isaaclab_tasks.utils import parse_env_cfg
+
+    # Importing shoumen.learning.planner already registers the local tasks.
+    # A source checkout on PYTHONPATH does not need an installed entry point.
+    cfg = parse_env_cfg(runner.planner_task("relative-depth"), device="cuda:0", num_envs=args.num_envs)
+    cfg.seed, cfg.vision_mode, cfg.planner_reward = args.seed, "relative-depth", "catch_v2"
+    cfg.randomize, cfg.allow_legacy_skills = True, False
+    cfg.require_depth_cnn = cfg.require_depth_32 = True
+    cfg.predictor_path = str(args.predictor)
+    cfg.low_level_dir, cfg.calibration = str(args.low_level_dir), str(args.calibration)
+    return cfg
+
+
 def launch(args, command):
-    from shoumen.kit_process import open_native_kit
+    import gymnasium as gym
 
-    if version("isaaclab") != "3.0.0" or version("isaacsim") != "6.2.0.0":
-        raise RuntimeError("Run with Isaac Lab 3.0.0 / Isaac Sim 6.2.0.0 Kit Python")
-    kit_args = (
-        "--/app/settings/persistent=0 --/exts/omni.kit.registry.nucleus/registries/0/enabled=false "
-        "--/app/extensions/registryEnabled=false"
-    )
-    with open_native_kit("cuda:0", True, num_envs=args.num_envs, physics="newton", kit_args=kit_args) as app:
-        import gymnasium as gym
-        from isaaclab.cli import load_external_tasks
-        from isaaclab_tasks.utils import parse_env_cfg
-
-        load_external_tasks()
+    with open_ego_scene(lambda: _environment_cfg(args), args.num_envs) as (cfg, app):
         task = runner.planner_task("relative-depth")
-        cfg = parse_env_cfg(task, device="cuda:0", num_envs=args.num_envs)
-        cfg.seed, cfg.vision_mode, cfg.planner_reward = args.seed, "relative-depth", "catch_v2"
-        cfg.randomize, cfg.allow_legacy_skills = True, False
-        cfg.require_depth_cnn = cfg.require_depth_32 = True
-        cfg.predictor_path = str(args.predictor)
-        cfg.low_level_dir, cfg.calibration = str(args.low_level_dir), str(args.calibration)
-        # The base environment imports its camera lazily. Limit the replacement to this Kit launch.
+        # Limit the training camera substitution to construction of this scene.
         original = ego_camera.EgoDepthCamera
         try:
             ego_camera.EgoDepthCamera = FmnCamera
@@ -254,6 +260,14 @@ def launch(args, command):
             from shoumen.sim.grip_v2 import PreparedGripEnv
             if not isinstance(env.core, PreparedGripEnv) or env.core.obs_dim != 438:
                 raise RuntimeError("The Planner requires the prepared 50 Hz Keeper skills")
+            if app is None:
+                app = env.sim
+                from shoumen.perception.ego_depth import EGO
+
+                if tuple(env._camera.depth.shape) != (env.num_envs, 1, EGO.height, EGO.width):
+                    raise RuntimeError("Expected one full-resolution axial ToF image per pitch")
+                if app.has_gui or app.is_rendering:
+                    raise RuntimeError("Expected a headless Newton simulation with only the native ToF sensor")
             env._camera.training_chunk = args.tof_batch
             if args.mode == "train":
                 runner.train(env, app, args, command)

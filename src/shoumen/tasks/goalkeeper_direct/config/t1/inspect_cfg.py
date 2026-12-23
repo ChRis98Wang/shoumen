@@ -9,8 +9,6 @@ from isaaclab.envs.common import ViewerCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import CuboidCfg, DomeLightCfg, PreviewSurfaceCfg, SimulationCfg, UrdfFileCfg
 from isaaclab.utils.configclass import configclass
-from isaaclab_physx.physics import PhysxCfg
-from isaaclab_physx.sim.schemas import PhysxCollisionPropertiesCfg
 
 from shoumen.assets.asset import DEFAULT_URDF
 from shoumen.assets.t1_body import (
@@ -22,6 +20,14 @@ from shoumen.assets.t1_body import (
     WHEEL_DAMPING_KD,
     WHEELS,
 )
+from shoumen.lab_runtime import is_lab31
+
+if is_lab31():
+    from isaaclab.sim import UsdPhysicsCollisionCfg as GroundCollisionCfg
+    from isaaclab_isaacsim.physics import PhysxCfg
+else:
+    from isaaclab_physx.physics import PhysxCfg
+    from isaaclab_physx.sim.schemas import PhysxCollisionPropertiesCfg as GroundCollisionCfg
 
 
 @configclass
@@ -51,7 +57,7 @@ class GoalkeeperInspectSceneCfg(InteractiveSceneCfg):
         prim_path="/World/Ground",
         spawn=CuboidCfg(
             size=(20.0, 20.0, 0.1),
-            collision_props=PhysxCollisionPropertiesCfg(),
+            collision_props=GroundCollisionCfg(),
             visual_material=PreviewSurfaceCfg(diffuse_color=(0.22, 0.24, 0.25)),
         ),
         init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, -0.05)),

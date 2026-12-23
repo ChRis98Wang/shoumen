@@ -46,6 +46,8 @@ def parse_args(argv):
         mode.add_argument("--smoke", action="store_true", help="CPU asset and network test, no Kit or output")
     train.add_argument("--prepare-if-missing", action="store_true",
                        help="Build the default 50 Hz predictor on the server before new PPO training")
+    train.add_argument("--lab31-probe", action="store_true",
+                       help="Require two real Lab 3.1 updates and verify non-empty perception metrics")
     train.add_argument("--out-dir", type=Path, default=Path("runs/planner/ego-50hz"))
     train.add_argument("--num-envs", type=int)
     train.add_argument("--rollout-steps", type=int)
@@ -80,6 +82,8 @@ def parse_args(argv):
     if not 1 <= args.tof_batch <= args.num_envs or not 0 <= args.seed < 2**31:
         parser.error("Expected 1 <= tof-batch <= num-envs and 0 <= seed < 2^31")
     if args.mode == "train":
+        if args.lab31_probe and (args.smoke or args.updates != 2):
+            parser.error("--lab31-probe requires --updates 2 without --smoke")
         if args.interception_reward and args.selection_reward is False:
             parser.error("--interception-reward requires the skill and direction reward")
         if min(args.rollout_steps, args.updates) < 1 or args.rollout_steps * args.num_envs < 4:
@@ -113,6 +117,12 @@ def main(argv=None):
         os.environ[key] = "1"
     from shoumen.ego_assets import DEFAULT_PREDICTOR, check_assets, check_robot, check_skills
     from shoumen.ego_training import launch, preflight
+    from shoumen.lab_runtime import runtime_info
+
+    if args.mode == "train" and args.lab31_probe:
+        os.environ["SHOUMEN_EGO_LAB"] = "3.1"
+    if not args.smoke or os.environ.get("SHOUMEN_EGO_LAB"):
+        runtime_info()  # before optional predictor collection or any output
 
     if not args.smoke and args.out_dir.exists():
         raise SystemExit(f"Choose a fresh --out-dir. Already exists: {args.out_dir}")
@@ -155,6 +165,11 @@ def main(argv=None):
     command = [sys.executable, str(Path(__file__).resolve()), *argv]
     sys.argv[:] = sys.argv[:1]
     launch(args, command)
+    if args.mode == "train" and args.lab31_probe:
+        from shoumen.lab_runtime import verify_probe
+
+        verify_probe(args.out_dir)
+        print(f"Lab 3.1 probe passed: {args.out_dir}", flush=True)
 
 
 if __name__ == "__main__":

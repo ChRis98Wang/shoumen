@@ -21,13 +21,18 @@ def build_pitch_configs(*, env_prim="/World/Env_.*", ball_position=(4.0, 3.0, 1.
     """
     import isaaclab.sim as sim_utils
     from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
-    from isaaclab.sim.spawners.materials.physics_materials_cfg import RigidBodyMaterialBaseCfg
+    from shoumen.lab_runtime import is_lab31
+
+    if is_lab31():
+        from isaaclab.sim.spawners.materials import UsdPhysicsRigidBodyMaterialCfg as MaterialCfg
+    else:
+        from isaaclab.sim.spawners.materials.physics_materials_cfg import RigidBodyMaterialBaseCfg as MaterialCfg
 
     if collision_props is None:
         collision_props = sim_utils.UsdPhysicsCollisionCfg()
     if rigid_props is None:
         rigid_props = sim_utils.UsdPhysicsRigidBodyCfg()
-    material = RigidBodyMaterialBaseCfg(
+    material = MaterialCfg(
         static_friction=BALL_FRICTION, dynamic_friction=BALL_FRICTION, restitution=BALL_RESTITUTION,
     )
     leg = sim_utils.CylinderCfg(

@@ -20,15 +20,27 @@ class EgoDepthCamera:
         self.generator = generator
         self.randomize = randomize
         n = model.world_count
-        self.sensor = newton.sensors.SensorTiledCamera(
-            model, load_textures=False,
-            default_render_config=newton.sensors.SensorTiledCamera.RenderConfig(max_distance=10.0),
-        )
         fx, fy, cx, cy = EGO.intrinsics
-        self.rays = self.sensor.utils.compute_camera_rays_pinhole_opencv(
-            EGO.width, EGO.height, fx, fy, cx + 0.5, cy + 0.5,
-        )
-        self.depth = self.sensor.utils.create_forward_depth_image_output(EGO.width, EGO.height)
+        intrinsics = (EGO.width, EGO.height, fx, fy, cx + 0.5, cy + 0.5)
+        # Both paths use OpenGL poses, centered rays and axial depth in metres.
+        # SensorCamera is unbound so each world gets its own randomized mount.
+        camera = getattr(newton.sensors, "SensorCamera", None)
+        self._world_indices = None
+        if camera is not None:
+            self.sensor = camera(model, backend="warp", load_textures=False,
+                                 default_render_config=camera.RenderConfig(max_distance=10.0))
+            self.rays = self.sensor.compute_camera_rays_pinhole_opencv(*intrinsics, device=model.device)
+            self._depth_output = self.sensor.allocate_image_depth_forward(n, EGO.width, EGO.height)
+            # Retain the singleton camera axis for the existing capture diagnostics.
+            self.depth = self._depth_output.reshape((n, 1, EGO.height, EGO.width))
+            self._world_indices = torch.empty(n, device=self.device, dtype=torch.int32)
+        else:
+            camera = newton.sensors.SensorTiledCamera
+            self.sensor = camera(model, load_textures=False,
+                                 default_render_config=camera.RenderConfig(max_distance=10.0))
+            self.rays = self.sensor.utils.compute_camera_rays_pinhole_opencv(*intrinsics)
+            self.depth = self.sensor.utils.create_forward_depth_image_output(EGO.width, EGO.height)
+            self._depth_output = self.depth
         self.detector = DepthBallDetector(self.device)
         self.record_depth = None  # optional offline training-data sink
         mount = CameraMount.from_json(calibration)
@@ -85,10 +97,20 @@ class EgoDepthCamera:
         base = rotation_from_xyzw(q)
         position = base_pose[:, :3] + (base @ self.translation[..., None]).squeeze(-1)
         orientation = _quat_product(q, _quat_product(self.q, self.flip))
-        gl = torch.cat((position, orientation), 1).unsqueeze(0).contiguous()
+        gl = torch.cat((position, orientation), 1).contiguous()
+        options = {}
+        if self._world_indices is None:
+            gl = gl.unsqueeze(0)  # SensorTiledCamera expects [cameras, worlds].
+        elif ids is not None and len(ids) < len(gl):
+            # Indexed reset captures must not rerender unrelated worlds.
+            # Keep world-indexed outputs so detector batches and RNG draws
+            # still follow the requested lane order, even for unsorted ids.
+            self._world_indices.fill_(int(self.sensor.WorldRenderFlag.DISABLE_PRESERVE))
+            self._world_indices[ids] = ids.to(torch.int32)
+            options["world_indices"] = wp.from_torch(self._world_indices)
         self.model.bvh_refit_shapes(state)
         self.sensor.update(state, wp.from_torch(gl, dtype=wp.transformf), self.rays,
-                           forward_depth_image=self.depth)
+                           forward_depth_image=self._depth_output, **options)
         return self._measure_chunks(wp.to_torch(self.depth)[:, 0], ids)
 
     def _measure_chunks(self, raw, ids):

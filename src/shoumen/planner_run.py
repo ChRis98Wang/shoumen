@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -200,7 +201,7 @@ def _git(*args, required=True) -> bytes:
 def _versions() -> dict:
     versions = {"python": sys.version.split()[0], "torch_cuda": torch.version.cuda}
     for package in ("shoumen", "isaaclab", "isaaclab-newton", "isaacsim", "newton", "torch", "warp-lang",
-                    "numpy", "gymnasium", "rsl-rl-lib"):
+                    "numpy", "gymnasium", "rsl-rl-lib", "usd-exchange", "isaacsim-asset-isolated"):
         try:
             versions[package] = version(package)
         except PackageNotFoundError:
@@ -302,8 +303,12 @@ def _train(env, app, args, command):
         "ppo": asdict(config), "actor_widths": [256, 128], "critic_widths": [256, 128], "activation": "ELU",
     }
     ego = getattr(args, "ego_profile", False)
+    lab31 = False
     if ego:
         from shoumen.ego_training import PROFILE, check_rollout, init_dot_actor, restore_camera, verify_replay
+        from shoumen.lab_runtime import is_lab31
+
+        lab31 = is_lab31() and hasattr(env, "sim")
         if identity.get("ego_profile") != PROFILE:
             raise ValueError("Dot training requires the matched ToF randomization profile")
         identity.update(tof_batch=args.tof_batch)
@@ -417,7 +422,18 @@ def _train(env, app, args, command):
                 steps = min(steps, (remaining + env.num_envs - 1) // env.num_envs)
             elif updates >= target_updates:
                 break
+            if lab31:
+                physics_before = env.sim.get_physics_step_count()
+                started = perf_counter()
             obs, rollout, diagnostics = collect_rollout(env, policy, obs, steps, generator)
+            if lab31:
+                from shoumen.sim.lab31_backend import rollout_clock
+
+                elapsed = perf_counter() - started
+                diagnostics["lab31"] = rollout_clock(
+                    steps, env.sim.get_physics_step_count() - physics_before, env.num_envs, elapsed
+                )
+                update_start = perf_counter()
             if ego:
                 check_rollout(rollout, diagnostics)
                 if verifier is not None:
@@ -425,6 +441,9 @@ def _train(env, app, args, command):
             if selection is not None:
                 selection.shape_rollout(rollout, diagnostics)
             stats = update_policy(policy, optimizer, rollout, config, generator)
+            if lab31:
+                diagnostics["lab31"]["ppo_ms"] = round((perf_counter() - update_start) * 1000, 2)
+                diagnostics["lab31"]["peak_torch_mib"] = round(torch.cuda.max_memory_allocated(env.device) / 2**20, 1)
             if verifier is not None:
                 diagnostics["first_update_verification"] = verifier.verify()
                 if any(p.grad is not None or not torch.equal(p, old)

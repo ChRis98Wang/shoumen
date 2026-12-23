@@ -13,6 +13,7 @@ from shoumen.perception.ego_fusion import exposure
 from shoumen.perception.head_camera import CameraMount
 from shoumen.perception.relative_memory import relative_measurement
 from shoumen.perception.relative_track import RelativeTrack, egocentric_observation
+from shoumen.sim.lab31_backend import KeeperPitchRuntime
 from shoumen.sim.low_level import ACTIVE_STEPS, PHYSICS_HZ
 
 from .planner_env import PlannerEnv, PlannerEnvCfg
@@ -27,7 +28,7 @@ class RelativePlannerEnvCfg(PlannerEnvCfg):
     planner_reward: str = CATCH_V2
 
 
-class RelativePlannerEnv(CaptureRewardMixin, PlannerEnv):
+class RelativePlannerEnv(CaptureRewardMixin, KeeperPitchRuntime, PlannerEnv):
     default_cfg_type = RelativePlannerEnvCfg
 
     def __init__(self, cfg=None, render_mode=None, **kwargs):
