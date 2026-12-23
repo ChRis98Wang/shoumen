@@ -7,10 +7,11 @@ case "${1:-}" in
     probe)   entry=(scripts/ego_planner.py train --num-envs 128 --tof-batch 128 --rollout-steps 16
                     --out-dir "runs/planner/ego31-probe-$(date +%Y%m%d-%H%M%S)-$$") ;;
     smoke)   entry=(scripts/ego_planner.py train --smoke) ;;
+    play)    entry=(scripts/ego_planner.py play --gui) ;;
     eval)    entry=(scripts/eval_ego_pair.py) ;;
     prepare) entry=(scripts/prepare_ego_predictor_50hz.py) ;;
-    -h|--help) echo "Usage: bash scripts/ego_lab31.sh {smoke|probe|train|eval|prepare} [options]"; exit 0 ;;
-    *) echo "Expected smoke, probe, train, eval or prepare." >&2; exit 2 ;;
+    -h|--help) echo "Usage: bash scripts/ego_lab31.sh {smoke|probe|train|play|eval|prepare} [options]"; exit 0 ;;
+    *) echo "Expected smoke, probe, train, play, eval or prepare." >&2; exit 2 ;;
 esac
 mode=$1
 shift

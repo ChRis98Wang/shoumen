@@ -144,6 +144,29 @@ bash scripts/train_ego_50hz.sh --assets-from "$OLD" --interception-reward \
 
 日志中 `timing.key_minus_estimate_ms` 为关键步减去预测到达时刻，负数表示早。配合 `timing.mean_abs_error_ms`、`scored / commits` 和 `late_exempt` 判断时机和覆盖率。`capture_reward_mean` 单列新增包夹奖励。`environment_metrics_mean` 中 `finished_bilateral_20ms`、`finished_bilateral_50ms` 和 `finished_bilateral_100ms` 统计有效结束回合的最大连续双足接触时长达标数，和 `finished_retaining_ball` 分开查看。
 
+## Isaac Lab 3.1 桌面回放
+
+在有 X11 或 XWayland 显示的本机桌面终端运行。先准备好上面的 3.1 环境、机器人网格和 Keeper 动作先验。已在使用 `scripts/ego_planner.py play` 时，加 `--gui` 即可开窗。下面的 3.1 快捷入口 `play` 默认开启窗口。
+
+```bash
+ROOT=/home/agiuser/hometrain/shoumen
+RUN="$ROOT/runs/planner/ego50-lab31"
+LOW="$ROOT/runs/50-recovery-realign/milestones/update_0030000"
+# 如果已在另一个位置安装了匹配的 3.1 环境，设置 SHOUMEN_LAB31_PYTHON 指向其 Python。
+bash scripts/ego_lab31.sh play --gui-env 0 --gui-speed 0.5 \
+  --checkpoint "$RUN/latest.pt" --predictor "$RUN/predictor.pt" \
+  --calibration "$RUN/calibration.json" --low-level-dir "$LOW" \
+  --seed 202612220 --out-dir "$RUN/play-$(date +%Y%m%d-%H%M%S)"
+```
+
+将 `RUN`、`LOW` 和标定文件换成实际路径。如果原始训练目录里没有顶层 `calibration.json`，使用与预测器匹配的 `launches/<本次启动目录>/calibration.json`。直接调用 Python 默认无窗口。快捷入口加 `--no-gui` 也可无窗口运行，此时去掉 `--gui-env` 和 `--gui-speed`。
+
+- `--gui-env` 选择初始球场，范围 0 至 255。窗口中的 **Prev** / **Next** 切换球场，**Zoom keeper** / **Full pitch** 切换近景和全景，**Center** 重新对准球门。
+- 空格暂停或继续显示，暂停后按句点键 `.` 前进一个 20 ms 控制帧。**Frame** 拖动到指定帧，**Replay** 回到发球，**Speed** 调整 0.1 至 1 倍速，实际帧率受机器性能限制。
+- **Front touch** 的 L 和 R 分别表示该回合左、右前足是否曾经触球，来自 500 Hz 首触记录。两边都亮不能证明同时抱球。只显示首球，进球、跌倒或无效时截断。无效帧显示上一有效姿态并标注无效。
+- 回放用独立的 Newton ViewerGL 窗口显示真实连杆和球的位姿。界面读取的世界状态仅用于显示。Planner 和 ToF 沿用原输入，保持原来的 256 路射门和随机化。轨迹采集期间即可观看，配对的空门流程不会替换窗口中的守门画面。
+- 暂停与慢放只影响显示。轨迹写完后可以循环查看，按 Esc 或关闭窗口退出。提前关闭窗口时仍会完成原定的轨迹保存，请等命令返回。完整连杆帧仅在窗口打开时缓存于内存，磁盘归档沿用原格式。
+
 ## 有球配对评估
 
 在同一套仿真环境中，选择两份固定的 50 Hz 高层快照。每个种子 256 个环境，各跑 60 次决策。两组使用相同初始射门、相机和扰动记录，并通过空门对照筛选射正。结果见 `comparison.json`，分别看进球、触球、持球、摔倒及未决回合。低层无球命中率不能换算为扑救率。

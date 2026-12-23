@@ -70,9 +70,20 @@ def parse_args(argv):
     play.add_argument("--seed", type=int, required=True, choices=(202612220, 202612221))
     play.add_argument("--checkpoint", type=Path, required=True)
     play.add_argument("--reference", type=Path)
+    play.add_argument("--gui", action=argparse.BooleanOptionalAction, default=False,
+                      help="Show the 50 Hz first-shot replay in a Newton desktop window (Lab 3.1)")
+    play.add_argument("--gui-env", type=int, default=0, help="Initial pitch in the GUI, 0 to 255")
+    play.add_argument("--gui-speed", type=float, default=1.0, help="Initial playback rate, 0.1 to 1.0")
     play.add_argument("--tof-profile", choices=("light", "full"), default="light")
     play.set_defaults(assets_from=None, init_dot_actor=None, num_envs=256, tof_batch=256, steps=60, warm_start=None, resume=None)
     args = parser.parse_args(argv)
+    if args.mode == "play":
+        if not 0 <= args.gui_env < args.num_envs:
+            parser.error("--gui-env must be in 0..255")
+        if not 0.1 <= args.gui_speed <= 1.0:
+            parser.error("--gui-speed must be in 0.1..1.0")
+        if not args.gui and (args.gui_env != 0 or args.gui_speed != 1.0):
+            parser.error("Use --gui with --gui-env or --gui-speed")
     try:
         _set_defaults(args)
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
@@ -124,6 +135,10 @@ def main(argv=None):
     if not args.smoke or os.environ.get("SHOUMEN_EGO_LAB"):
         runtime_info()  # before optional predictor collection or any output
 
+    if args.mode == "play" and args.gui and not args.smoke:
+        from shoumen.ego_gui import check_desktop
+
+        check_desktop()
     if not args.smoke and args.out_dir.exists():
         raise SystemExit(f"Choose a fresh --out-dir. Already exists: {args.out_dir}")
     if (args.mode == "train" and args.prepare_if_missing and not args.predictor.exists()

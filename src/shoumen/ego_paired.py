@@ -139,6 +139,7 @@ def play(env, app, args):
     fire = torch.full((n,), -1, device=device, dtype=torch.long)
     curves = torch.zeros(n, 5, 3, device=device)
     gaps = torch.zeros(n, device=device)
+    viewer = None
     try:
         for arm in ("A",) if reference is not None else ("A", "empty"):
             _stamp(out, "reset", arm=arm)
@@ -173,6 +174,12 @@ def play(env, app, args):
                 require(torch.equal(env.ball_velocity, draws.velocity), "Ball launch velocity mismatch")
                 require(torch.equal(env.ball_angular_velocity, draws.angular_velocity), "Ball launch spin mismatch")
 
+            if arm == "A" and getattr(args, "gui", False):
+                from shoumen.ego_gui import KeeperWindow
+
+                viewer = KeeperWindow(model, env.scene.env_origins.cpu().tolist(), args.gui_env, args.gui_speed)
+                viewer.record(body.manager.get_state_0())
+
             history, controls, decisions = [], [], []
             live = torch.ones(n, dtype=torch.bool, device=device)
 
@@ -197,6 +204,13 @@ def play(env, app, args):
                     visible=env._visible_history[:, -1].clone(), capture=env._track.stamp[:, -1].clone(),
                     ready=env._track.ready[:, -1].clone(), seen=env._track.visible[:, -1].clone(),
                 ))
+                if viewer is not None and viewer.running:
+                    # Record before the 10 Hz step can reset a terminal world.
+                    # During empty-net collection only replay the recorded keeper.
+                    if arm == "A":
+                        viewer.record(body.manager.get_state_0(), controls[-1])
+                    else:
+                        viewer.pump()
                 return result
 
             def capture_submit(action):
@@ -241,6 +255,8 @@ def play(env, app, args):
                 if arm == "empty" and not live.any():
                     break
 
+            if arm == "A" and viewer is not None:
+                viewer.complete = True
             _archive(out, f"{arm}_controls", _pack(controls))
             _archive(out, f"{arm}_decisions", _pack(decisions))
             _archive(out, f"{arm}_physics", dict(zip(("ball", "toes", "contacts"), map(torch.stack, zip(*history)))))
@@ -254,8 +270,12 @@ def play(env, app, args):
                 _archive(out, "original_packet", dict(packet=packets, fire=fire, points=curves, gap=gaps))
             _stamp(out, "finished", arm=arm, steps=j + 1, physics_ms=len(history) * TICK_MS, commits=fire.tolist())
             env._record_pitch_tick, env._run_control, env._submit = record_pitch_tick, run_control, submit
+        _archive(out, "rng", dict(states=torch.stack([torch.stack(list(states)) for states in streams])))
+        if viewer is not None and viewer.running:
+            print(f"Trajectories saved to {out}. Close the Newton window to finish.", flush=True)
+            viewer.review()
     finally:
         env.episode_seconds = episode_seconds
         env._record_pitch_tick, env._run_control, env._submit = record_pitch_tick, run_control, submit
-
-    _archive(out, "rng", dict(states=torch.stack([torch.stack(list(states)) for states in streams])))
+        if viewer is not None:
+            viewer.close()
