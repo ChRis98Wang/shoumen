@@ -129,3 +129,95 @@ def test_scalar_newton_uses_same_slip_kernel_and_clears_streak_after_reset():
     physics.step(target, 10)
     assert physics.drive_window.diagnostics()["grip_front_slip_mps"].item() == 0
     assert physics.drive_window.diagnostics()["grip_torque_streak_ms"].item() == 20
+
+
+def test_landing_monitor_resolves_a_single_tick_and_keeps_lanes_separate():
+    from unittest.mock import Mock
+
+    from shoumen.sim.landing_contact import LandingMonitor
+
+    # The first two points are on one foot. Do not add another foot, a contact
+    # between two robot shapes, the trunk on the floor, or tangential force.
+    body, c, _, _ = _scene(
+        [(0, 1), (1, 0), (0, 2), (3, 1), (0, 4), (5, 0), (-1, 0), (0, 3)],
+        [(80, 10, -13), (0, 0, 12), (0, 0, 19), (0, 0, 500),
+         (0, 0, 600), (0, 0, -42), (0, 0, 900), (0, 0, 2)], {},
+    )
+    data = SimpleNamespace(root_com_vel_w=SimpleNamespace(torch=torch.zeros(2, 6)),
+                           body_mass=SimpleNamespace(torch=torch.tensor([[4., 2.], [3., 4.]])))
+    body.robot = SimpleNamespace(data=data)
+    delegate = Mock()
+    monitor = LandingMonitor(2, "cpu", delegate)
+    data.root_com_vel_w.torch[0, 2] = -1.8
+    monitor.begin_control(None, 10, body)
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        monitor.check_complete()
+    for i in range(10):
+        monitor.command(None, None, None)
+        c.rigid_contact_count.numpy()[0] = c.rigid_contact_max if i == 3 else 0
+        data.root_com_vel_w.torch[:, 2] = torch.tensor([0., -0.7 if i == 6 else 0.])
+        monitor.sample(body, None)
+    monitor.check_complete()
+    torch.testing.assert_close(monitor.peak_force_n, torch.tensor([25., 42.]))
+    torch.testing.assert_close(monitor.down_speed_mps, torch.tensor([1.8, 0.7]))
+    torch.testing.assert_close(monitor.braking_dv_mps, torch.tensor([1.8, 0.7]))
+    torch.testing.assert_close(monitor.weight_n, 9.81 * torch.tensor([6., 7.]))
+    assert delegate.begin_control.call_count == 1
+    assert delegate.command.call_count == delegate.sample.call_count == 10
+    monitor.begin_control(None, 10, body)
+    for _ in range(10):
+        monitor.sample(body, None)
+    monitor.check_complete()
+    assert not monitor.peak_force_n.any()
+    assert not monitor.down_speed_mps.any()
+    assert not monitor.braking_dv_mps.any()
+
+
+def test_newton_drop_orders_abrupt_stops_by_height():
+    """XPBD reports the positional load, which alone can miss the velocity correction."""
+    import newton
+
+    from shoumen.learning.motion import DIVE
+    from shoumen.learning.soft_landing import landing_terms
+    from shoumen.sim.landing_contact import LandingMonitor
+
+    builder = newton.ModelBuilder()
+    ground = builder.add_ground_plane()
+    heights = (0., .02, .15, .40)
+    for lane, height in enumerate(heights):
+        pose = wp.transform(wp.vec3(2.0 * lane, 0., .08 + height), wp.quat_identity())
+        builder.add_shape_sphere(body=builder.add_body(xform=pose), radius=.08)
+    n = len(heights)
+    model = builder.finalize(device="cpu")
+    model.request_contact_attributes("force")
+    solver = newton.solvers.SolverXPBD(model, iterations=35, enable_restitution=True)
+    state, nxt, control = model.state(), model.state(), model.control()
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    data = SimpleNamespace(root_com_vel_w=SimpleNamespace(torch=wp.to_torch(state.body_qd)),
+                           body_mass=SimpleNamespace(torch=wp.to_torch(model.body_mass).reshape(n, 1)))
+    body = SimpleNamespace(
+        manager=SimpleNamespace(get_contacts=lambda: contacts), model=model, robot=SimpleNamespace(data=data),
+        _ground=_wp(np.arange(model.shape_count) == ground, wp.bool),
+        _body_lane=_wp(list(range(n)), wp.int32), _support_bit=_wp([1] * n, wp.int32),
+    )
+    monitor = LandingMonitor(n, "cpu")
+    skill = torch.full((n,), DIVE)
+    peak, cost = torch.zeros(n), torch.zeros(n)
+    for age in range(16, 39):
+        monitor.begin_control(None, 10, body)
+        for _ in range(10):
+            state.clear_forces()
+            pipeline.collide(state, contacts)
+            solver.step(state, nxt, control, contacts, .002)
+            state, nxt = nxt, state
+            solver.update_contacts(contacts, state)
+            data.root_com_vel_w.torch = wp.to_torch(state.body_qd)
+            monitor.sample(body, None)
+        monitor.check_complete()
+        terms, peak = landing_terms(skill, age, monitor.peak_force_n / monitor.weight_n,
+                                    monitor.down_speed_mps, monitor.braking_dv_mps, peak, skill == DIVE, skill != DIVE)
+        cost -= sum(terms.values())
+    torch.testing.assert_close(monitor.peak_force_n[0], monitor.weight_n[0], rtol=.05, atol=0.)
+    assert cost[0] < .01 and (cost.diff() > 0).all()

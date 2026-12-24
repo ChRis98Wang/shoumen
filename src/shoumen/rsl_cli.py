@@ -42,6 +42,8 @@ def main(argv=None, *, native_kit=False):
                         help="Use the 50 Hz Keeper prior from the very first rollout.")
     parser.add_argument("--reward-profile", choices=(FIFTY_HZ,), default=FIFTY_HZ,
                         help="Train a single 50 Hz policy per skill with 500 Hz physics.")
+    parser.add_argument("--soft-landing", action="store_true", default=None,
+                        help="Reduce abrupt braking, foot load and descent after Dive/Jump interception. Use a new output.")
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--resume-from", type=Path, help="Resume a matching frozen 50 Hz PPO milestone")
     sources.add_argument("--from-scratch", action="store_true", help="Require an empty output directory")

@@ -75,6 +75,8 @@ def validate_milestone(checkpoint_dir, asset):
         metadata = infos if infos.get("trainer") == "rsl_rl" else saved
         verify_imitation_identity(metadata, identity, checkpoint)
         verify_reward_identity(metadata, reward, checkpoint)
+        if metadata.get("soft_landing") != manifest.get("soft_landing"):
+            raise ValueError(f"Soft-landing metadata disagrees with {checkpoint.name}")
         fields = {"updates", "sample_steps", "seed"} | ({"rsl_updates", "rsl_sample_steps"} & entry.keys())
         if (entry["checkpoint"] != checkpoint.name
                 or (metadata.get("skill_id"), metadata.get("obs_dim")) != (skill, obs_dim)

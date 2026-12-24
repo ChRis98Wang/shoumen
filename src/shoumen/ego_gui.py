@@ -46,6 +46,7 @@ class KeeperWindow:
         self.wp = wp
         self.origins = origins
         self.lane = self.requested = lane
+        self.auto_next = True
         self.speed = speed
         self.wide = True
         self.reframe = True
@@ -109,6 +110,7 @@ class KeeperWindow:
         ui.same_line()
         if ui.button("Replay"):
             self.seek = 0
+        _, self.auto_next = ui.checkbox("Auto next", self.auto_next)
         last = self.last[self.lane]
         end = int(last) if last >= 0 else len(self.poses) - 1
         if end > 0:
@@ -139,6 +141,18 @@ class KeeperWindow:
         if now < self.due or not self.running:
             return
         win = self.window
+        advance = win.should_step()
+        # A manual replay, seek or pitch choice takes priority even on the last
+        # frame. The growing tip of an unfinished recording is not an endpoint.
+        if advance and self.seek is None and self.requested == self.lane:
+            last = self.last[self.lane]
+            if self.frame == last or (self.complete and self.frame == len(self.poses) - 1):
+                if self.auto_next:
+                    self.requested = (self.lane + 1) % len(self.origins)
+                self.seek = 0
+            elif self.frame + 1 < len(self.poses):
+                self.frame += 1
+
         if self.requested != self.lane:
             self.lane = self.requested
             win.set_visible_worlds([self.lane], reflow=False)
@@ -146,16 +160,9 @@ class KeeperWindow:
             self.seek = 0
         if self.reframe:
             self._camera()
-        advance = win.should_step()
         if self.seek is not None:
             self.frame = self.seek
             self.seek = None
-        elif advance:
-            last = self.last[self.lane]
-            if self.frame == last or (self.complete and self.frame == len(self.poses) - 1):
-                self.frame = 0
-            elif self.frame + 1 < len(self.poses):
-                self.frame += 1
 
         # Do not submit a nonfinite transform from an invalid terminal tick to GL.
         source = self.frame - 1 if self.status[self.frame][self.lane, 5] else self.frame

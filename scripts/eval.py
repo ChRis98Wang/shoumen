@@ -39,6 +39,8 @@ def arguments():
                         help="Use the original branch 50 target curves to compare the same physical commands")
     parser.add_argument("--out-dir", type=Path, help="Use a new directory outside the training run")
     parser.add_argument("--save-traces", action="store_true", help="Keep per-control motion and recovery feedback (.npz)")
+    parser.add_argument("--landing-report", action="store_true",
+                        help=f"Save {PHYSICS_HZ} Hz braking, foot load and descent peaks in landing.json")
     parser.add_argument("--diagnostic-trials-per-side", type=int, default=0, metavar="N",
                         help=f"Keep {PHYSICS_HZ} Hz Newton joint, inertial and contact diagnostics "
                         "for the first N trials per skill and side")
@@ -97,6 +99,7 @@ def main():
         raise ValueError("This is a native Newton CUDA evaluation. A working GPU is required.")
     if args.resume:
         record = json.loads((args.out_dir / "config.json").read_text())
+        args.landing_report = args.landing_report or record.get("landing_report", False)
         if not args.baseline_curves:
             args.baseline_curves = record.get("baseline_curves", False)
         if args.tracker_dr is None and not args.nominal:
@@ -142,6 +145,10 @@ def main():
     )
     if args.diagnostic_trials_per_side:
         protocol["diagnostic_trials_per_side"] = args.diagnostic_trials_per_side
+    if args.landing_report:
+        protocol["landing_report"] = True
+    if "soft_landing" in manifest:
+        protocol["soft_landing"] = manifest["soft_landing"]
     if args.tracker_dr:
         protocol["tracker_dr"] = args.tracker_dr
     output.configure(protocol, shlex.join([sys.executable, *sys.argv]), now.isoformat())
@@ -180,21 +187,30 @@ def main():
                     from shoumen.eval_diagnostics import NewtonDiagnostics
 
                     diagnostics = NewtonDiagnostics(env, diagnostic_count)
-                env.physics_diagnostics = diagnostics
+                landing_monitor = None
+                if args.landing_report:
+                    from shoumen.sim.landing_contact import LandingMonitor
+
+                    landing_monitor = LandingMonitor(env.num_envs, env.device, delegate=diagnostics)
+                env.physics_diagnostics = landing_monitor if args.landing_report else diagnostics
                 try:
                     cfg, trace = collect(env, actors, spec, progress=progress, no_pulse=args.no_pulse,
-                                         on_reset=record_reset)
+                                         on_reset=record_reset, landing_monitor=landing_monitor)
                 finally:
                     env.physics_diagnostics = None
                 validate_trace(cfg, trace)
                 scoring = score_batch(cfg, trace, spec)
+                if args.landing_report:
+                    from shoumen.eval_landing import add_landing_metrics
+
+                    add_landing_metrics(scoring, trace)
                 metadata = dict(spec=spec, inputs_sha256=inputs_hash(cfg), seconds=time.monotonic()-started)
                 diagnostic_trace = diagnostics.finish(cfg, trace) if diagnostics is not None else None
                 output.save_batch(metadata, scoring, cfg, trace if args.save_traces else None,
                                   diagnostics=diagnostic_trace)
                 rows.extend(scoring)
                 batches.append(metadata)
-                del cfg, trace, diagnostic_trace, diagnostics
+                del cfg, trace, diagnostic_trace, diagnostics, landing_monitor
                 counts = {k: sum(r[k] for r in rows) for k in ("key_hit", "pair_hit", "episode_pass")}
                 publish(out / "progress.json", dict(completed=len(rows), planned=6*args.trials_per_side,
                                                      completed_batches=len(batches), **counts))
@@ -203,6 +219,11 @@ def main():
                 raise RuntimeError("Evaluation coverage mismatch")
             if milestone_hashes(directory) != hashes or asset_identity(args.urdf) != asset:
                 raise RuntimeError("Pinned checkpoint or T1 asset changed during evaluation")
+            if args.landing_report:
+                from shoumen.eval_landing import landing_report
+
+                publish(out / "landing.json", landing_report(rows, protocol))
+                print(f"Landing diagnostics saved at {out / 'landing.json'}", flush=True)
             output.finish(rows, batches, summarize_all(rows))
 
 

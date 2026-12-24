@@ -124,7 +124,7 @@ def trim_after_done(trace):
 
 
 @torch.no_grad()
-def collect(env, actors, spec, *, progress=None, no_pulse=False, on_reset=None):
+def collect(env, actors, spec, *, progress=None, no_pulse=False, on_reset=None, landing_monitor=None):
     """Accumulate observations on the simulator device, then transfer the trace once."""
     if (not math.isclose(env.physics_dt, 1 / PHYSICS_HZ, rel_tol=1e-6)
             or env.cfg.decimation != PHYSICS_STEPS_PER_CONTROL or env.cfg.reward_profile != FIFTY_HZ):
@@ -164,6 +164,13 @@ def collect(env, actors, spec, *, progress=None, no_pulse=False, on_reset=None):
         # Minimal kinematic test adapters have no instrumented PD ticks.
         if hasattr(env.body, "drive_window"):
             fields.update({name: info[name] for name in DRIVE_FIELDS if name in info})
+        if landing_monitor is not None:
+            landing_monitor.check_complete()
+            # Capture before the next control overwrites the per-tick maxima.
+            # The core may have reset already, so use the completed window's age.
+            fields.update(grip_age=info["grip_age"], landing_peak_force_n=landing_monitor.peak_force_n,
+                          landing_peak_braking_dv_mps=landing_monitor.braking_dv_mps,
+                          landing_peak_down_speed_mps=landing_monitor.down_speed_mps)
         fields.update(terms)
         fields.update(terminated=terminated, truncated=truncated, reward=reward)
         if step and log.keys() != fields.keys():

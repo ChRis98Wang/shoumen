@@ -83,12 +83,13 @@ def test_explicit_keeper_transfer_and_restart(original, tmp_path, monkeypatch, p
     env = SimpleNamespace(reset=lambda: obs, skill_slices=slices)
     factory = Mock(side_effect=RuntimeError("stop before simulation"))
 
-    def start(directory, source=None, selected=SKILL_IDS):
+    def start(directory, source=None, selected=SKILL_IDS, *, soft_landing=None):
         return rsl_runner._train_locked(
             selected, directory, None, resume_from=source, total_updates=22750, steps_per_skill=None,
             num_envs=6, horizon=40, device=device, seed=None, skill_seeds=None, nominal=None, urdf=urdf,
             milestone_base=None, milestone_every=None, env_factory=factory, view_skill=None, physics="newton",
             imitation_mode=None, agent_cfg=None, tracker_dr=request("deploy-wide"),
+            soft_landing=soft_landing,
         )
 
     configs = rsl_runner._lane_configs(SKILL_IDS, [None]*3, None, device, 40, None, None, 250,
@@ -178,6 +179,24 @@ def test_explicit_keeper_transfer_and_restart(original, tmp_path, monkeypatch, p
     assert start(output) == result
     snapshot = output / "milestones/update_0022750"
     assert len(load_skill_actors(snapshot)[1]) == 3
+    # This is now a current-generation Keeper snapshot. Import its actual PPO
+    # state under a separate, opt-in training objective, then restart locally.
+    soft = tmp_path / "soft"
+    soft.mkdir()
+    run = start(soft, snapshot, soft_landing=True)
+    assert start(soft) == run
+    soft_snapshot = soft / "milestones/update_0022750"
+    assert json.loads((soft_snapshot / "manifest.json").read_text())["soft_landing"] == run["soft_landing"]
+    assert len(load_skill_actors(soft_snapshot)[1]) == 3
+    for lane in lanes:
+        name = lane.name + ".pt"
+        parent = torch.load(snapshot / name, weights_only=True)
+        child = torch.load(soft_snapshot / name, weights_only=True)
+        assert child["infos"]["soft_landing"] == run["soft_landing"]
+        assert child["infos"]["origin"]["kind"] == "soft_landing"
+        assert child["infos"]["last_metric"] is None
+        for key in ("actor_state_dict", "critic_state_dict", "optimizer_state_dict"):
+            torch.testing.assert_close(child[key], parent[key], atol=0, rtol=0)
     payload = torch.load(snapshot / "sidestep.pt", weights_only=True)
     for key, value, error in [("control_hz", 30, "500 Hz"), ("reward_profile_sha256", "d" * 64, "Reward profile")]:
         invalid = dict(payload, infos=payload["infos"] | {key: value})

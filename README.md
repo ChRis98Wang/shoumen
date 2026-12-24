@@ -12,6 +12,38 @@
 
 Isaac Lab 3.0 入口 `bash scripts/train_ego_50hz.sh` 默认读取本机第 30,000 轮三技能归档，缺少预测器时先构建 50 Hz 配套的 CNN 和 GRU。进入 PPO 后只训练 10 Hz 高层，保留 50 Hz Keeper 和 500 Hz 物理设置。
 
+[Lab 3.1 桌面回放](docs/EGO_PLANNER.md#isaac-lab-31-桌面回放)默认开启 **Auto next**，连续循环当前种子的 256 条球路。关闭勾选后单球循环。
+
+## 用第 30,000 轮快照试训轻落地
+
+在原底层 Isaac Lab 3.0 环境里运行。先设好 `SHOUMEN_ISAACSIM_PYTHON`、URDF 和 Keeper 先验。以下示例用完整的三技能 PPO 快照，在新目录中先跑两轮检查导入、物理采样和训练日志。确认正常后沿用该目录续到第 30,250 轮。轮数均为累计值。
+
+```bash
+bash scripts/train_50hz.sh --check
+LOW=runs/50-recovery-realign/milestones/update_0030000
+OUT=runs/50-recovery-soft
+args=(--resume-from "$LOW" --output "$OUT" --dr-preset deploy-wide --soft-landing \
+      --num-envs 4096 --horizon 40)
+bash scripts/train_50hz.sh "${args[@]}" --total-updates 30002
+# 检查首两轮后继续
+bash scripts/train_50hz.sh "${args[@]}" --total-updates 30250
+```
+
+- `--soft-landing` 对侧扑第 16 步至第 50 步、跳跃第 13 步至第 50 步生效，覆盖动作结束后 0.5 秒。保留原拦截、双足、恢复和失败项。侧移沿用原奖励，默认训练命令仍更新三份策略。未开启时新训练沿用旧目标，已有轻落地目录会继承配置。训练参数和源码指纹写入 `soft_landing`，切换目标需要另选输出目录。
+- 每 2 ms 计算机身基座质心向下速率的减小量，包括腾空阶段。只惩罚本回合窗口内新出现的最大急刹，超过 0.03 m/s 开始计，累计最多 0.85。每个 20 ms 窗另对下落峰速超过 0.45 m/s、单足法向力超过整机重力的部分施加有上限的惩罚。力按同一只脚的所有地面接触点求和，再取四脚和十个物理步中的最大值。XPBD 的力峰值可能低估急停，需结合速度变化看。这些尺度用于训练，不能作为硬件限值。
+- 500 Hz 物理、50 Hz 控制、动作先验和观测保持原样。新增信号仅供训练打分和评估。原 Planner 检查底层权重哈希，回放旧 Planner 继续用原来的三份权重。验证新底层后，使用新三技能目录重新配套训练高层。
+
+用相同的随机域和种子比较新旧快照，每份快照测 384 个无球首回合。
+
+```bash
+for ckpt in "$LOW" "$OUT/milestones/update_0030250"; do
+  "$SHOUMEN_ISAACSIM_PYTHON" scripts/eval.py --checkpoint-dir "$ckpt" \
+    --num-envs 48 --trials-per-side 64 --seed 482901 --dr-preset deploy-wide --landing-report || break
+done
+```
+
+查看各自评估目录的 `landing.json`。分技能、左右方向比较 `landing_peak_braking_dv_mps`、`landing_peak_down_speed_mps` 和 `landing_peak_force_n` 的 P50 与 P95。分位数只用完整窗口，另列不完整和完全未承重的数量。结合原报告确认拦截点、双足姿态、末秒站稳、偏航、滑移与失败数没有退步。需要逐步诊断时另加 `--diagnostic-trials-per-side 64`。
+
 ## 从 22,750 轮继续训练
 
 这次调整了拦截后的回正、前足接触点滑移、连续触限和关键步足距奖励。恢复第 50 步可用调节幅度从 55% 提到 68.32%，末尾仍为 10%。新代码默认写入 `runs/50-recovery-realign`。原始权重和训练记录保留在原目录。

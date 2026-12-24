@@ -86,7 +86,8 @@ def test_resume_verifies_unchanged_reference_and_clock(study):
     factory.assert_not_called()
 
 
-def test_three_actor_generation_and_frozen_resume(study):
+@pytest.mark.parametrize("soft", [False, True])
+def test_three_actor_generation_and_frozen_resume(study, soft):
     output, _, factory, start = study
     run = start()
     identity = {**saved_imitation_identity(run), **saved_reward_identity(run)}
@@ -115,9 +116,28 @@ def test_three_actor_generation_and_frozen_resume(study):
     output.rename(elsewhere)
     output.mkdir()
     frozen = elsewhere / frozen.relative_to(output)
-    resumed = start(resume_from=frozen, agent_cfg=None)
+    if soft:
+        with pytest.raises(ValueError, match="optimizer"):
+            start(resume_from=frozen, agent_cfg=None, soft_landing=True)
+        for lane in lanes:
+            path = frozen / (lane.name + ".pt")
+            payload = torch.load(path, weights_only=True)
+            payload["infos"].update(torch_rng_state=torch.get_rng_state(), cuda_rng_state=torch.get_rng_state())
+            payload["optimizer_state_dict"] = {"state": {1: {}}}
+            torch.save(payload, path)
+    resumed = start(resume_from=frozen, agent_cfg=None, soft_landing=soft)
     assert resumed["resume_from"] == str(frozen)
     assert saved_reward_identity(resumed) == identity_from_disk(frozen)
+    assert ("soft_landing" in resumed) == soft
+    assert start(agent_cfg=None) == resumed
+
+
+def test_soft_landing_generation_cannot_replace_an_existing_objective(study):
+    output, _, _, start = study
+    assert "soft_landing" not in start()
+    with pytest.raises(ValueError, match="separate --output"):
+        start(soft_landing=True)
+    assert "soft_landing" not in json.loads((output / "run.json").read_text())
 
 
 def identity_from_disk(directory):

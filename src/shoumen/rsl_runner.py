@@ -285,7 +285,7 @@ def _safe_policy_observations(observations):
 
 
 class _SharedRollout:
-    def __init__(self, env, lanes, observations, horizon, *, reward_profile=PAPER_V1):
+    def __init__(self, env, lanes, observations, horizon, *, reward_profile=PAPER_V1, soft_landing=False):
         self.observations = observations
         self.step = getattr(env, "step_with_terminations", env.step)
         self.actions = observations.new_zeros((len(observations), ACTION_DIM))
@@ -297,6 +297,15 @@ class _SharedRollout:
         }
         self.return_observations = {}
         self.rewarder = None
+        self.landing = None
+        if soft_landing:
+            from shoumen.learning.soft_landing import landing_terms
+            from shoumen.sim.landing_contact import LandingMonitor
+
+            self.landing = LandingMonitor(len(observations), observations.device, env.physics_diagnostics)
+            env.physics_diagnostics = self.landing
+            self.landing_terms = landing_terms
+            self.landing_peak = observations.new_zeros(len(observations))
         self.grip = reward_profile in GRIP_PROFILES
         if reward_profile in (BEZIER_V2, *GRIP_PROFILES):
             from shoumen.learning.bezier_reward import BezierReward
@@ -338,6 +347,13 @@ class _SharedRollout:
             if self.grip:
                 fields.update({key: values for key, values in info.items() if key.startswith(("pair_gap_", "grip_"))})
             feedback_invalid = ~reward.isfinite() | (~observations.isfinite().all(dim=-1) & ~done)
+            if self.landing is not None:
+                self.landing.check_complete()
+                weight = self.landing.weight_n
+                feedback_invalid |= ~weight.isfinite() | (weight <= 0)
+                fields["grip_foot_load_bw"] = self.landing.peak_force_n / weight.clamp_min(1.e-6)
+                fields["grip_descent_mps"] = self.landing.down_speed_mps
+                fields["grip_braking_dv_mps"] = self.landing.braking_dv_mps
             if step + 1 == len(self.events):
                 # A finite simulator input can still overflow a critic. Sanitize
                 # the final native GAE input while rejecting affected continuations.
@@ -364,6 +380,13 @@ class _SharedRollout:
                 # qualify the same episode for whole-curve or recovery credit.
                 reward, extra = score_window(self.rewarder, info, self.skill_ids, terminated, truncated, invalid)
                 fields.update(extra)
+                if self.landing is not None:
+                    costs, self.landing_peak = self.landing_terms(
+                        self.skill_ids, info["grip_age"], fields["grip_foot_load_bw"],
+                        fields["grip_descent_mps"], fields["grip_braking_dv_mps"], self.landing_peak, ~invalid, done,
+                    )
+                    reward = reward + sum(costs.values())
+                    fields.update(costs)
                 feedback_invalid |= ~reward.isfinite()
                 invalid |= feedback_invalid
             reward = reward.masked_fill(invalid, 0)
@@ -533,6 +556,8 @@ def _read_source(path, skill, *, resume_physics=None, require_ppo_state=False):
     payload = _native_infos(saved, checkpoint, skill) if native else saved
     verify_imitation_identity(payload, saved_imitation_identity(manifest), checkpoint)
     verify_reward_identity(payload, saved_reward_identity(manifest), checkpoint)
+    if payload.get("soft_landing") != manifest.get("soft_landing"):
+        raise ValueError(f"Frozen milestone and checkpoint disagree on soft landing at {checkpoint}")
     if reward_profile_from(payload) == FIFTY_HZ and payload.get("tracker_dr") != manifest.get("tracker_dr"):
         raise ValueError(f"Frozen milestone and checkpoint disagree on Tracker DR at {checkpoint}")
     if resume_physics is not None and (not native or _saved_physics(payload) != resume_physics):
@@ -554,7 +579,7 @@ def _read_source(path, skill, *, resume_physics=None, require_ppo_state=False):
                 or not parameters or parameters != set(optimizer.get("state", {}))
                 or not {"origin", "last_metric", "agent_cfg"} <= payload.keys()):
             raise ValueError(f"Expected a complete 50 Hz Keeper PPO checkpoint at {checkpoint}")
-    if require_ppo_state:
+    if require_ppo_state or (resume_physics is not None and "soft_landing" in payload):
         optimizer = saved.get("optimizer_state_dict", {})
         rng = [payload.get(key) for key in ("torch_rng_state", "cuda_rng_state")]
         if (not native or payload["rsl_updates"] < 1 or not optimizer.get("state")
@@ -736,7 +761,7 @@ def _log_update(lane, row, losses, start_updates, total_updates):
 def _train_locked(skills, output, source, *, resume_from, total_updates, steps_per_skill, num_envs, horizon, device,
                   seed, skill_seeds, nominal, urdf,
                   milestone_base, milestone_every, env_factory, view_skill, agent_cfg, physics, imitation_mode,
-                  reward_profile=None, tracker_dr=None):
+                  reward_profile=None, tracker_dr=None, soft_landing=None):
     run_path = output / "run.json"
     prior = json.loads(run_path.read_text(encoding="utf-8")) if run_path.exists() else {}
     if prior and prior.get("trainer") != TRAINER:
@@ -783,7 +808,8 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
             if (output / f"{name}.jsonl").exists():
                 raise FileNotFoundError(f"Missing native checkpoint for existing {name} metrics in {output}")
             if resume_from is not None:
-                checkpoint = _read_source(resume_from, skill, resume_physics=physics, require_ppo_state=profile in MIGRATION_PARENTS)
+                require_state = profile in MIGRATION_PARENTS or bool(soft_landing) or "soft_landing" in prior
+                checkpoint = _read_source(resume_from, skill, resume_physics=physics, require_ppo_state=require_state)
             else:
                 checkpoint = _read_source(source, skill) if source is not None else None
         checkpoints.append(checkpoint)
@@ -809,6 +835,11 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         if prior and not local and (output / "progress.json").is_file():
             raise ValueError(f"Missing 50hz checkpoint generation in {output}")
     importing = profile == FIFTY_HZ and resume_from is not None and not local
+    from shoumen.learning.soft_landing import resolve_landing
+
+    landing = resolve_landing(soft_landing, prior, payloads, importing=importing)
+    if landing and profile != FIFTY_HZ:
+        raise ValueError("Soft landing requires 50hz Keeper and native Newton")
     transfer = prior.get("keeper_transfer") if local else None
     changing_recovery = importing and is_deploy_parent(payloads[0])
     if changing_recovery:
@@ -838,12 +869,16 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
             expected = reward_identity(MIGRATION_PARENTS[profile]) if migration is not None and not local else reward_metadata
             verify_reward_identity(checkpoint[1], expected, checkpoint[0])
     identity = {**imitation, **reward_metadata}
+    if landing:
+        identity["soft_landing"] = landing
     # Validate the entire committed generation before publishing any of its files.
     for path in committed.glob("*.pt"):
         skill = SKILL_NAMES.index(path.stem)
         metadata = _read_native(path, skill)
         verify_imitation_identity(metadata, imitation, path)
         verify_reward_identity(metadata, reward_metadata, path)
+        if metadata.get("soft_landing") != landing:
+            raise ValueError(f"Soft-landing objective differs in journal at {path}")
     if total_updates is not None and any(payload and payload["updates"] > total_updates for payload in payloads):
         raise ValueError("Requested total updates is below an existing checkpoint")
     randomize, asset, fingerprint = _simulator_settings(payloads, nominal, urdf)
@@ -953,12 +988,13 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
             ):
                 raise ValueError("Keeper transfer source changed while loading PPO states")
             for lane, (path, parent, _) in zip(lanes, checkpoints, strict=True):
-                if (changing_recovery or parent.get("tracker_dr") != tracker_dr or parent["randomize"] != randomize
+                new_landing = parent.get("soft_landing") != landing
+                if (new_landing or changing_recovery or parent.get("tracker_dr") != tracker_dr or parent["randomize"] != randomize
                         or parent["imitation_controller_sha256"] != imitation["imitation_controller_sha256"]):
                     # Do not publish the parent's last measurements under the new preset.
                     lane.last_metric = None
                     lane.origin = {
-                        "kind": "keeper_transfer" if changing_recovery else "tracker_resume",
+                        "kind": "soft_landing" if new_landing else ("keeper_transfer" if changing_recovery else "tracker_resume"),
                         "checkpoint": str(path), "updates": lane.updates,
                         "reward_profile_sha256": parent["reward_profile_sha256"],
                         "tracker_dr": parent.get("tracker_dr"), "randomize": parent["randomize"],
@@ -1010,7 +1046,7 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
                 stack.callback(logger.writer.close)
             stack.callback(logger.stop_logging_writer)
 
-        sampler = _SharedRollout(env, lanes, initial, horizon, reward_profile=profile)
+        sampler = _SharedRollout(env, lanes, initial, horizon, reward_profile=profile, soft_landing=bool(landing))
         stop_requested = stack.enter_context(stop_at_update_boundary())
         while active:
             if viewer is not None and viewer.poll() not in (None, 0):
@@ -1086,7 +1122,8 @@ def train_rsl_gpu(skills=TRAINABLE_SKILLS, *, output=DEFAULT_OUTPUT, source=None
                   total_updates=None, steps_per_skill=None,
                   num_envs=4096, horizon=40, device="cuda:0", seed=None, nominal=None, urdf=None,
                   milestone_base=None, milestone_every=None, env_factory=None, view_skill=None, agent_cfg=None,
-                  physics="newton", imitation_mode=KEEPER_V1, skill_seeds=None, reward_profile=FIFTY_HZ, tracker_dr=None):
+                  physics="newton", imitation_mode=KEEPER_V1, skill_seeds=None, reward_profile=FIFTY_HZ, tracker_dr=None,
+                  soft_landing=None):
     """Train independent official PPO agents over one CUDA control clock."""
     skills = tuple(skills)
     if not skills or len(skills) != len(set(skills)) or any(skill not in TRAINABLE_SKILLS for skill in skills):
@@ -1140,4 +1177,5 @@ def train_rsl_gpu(skills=TRAINABLE_SKILLS, *, output=DEFAULT_OUTPUT, source=None
             milestone_base=milestone_base, milestone_every=milestone_every,
             env_factory=env_factory, view_skill=view_skill, agent_cfg=agent_cfg, physics=physics,
             imitation_mode=imitation_mode, reward_profile=reward_profile, tracker_dr=tracker_dr,
+            soft_landing=soft_landing,
         )

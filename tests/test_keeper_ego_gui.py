@@ -83,10 +83,47 @@ class ViewerTest(unittest.TestCase):
         self.tick(3)  # goal on pitch 0
         self.assertEqual(self.gui.frame, 2)
         self.tick()
-        self.assertEqual(self.gui.frame, 0)
+        self.assertEqual((self.gui.lane, self.gui.frame), (1, 0))
+        self.win.set_visible_worlds.assert_called_with([1], reflow=False)
         np.testing.assert_array_equal(self.gui.display.body_q, 0)
         np.testing.assert_array_equal(self.live.body_q, 3)
         self.assertEqual(self.gui.last.tolist(), [2, -1])
+
+    def test_cycle_wraps_without_replaying_resets_or_recording_more_poses(self):
+        self.tick(3)  # pitch 0 ends here
+        self.tick()
+        self.tick()  # pitch 1 continues through the full recording
+        self.gui.complete = True
+        self.gui.requested = 0
+        for _ in range(3):
+            for lane, end in ((0, 1), (1, 3)):
+                for frame in range(end + 1):
+                    self.clock.return_value += 0.03
+                    self.gui.pump()
+                    self.assertEqual((self.gui.lane, self.gui.frame), (lane, frame))
+                    np.testing.assert_array_equal(self.gui.display.body_q, frame)
+        self.assertEqual(len(self.gui.poses), 4)
+
+    def test_pause_at_terminal_and_manual_replay_take_priority_over_auto_next(self):
+        self.tick(4)
+        self.win.should_step.return_value = False
+        self.tick()
+        self.assertEqual((self.gui.lane, self.gui.frame), (0, 1))
+        self.win.should_step.return_value = True
+        self.gui.seek = 0
+        self.tick()
+        self.assertEqual((self.gui.lane, self.gui.frame), (0, 0))
+        self.tick()
+        self.tick()
+        self.assertEqual((self.gui.lane, self.gui.frame), (1, 0))
+
+    def test_incomplete_recording_waits_at_latest_frame_until_more_are_available(self):
+        self.tick()
+        self.clock.return_value += 0.5
+        self.gui.pump()
+        self.assertEqual((self.gui.lane, self.gui.frame), (0, 1))
+        self.tick()
+        self.assertEqual((self.gui.lane, self.gui.frame), (0, 2))
 
     def test_pause_step_camera_and_per_lane_endpoints(self):
         self.win.should_step.return_value = False
@@ -130,14 +167,18 @@ class ViewerTest(unittest.TestCase):
         self.assertEqual(self.gui.frame, 0)
 
     def test_panel_seek_while_paused_and_next_pitch_restarts_at_zero(self):
+        ui = Mock()
+        ui.checkbox.return_value = (True, False)
+        ui.slider_float.return_value = (False, 1.0)
+        ui.button.return_value = False
+        self.gui._panel(ui)
+        ui.checkbox.assert_called_once_with("Auto next", True)
         self.tick()
         self.tick(3)
-        self.tick()  # frame after the goal is outside the timeline
+        self.tick()  # Auto next off loops the first shot of the same pitch.
+        self.assertEqual((self.gui.lane, self.gui.frame), (0, 0))
         self.win.should_step.return_value = False
-        ui = Mock()
-        ui.slider_float.return_value = (False, 1.0)
         ui.slider_int.return_value = (True, 1)
-        ui.button.return_value = False
         self.gui._panel(ui)
         ui.slider_int.assert_called_once_with("Frame", 0, 0, 2)
         self.tick()

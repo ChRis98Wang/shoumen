@@ -82,3 +82,13 @@ def test_cli_realigns_wide_milestone_with_cumulative_budget(trainer):
     assert args["tracker_dr"] == {"preset": "deploy-wide", "disable": []}
     assert args["total_updates"] == 30000 and args["steps_per_skill"] is None
     assert args["num_envs"] == 4096 and args["horizon"] == 40
+
+
+def test_soft_landing_is_opt_in_for_new_runs(trainer):
+    rsl_cli.main(["--from-scratch"], native_kit=True)
+    assert trainer.call_args.kwargs["soft_landing"] is None
+    rsl_cli.main(["--resume-from", "update_0030000", "--soft-landing",
+                  "--output", "new", "--total-updates", "30002"], native_kit=True)
+    args = trainer.call_args.kwargs
+    assert args["soft_landing"] is True and args["total_updates"] == 30002
+    assert args["reward_profile"] == "50hz" and str(args["output"]) == "new"

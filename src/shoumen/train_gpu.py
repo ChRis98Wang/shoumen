@@ -439,6 +439,7 @@ def _publish_round(output, lanes, options, target, *, steps_per_skill=None, forc
         **saved_imitation_identity(options),
         **saved_reward_identity(options),
         **({"tracker_dr": options["tracker_dr"]} if "tracker_dr" in options else {}),
+        **({"soft_landing": options["soft_landing"]} if "soft_landing" in options else {}),
         "updates": updates, "skills": {lane.name: lane.metadata() for lane in lanes},
         "all_skills_at_update": len(counts) == 1,
     }
