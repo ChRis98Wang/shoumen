@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from shoumen.learning.front_pair import GAP_DEFAULT_M
-from shoumen.learning.grip_v2 import GRIP
+from shoumen.ego_clock import PLANNER_PREPARATION_STEPS
 from shoumen.learning.planner_catch import CATCH_MIN_BILATERAL_TICKS
 from shoumen.timing import CONTROL_HZ
 
@@ -18,7 +18,7 @@ SHOT_PROFILES = (SHOT_V1, CATCH_V2)
 
 @dataclass(frozen=True)
 class CatchSettings:
-    preparation_steps: int = GRIP.preparation_steps
+    preparation_steps: int = PLANNER_PREPARATION_STEPS
     exposures: int = 2
     distance_scale_m: float = 0.32
     width_scale_m: float = 0.06

@@ -9,10 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
-from shoumen.timing import (
-    ACTIVE_STEPS, CONTROL_HZ, CONTROLS_PER_STEP, KEY_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL,
-    PLANNER_HZ, PREPARATION_STEPS,
-)
+from shoumen.ego_clock import CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.timing import ACTIVE_STEPS, CONTROL_HZ, KEY_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
 
 
 SEEDS = (202612220, 202612221)
@@ -24,7 +22,8 @@ DECISION_MS = CONTROL_MS * CONTROLS_PER_STEP
 HORIZON_MS = STEPS * DECISION_MS
 TAIL_CONTROLS = CONTROL_HZ // 2
 # RelativeTrack outputs jump, sidestep, dive. The two intervals have different lengths.
-FORECAST_MS = np.array([PREPARATION_STEPS + KEY_STEPS[i] for i in (3, 1, 2)]) * CONTROL_MS
+FORECAST_STEPS = tuple(PLANNER_PREPARATION_STEPS + KEY_STEPS[i] for i in (3, 1, 2))
+FORECAST_MS = np.array(FORECAST_STEPS) * CONTROL_MS
 
 BALL_RADIUS_M = 0.61 / (2 * math.pi)
 SKILLS = ("stand", "sidestep", "dive", "jump")
@@ -279,7 +278,7 @@ def decode_commit(i, d, initial, commit, stop, c, packet):
     skill = int(proposal[0])
     require(1 <= skill < len(SKILLS), f"A lane {i + 1} reported invalid committed skill {skill}")
     frame = int(d["first_active"][commit, i])
-    require(frame == CONTROLS_PER_STEP * commit + PREPARATION_STEPS, f"A lane {i + 1} active frame mismatch")
+    require(frame == CONTROLS_PER_STEP * commit + PLANNER_PREPARATION_STEPS, f"A lane {i + 1} active frame mismatch")
     active_ms = frame * CONTROL_MS
     key_ms = (frame + KEY_STEPS[skill]) * CONTROL_MS
     if active_ms < stop:
@@ -341,6 +340,8 @@ def trace_arm(label, fixture, draw, c, d, p, packet=None):
         front = [event_ms(t) for t in c["front"][end, i]]
         row = dict(lane=i + 1, arm=label, target_yz_m=target_yz, shot_side=direction(target_yz[0]),
                    high=bool(target_yz[1] >= HIGH_M), rolling=bool(draw["rolling"][i]),
+                   launch_axial_m_s=-float(draw["velocity"][i, 0]),
+                   launch_speed_m_s=float(np.linalg.norm(draw["velocity"][i])),
                    goal_ms=goal, goal=goal is not None, goal_line_cross_ms=goal_line_ms, goal_line_cross_xyz_m=goal_line_xyz,
                    fall=fall, invalid=invalid, end_ms=end_ms, observation_stop_ms=stop, end_decision_ms=int(d["ms"][j]),
                    end_ball_m=ball[-1] if stop or not invalid else None,
@@ -514,7 +515,7 @@ def counts(rows):
         x["longest_bilateral_ms"] for x in rows if x.get("bilateral_before_goal"))
     result["timing"] = {
         field: stats(x.get(field) for x in rows)
-        for field in ("key_minus_empty_ms", "arrival_minus_empty_ms", "estimate_minus_empty_ms",
+        for field in ("first_ready_ms", "submit_ms", "key_minus_empty_ms", "arrival_minus_empty_ms", "estimate_minus_empty_ms",
                       "key_minus_ball_ms", "arrival_minus_ball_ms", "estimate_minus_ball_ms")
     }
     result["directions"] = {}
@@ -522,6 +523,16 @@ def counts(rows):
         sided = [x for x in rows if x.get("empty_intercept_side") == side]
         result["directions"][side] = dict(n=len(sided), correct=sum(x["direction_correct"] for x in sided))
     return result
+
+
+def axial_speed_groups(rows):
+    """Group by initial approach speed towards the goal, independent of lateral and vertical motion."""
+    groups = {}
+    for row in rows:
+        if "launch_axial_m_s" in row:
+            lower = math.floor(row["launch_axial_m_s"])
+            groups.setdefault(lower, []).append(row)
+    return {f"[{lo},{lo + 1})": groups[lo] for lo in sorted(groups)}
 
 
 def summarize(rows, empty, toe_error):
@@ -550,6 +561,7 @@ def summarize(rows, empty, toe_error):
     timing["uncensored_nearest_minus_ball_ms"] = stats(x["nearest_minus_ball_ms"] for x in rows if x["active_window_censored"] is False)
     return dict(
         A=cohorts(rows), empty=cohorts(empty), toe_reconstruction_max_m=toe_error,
+        by_launch_axial_m_s={name: cohorts(group) for name, group in axial_speed_groups(rows).items()},
         by_shot=dict(left=selected(lambda x: x["shot_side"] == "left"), right=selected(lambda x: x["shot_side"] == "right"),
                      center=selected(lambda x: x["shot_side"] == "center"), high=selected(lambda x: x["high"]),
                      low_left=selected(lambda x: not x["high"] and x["shot_side"] == "left"),
@@ -561,8 +573,10 @@ def summarize(rows, empty, toe_error):
         eta_methods=dict(Counter(x["submission_eta_method"] or "no_commit" for x in rows)),
         timing=timing, camera=camera_counts,
         definitions=dict(
+            ego_timing=EGO_TIMING, preparation_ms=PLANNER_PREPARATION_STEPS * CONTROL_MS,
             physics_hz=PHYSICS_HZ, control_hz=CONTROL_HZ, planner_hz=PLANNER_HZ, forecast_ms=FORECAST_MS.tolist(),
             high_min_sampled_target_z_m=HIGH_M, left_is_positive_y=True, horizon_ms=HORIZON_MS,
+            launch_axial_m_s="Initial -vx in 1 m/s bins. launch_speed_m_s is the initial 3D speed.",
             on_target="Paired empty net recorded a whole-ball goal by its first terminal or 6 s follow-up.",
             save="On-target, robot touch, no goal/fall/invalidity, 6 s follow-up with stable hold, stopped in front, or moving away.",
             stopped="Final 0.5 s of controls had x > ball radius and speed < 0.02 m/s.",
@@ -572,7 +586,7 @@ def summarize(rows, empty, toe_error):
             directions=f"Empty ball crossing after commit, relative to front midpoint and yaw at commit for |Y| > {SIDE_DEADBAND_M} m.",
             timing="Scheduled key or first front midpoint within 10 cm of target minus ball arrival at command X. Negative is early. Empty uses the unblocked trajectory.",
             camera="Center projection with sampled camera extrinsics and 0.25–6 m axial range. Exposure 0 through commit or first 1 s, clipped at first-shot observation stop. Range and FOV flags may overlap.",
-            eta="Offline linear interpolation/extrapolation of the 22/23/25-step frozen forecast. Uncertainty unavailable.",
+            eta=f"Offline linear interpolation/extrapolation of the {'/'.join(map(str, FORECAST_STEPS))}-step frozen forecast. Uncertainty unavailable.",
         ),
     )
 
@@ -586,6 +600,8 @@ def score(capture, baseline, output):
     empty_dir = capture if (capture / "empty_initial.npz").is_file() else baseline
     require(empty_dir is not None, "This capture needs an empty arm or an external baseline directory")
     initial = files.read(capture, "A_initial")
+    require(str(initial.get("ego_timing", "standard")) == EGO_TIMING,
+            "Set SHOUMEN_EGO_TIMING to the profile used for this evaluation capture")
     draw = files.read(capture, "draw")
     a = files.read(capture, "A_decisions", DECISION_FIELDS)
     empty = files.read(empty_dir, "empty_decisions", DECISION_FIELDS)
@@ -596,6 +612,9 @@ def score(capture, baseline, output):
     empty_physics = files.read(empty_dir, "empty_physics", "ball contacts")
     reference, _ = trace_arm("empty", initial, draw, files.read(empty_dir, "empty_controls", CONTROL_FIELDS), empty, empty_physics)
     pair_shots(rows, reference, initial, empty_physics)
+    if "people_layout" in initial:
+        for row, layout in zip(rows, initial["people_layout"], strict=True):
+            row["people"] = bool(layout[0, 0] > 0)
     summary = summarize(rows, reference, toe_error)
     output.mkdir(parents=True, exist_ok=False)
     for name, data in (("shots", dict(A=rows, empty=reference)), ("summary", summary), ("pair_checks", checks)):

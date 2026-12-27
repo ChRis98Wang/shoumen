@@ -109,7 +109,8 @@ def _check_layout(view, model, count):
 
 def rollout_clock(steps, physics_ticks, num_envs, elapsed):
     """Audit the native counter, independent of the policy's transition counters."""
-    from shoumen.timing import CONTROLS_PER_STEP, PHYSICS_STEPS_PER_CONTROL
+    from shoumen.ego_clock import CONTROLS_PER_STEP
+    from shoumen.timing import PHYSICS_STEPS_PER_CONTROL
 
     expected = steps * CONTROLS_PER_STEP * PHYSICS_STEPS_PER_CONTROL
     if physics_ticks != expected:

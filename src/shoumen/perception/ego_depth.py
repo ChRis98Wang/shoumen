@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import torch
 
+from shoumen.ego_clock import PLANNER_HZ
 from shoumen.perception.d435i import D435I_PROFILE
 from shoumen.soccer.shooting import BALL, GRAVITY
 
@@ -12,7 +13,7 @@ from shoumen.soccer.shooting import BALL, GRAVITY
 class EgoDepthConfig:
     width: int = 288
     height: int = 190
-    hz: int = 10
+    hz: int = PLANNER_HZ
     mount_offset_m: float = 0.01
     mount_angle_deg: float = 1.0
     scale_error: float = 0.01

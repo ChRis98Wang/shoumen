@@ -11,6 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.timing import CONTROL_HZ, KEY_STEPS, PHYSICS_HZ
 
 # Approximate mount published in experiment/ego-planner/docs/EGO_ASSETS.md.
 # This is an example for simulation and does not calibrate a physical camera.
@@ -19,14 +21,15 @@ SIM_MOUNT = dict(translation_m=[0.230649, 0.000900, 0.083382], rotation_xyz_deg=
 SPLITS = ((1811, 1024), (1812, 384), (9311, 512), (9312, 512))
 
 
-def stages(work, mount):
+def stages(work, mount, *, people=False):
+    flags = ["--people"] if people else []
     images = [work / f"depth_{seed}.pt" for seed, _ in SPLITS]
     for (seed, count), image in zip(SPLITS, images, strict=True):
         yield ["collect_ego_fusion.py", "--images", "--seed", seed, "--num-envs", count,
-               "--calibration", mount, "--output", image]
+               "--calibration", mount, "--output", image, *flags]
     network, encoded = work / "network", work / "encoded"
     yield ["train_depth_cnn.py", "--train", images[0], "--validation", images[1], "--test", *images[2:],
-           "--seed", 41, "--batch", 64, "--steps", 600, "--out", network]
+           "--seed", 41, "--batch", 64, "--steps", 600, "--out", network, *flags]
     # The validation seed selects the CNN threshold only. It never trains the GRU.
     inputs = [images[0], *images[2:]]
     yield ["encode_depth_cnn.py", "--detector", network / "detector.pt", "--calibration", mount,
@@ -36,8 +39,10 @@ def stages(work, mount):
            "--out", work / "fit"]
 
 
-def publish(work, destination):
+def publish(work, destination, *, people=False):
     """Verify the actual saved bundle against the rollout loader before exposing it."""
+    import torch
+
     from shoumen.perception.relative_track import RelativeTrack
 
     mount = work / "head_camera.json"
@@ -47,7 +52,24 @@ def publish(work, destination):
     if (not track.pooled or track.input_dim != 52 or track.sha256 != report["checks"]["fused"]["sha256"]
             or track.calibration_sha256 != sha256(mount.read_bytes()).hexdigest()):
         raise ValueError("Expected a matched pool32 CNN and 4x52 GRU")
+    bundle = torch.load(model, map_location="cpu", weights_only=True)
+    for stage in (bundle, bundle["detector"], report):
+        if stage.get("ego_timing", "standard") != EGO_TIMING or stage.get("people", False) != people:
+            raise ValueError("Wrong timing or people augmentation in predictor, detector or GRU report")
+    if people:
+        detector = json.loads((work / "network/report.json").read_text())
+        if (not detector.get("people") or detector.get("ego_timing") != EGO_TIMING
+                or detector["detector_sha256"] != report["detector_sha256"]
+                or detector["threshold"] != bundle["detector"]["threshold"]):
+            raise ValueError("Mismatched people detector and GRU reports")
     for seed, _ in SPLITS[2:]:
+        if people:
+            groups = detector["tests"][str(seed)][0][str(detector["threshold"])]["by_scene"]
+            empty, shot = groups["people_no_ball"], groups["people_shot"]
+            if not empty["absent"] or not shot["visible"]:
+                raise ValueError(f"No usable held-out people examples for seed {seed}")
+            print(f"Seed {seed}, people: no-ball false detections {empty['false_alarm']}/{empty['absent']}, "
+                  f"ball localized within 5 cm {shot['localized5']}/{shot['visible']}")
         near = report["heldout"][str(seed)]["normal"]["near"]
         if not near["valid"]:
             raise ValueError(f"No valid held-out near-ball predictions for seed {seed}")
@@ -71,8 +93,9 @@ def main(argv=None):
     p.add_argument("--output-dir", type=Path, default=Path("private/ego-50hz"), help="New predictor and paired camera")
     p.add_argument("--calibration", type=Path, help="Existing camera JSON. Bytes are preserved.")
     p.add_argument("--work-dir", type=Path, default=Path("runs") / datetime.now().strftime("ego-50hz-%Y%m%d-%H%M%S"),
-                   help="New directory for datasets and reports. Allow 5 GiB of free space.")
+                   help="New directory for datasets and reports. Allow 5 GiB at 10 Hz, 10 GiB at 25 Hz.")
     p.add_argument("--dry-run", action="store_true", help="Print all commands without writing or using a GPU")
+    p.add_argument("--people", action="store_true", help="Collect people and no-ball scenes for the depth detector")
     args = p.parse_args(argv)
     work, output = args.work_dir, args.output_dir
     existing = output / "head_camera.json"
@@ -85,7 +108,7 @@ def main(argv=None):
         p.error(f"Camera already exists at {existing} with different bytes. Use a new --output-dir.")
     if (output / "predictor.pt").exists() and not args.dry_run:
         p.error("Refusing to overwrite predictor.pt. Use a new --output-dir.")
-    if source:
+    if source and not args.dry_run:
         from shoumen.perception.head_camera import CameraMount
         try:
             CameraMount.from_json(source)
@@ -95,27 +118,33 @@ def main(argv=None):
         print("Simulation-only approximate T1 camera mount. Pass --calibration for a measured camera.")
     else:
         print(f"Using camera {source}")
-    print(f"Building pool32, 4x52 GRU, control steps 22/23/25. Reports and raw data in {work}")
+    # A command preview must also work with a bare Python installation.
+    expected = tuple(PLANNER_PREPARATION_STEPS + KEY_STEPS[i] for i in (3, 1, 2))
+    offsets = "/".join(map(str, expected))
+    print(f"Building pool32, 4x52 GRU, control steps {offsets}, timing {EGO_TIMING} "
+          f"({PLANNER_HZ}/{CONTROL_HZ}/{PHYSICS_HZ} Hz), people={args.people}. Reports and raw data in {work}")
     mount = work / "head_camera.json"
     if not args.dry_run:
-        from shoumen.perception.ego_fusion import FORECAST_STEPS
         from shoumen.ego_assets import check_robot
-        from shoumen.timing import CONTROL_HZ, PHYSICS_HZ, PLANNER_HZ
-        if (PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ, FORECAST_STEPS) != (10, 50, 500, (22, 23, 25)):
-            p.error("Requires 10/50/500 Hz with the prepared Keeper forecast offsets")
+        from shoumen.perception.ego_depth import EGO
+        from shoumen.perception.ego_fusion import FORECAST_STEPS
+
+        if (CONTROL_HZ, PHYSICS_HZ) != (50, 500) or EGO.hz != PLANNER_HZ or FORECAST_STEPS != expected:
+            p.error("Requires synchronized camera/Planner and prepared Keeper offsets at 50/500 Hz")
         from shoumen.lab_runtime import runtime_info
 
         runtime_info()
         check_robot()
         work.mkdir(parents=True, exist_ok=False)
         mount.write_bytes(data)
-    for script, *options in stages(work, mount):
+    for script, *options in stages(work, mount, people=args.people):
         command = [sys.executable, "-B", "-u", f"scripts/{script}", *map(str, options)]
-        print(shlex.join(command), flush=True)
+        prefix = f"SHOUMEN_EGO_TIMING={EGO_TIMING} " if EGO_TIMING != "standard" else ""
+        print(prefix + shlex.join(command), flush=True)
         if not args.dry_run:
             subprocess.run(command, check=True)
     if not args.dry_run:
-        publish(work, output)
+        publish(work, output, people=args.people)
 
 
 if __name__ == "__main__":

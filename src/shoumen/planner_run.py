@@ -1,7 +1,7 @@
 """Training and playback sessions for the native Newton high-level policy."""
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import fcntl
 from hashlib import file_digest, sha256
@@ -24,7 +24,8 @@ from shoumen.learning.motion import SKILL_NAMES
 from shoumen.learning.front_pair import GAP_MIN_M, GAP_MAX_M
 from shoumen.learning.rewards import PlannerRewardConfig
 from shoumen.learning.shot_reward import CATCH, CATCH_V2, catch_identity
-from shoumen.timing import PHYSICS_HZ
+from shoumen.ego_clock import EGO_TIMING
+from shoumen.timing import PHYSICS_HZ, PLANNER_HZ as BASE_HZ
 from shoumen.learning.planner import (
     ACTION_DIM, CONTINUOUS_ACTION_DIM, CONTROL_HZ, CONTROLS_PER_STEP, OBS_DIM, PLANNER_HZ, SKILLS,
     UpdateVerification, collect_rollout, make_policy, policy_observation, update_policy,
@@ -140,6 +141,32 @@ def _environment_identity(env) -> dict:
     }
 
 
+def planner_ppo(config):
+    """Preserve return and GAE time constants when the decision rate changes."""
+    if PLANNER_HZ == BASE_HZ:
+        return config
+    power = BASE_HZ / PLANNER_HZ
+    return replace(config, gamma=config.gamma ** power, gae_lambda=config.gae_lambda ** power)
+
+
+def _compatible_identity(identity):
+    # Exact pre-profile source digests at 7686dae. Only migrate to the reviewed
+    # equivalent standard implementations. Never accept an arbitrary new digest.
+    if EGO_TIMING != "standard" or identity.get("planner_hz") != BASE_HZ:
+        return identity
+    old_catch = "9e4e31909fb521f182225b058c6f81bd29b9aefc216c64867e579e662939b311"
+    old_timing = "7e92457169e783e7884702edaf6e8ac4fbc0f1dcde060e1962cd15d0170545cd"
+    if identity.get("catch_sha256") != old_catch:
+        return identity
+    result = dict(identity, catch_sha256="3502b752dde5bf5928030327f84e9093c5a53c4a39dd3daef8b03ebfd5bd0725")
+    reward = result.get("interception_reward") or {}
+    timing = reward.get("timing") or {}
+    if timing.get("sha256") == old_timing:
+        timing = dict(timing, sha256="a479319159a9077032eca24c76690e0dfdb7a4a4fe75583917ac6cbb8ee3fe8a")
+        result["interception_reward"] = dict(reward, timing=timing)
+    return result
+
+
 def _load_checkpoint(path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(checkpoint, dict) or checkpoint.get("format") != CHECKPOINT_FORMAT:
@@ -151,9 +178,10 @@ def _load_checkpoint(path):
     if (identity.get("planner_hz"), identity.get("control_hz"), identity.get("physics_hz")) != (
         PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ
     ):
-        raise ValueError("Planner checkpoint clock mismatch. Use a 10/50/500 Hz checkpoint.")
+        raise ValueError(f"Planner checkpoint clock mismatch. Expected {PLANNER_HZ}/{CONTROL_HZ}/{PHYSICS_HZ} Hz.")
     if not identity.get("predictor_sha256"):
         raise ValueError("Planner checkpoint is missing its frozen predictor identity")
+    checkpoint["identity"] = _compatible_identity(identity)
     return checkpoint
 
 
@@ -224,11 +252,18 @@ def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command
     with ZipFile(launch_dir / "source.zip", "w", compression=ZIP_DEFLATED) as bundle:
         paths = sorted((ROOT / "src" / "shoumen").rglob("*.py"))
         if "ego_profile" in identity:
-            paths.extend((ROOT / "scripts/ego_planner.py", ROOT / "scripts/eval_ego_pair.py"))
+            paths.extend(ROOT / "scripts" / script for script in (
+                "ego_planner.py", "eval_ego_pair.py", "ego_fast.sh", "ego_lab31.sh", "probe_people.py",
+                "prepare_ego_predictor_50hz.py", "collect_ego_fusion.py", "train_depth_cnn.py",
+                "encode_depth_cnn.py", "fit_ego_fusion.py",
+            ))
         for source in (*paths, ROOT / "scripts/planner.py", ROOT / "pyproject.toml"):
             bundle.write(source, source.relative_to(ROOT))
+    replay_command = shlex.join(command)
+    if EGO_TIMING != "standard":
+        replay_command = f"SHOUMEN_EGO_TIMING={EGO_TIMING} {replay_command}"
     launches.append({
-        "utc": datetime.now(timezone.utc).isoformat(), "command": shlex.join(command),
+        "utc": datetime.now(timezone.utc).isoformat(), "command": replay_command,
         "git_commit": revision, "git_worktree": has_worktree,
         "git_status": _git("status", "--short", required=False).decode(errors="replace").splitlines(),
         "source_snapshot": str((launch_dir / "source.zip").relative_to(output)),
@@ -296,6 +331,7 @@ def _train(env, app, args, command):
     from isaaclab_tasks.utils import load_cfg_from_registry
 
     config = load_cfg_from_registry(planner_task(env.cfg.vision_mode), "shoumen_ppo_cfg_entry_point")
+    config = planner_ppo(config)
     allowed_skills = SKILLS[args.skills or "all"]
     identity = _environment_identity(env) | {
         "skills": list(allowed_skills), "seed": args.seed, "randomize": env.cfg.randomize,
@@ -330,6 +366,10 @@ def _train(env, app, args, command):
         from shoumen.learning.keeper_interception import InterceptionObjective, interception_identity
         from shoumen.learning.selection import SelectionObjective, selection_identity
 
+        # The pitch composition is training metadata. Permit evaluation both
+        # with and without people for the same frozen checkpoint.
+        if getattr(args, "people", False):
+            identity["people"] = True
         # Check the execution interface and frozen assets above independently
         # of this training-only objective. An older run may opt in once.
         profile = selection_identity(args.selection_reward, checkpoint)
@@ -349,7 +389,7 @@ def _train(env, app, args, command):
     previous_run = json.loads(run_path.read_text()) if run_path.is_file() else None
     same_run = checkpoint is not None and args.resume == latest
     if previous_run is not None:
-        _verify_identity(previous_run["training"], identity)
+        _verify_identity(_compatible_identity(previous_run["training"]), identity)
         if same_run and previous_run["run_id"] != checkpoint["run_id"]:
             raise ValueError(f"The run metadata and checkpoint disagree in {args.out_dir}")
         if not same_run and previous_run["launches"][-1]["resume_checkpoint"] != (str(args.resume) if args.resume else None):
@@ -395,6 +435,7 @@ def _train(env, app, args, command):
             "updates": updates, "control_transitions": control_samples, "planner_decisions": planner_samples,
             "ppo_samples": ppo_samples, "last_metric": last_metric,
             **({"tof_rng_state": env._camera.profile_rng.get_state()} if ego else {}),
+            **({"people_rng_state": env._camera.people.rng.get_state()} if identity.get("people") else {}),
         })
 
     if ego:

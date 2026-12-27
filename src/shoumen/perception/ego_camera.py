@@ -11,6 +11,7 @@ from shoumen.perception.planner_camera import _quat_product
 
 class EgoDepthCamera:
     training_chunk = 256
+    people = None
 
     def __init__(self, model, calibration, *, randomize, generator):
         import newton
@@ -56,8 +57,18 @@ class EgoDepthCamera:
                                        delay_s=EGO.delay_s if randomize else (0., 0.),
                                        noise_std_m=0., generator=generator)
 
-    def reset(self, time_s, ids):
+    def enable_people(self, origins, seed):
+        from shoumen.perception.people import PitchPeople
+
+        self.people = PitchPeople(origins, seed)
+
+    def _reset_scene(self, time_s, ids):
         self.buffer.reset(time_s, ids)
+        if self.people is not None:
+            self.people.reset(ids)
+
+    def reset(self, time_s, ids):
+        self._reset_scene(time_s, ids)
         if self.randomize:
             u = torch.rand((ids.numel(), 9), device=self.device, generator=self.generator)
             self.translation[ids] = self.nominal[ids] + EGO.mount_offset_m * (2 * u[:, :3] - 1)
@@ -111,7 +122,10 @@ class EgoDepthCamera:
         self.model.bvh_refit_shapes(state)
         self.sensor.update(state, wp.from_torch(gl, dtype=wp.transformf), self.rays,
                            forward_depth_image=self._depth_output, **options)
-        return self._measure_chunks(wp.to_torch(self.depth)[:, 0], ids)
+        depth = wp.to_torch(self.depth)[:, 0]
+        if self.people is not None:
+            self.people.render(depth, position, _quat_product(q, self.q), ids)
+        return self._measure_chunks(depth, ids)
 
     def _measure_chunks(self, raw, ids):
         """Bound the detector and noise workset while preserving camera order."""

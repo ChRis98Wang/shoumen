@@ -7,14 +7,17 @@ import time
 import numpy as np
 import torch
 
-from shoumen.ego_score import HORIZON_MS, N_ENVS, SEEDS, STEPS, TICK_MS, require, same_fields
+from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.ego_score import (
+    FORECAST_STEPS as SCORING_STEPS, HORIZON_MS, N_ENVS, SEEDS, STEPS, TICK_MS, require, same_fields,
+)
 from shoumen.learning.front_pair import decode_gap, decode_midpoint_curves, front_pair_geometry
 from shoumen.learning.planner import policy_observation
 from shoumen.learning.shot_reward import CATCH
 from shoumen.planner_run import _environment_identity, _load_checkpoint, _verify_identity, make_env_policy
 from shoumen.perception.ego_fusion import FORECAST_STEPS
 from shoumen.perception.ego_tof import RAMP_CONTROLS
-from shoumen.timing import ACTIVE_STEPS, PHYSICS_HZ, PLANNER_HZ, PREPARATION_STEPS
+from shoumen.timing import ACTIVE_STEPS, PHYSICS_HZ
 from shoumen.soccer.shooting import sample_shots
 
 
@@ -58,7 +61,12 @@ def _fixture(env, obs):
         (cam, "q translation scale steps sigma rect miss holes"),
     ):
         fixture.update({key: getattr(source, key) for key in keys.split()})
-    return {key: _cpu(value) for key, value in fixture.items()}
+    if cam.people is not None:
+        fixture["people_layout"] = cam.people.layout
+    result = {key: _cpu(value) for key, value in fixture.items()}
+    if EGO_TIMING != "standard":
+        result["ego_timing"] = np.array(EGO_TIMING)
+    return result
 
 
 def _pack(records):
@@ -85,14 +93,15 @@ def play(env, app, args):
 
     n, device = env.num_envs, env.device
     require(args.seed in SEEDS and n == N_ENVS, "Paired evaluation requires a fixed seed and 256 lanes")
-    require(CATCH.preparation_steps == PREPARATION_STEPS and ACTIVE_STEPS == 25 and FORECAST_STEPS == (22, 23, 25),
+    require(CATCH.preparation_steps == PLANNER_PREPARATION_STEPS
+            and ACTIVE_STEPS == 25 and FORECAST_STEPS == SCORING_STEPS,
             "Expected the 50 Hz Keeper preview and frozen forecast")
 
     out, reference = args.out_dir, args.reference
     ckpt = _load_checkpoint(args.checkpoint)
     _verify_identity(ckpt["identity"], _environment_identity(env))
     _stamp(out, "checkpoint", update=ckpt["updates"], seed=args.seed, path=str(args.checkpoint),
-           tof_profile=args.tof_profile)
+           tof_profile=args.tof_profile, ego_timing=EGO_TIMING)
     policy = make_env_policy(env, tuple(ckpt["identity"]["skills"])).eval()
     policy.load_state_dict(ckpt["policy"])
     cam, core, body = env._camera, env.core, env.body
@@ -109,6 +118,9 @@ def play(env, app, args):
     toe_ids = torch.tensor(ids, device=device).T.contiguous()
 
     rng = (core._rng, core._transport_rng, env._vision_rng, env._rates_rng, cam.profile_rng, body._rng, env._shot_rng)
+    if cam.people is not None:
+        rng += (cam.people.rng,)
+        people_state = cam.people.rng.get_state()
     streams = []
     if reference is not None:
         with np.load(reference / "rng.npz", allow_pickle=False) as saved:
@@ -145,6 +157,8 @@ def play(env, app, args):
             _stamp(out, "reset", arm=arm)
             env.episode_seconds = HORIZON_MS / 1000
             profile_steps = _reset_camera_profile(cam, profile, args.tof_profile)
+            if cam.people is not None:
+                cam.people.rng.set_state(people_state)
             obs, _ = env.reset(seed=args.seed)
             require(env._ticks == 0, "Nonzero launch time")
             initial = _fixture(env, obs)

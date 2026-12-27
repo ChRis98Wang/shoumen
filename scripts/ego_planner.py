@@ -1,4 +1,4 @@
-"""Dot egocentric Planner for frozen T1 Keeper skills (10/50/500 Hz). Use train --smoke for CPU validation."""
+"""Dot egocentric Planner for frozen T1 Keeper skills. Use train --smoke for CPU validation."""
 
 import argparse
 import json
@@ -8,6 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from shoumen.ego_clock import PLANNER_HZ
 
 
 def _set_defaults(args):
@@ -19,7 +20,7 @@ def _set_defaults(args):
     from shoumen.ego_assets import DEFAULT_CALIBRATION, DEFAULT_LOW_LEVEL, DEFAULT_PREDICTOR
 
     defaults = dict(low_level_dir=DEFAULT_LOW_LEVEL, predictor=DEFAULT_PREDICTOR, calibration=DEFAULT_CALIBRATION,
-                    num_envs=5120, rollout_steps=16, seed=1044)
+                    num_envs=5120, rollout_steps=round(1.6 * PLANNER_HZ), seed=1044)
     if args.resume or args.assets_from:
         root = args.resume.expanduser().resolve().parent if args.resume else args.assets_from.expanduser().resolve()
         record = root / "run.json"
@@ -40,10 +41,13 @@ def parse_args(argv):
     train = modes.add_parser("train", help="Run the frozen sensor profile and high-level PPO")
     play = modes.add_parser("play", help="Record one paired evaluation arm")
     for mode in (train, play):
+        mode.add_argument("--people", action="store_true", help="Mix camera-only people into the ToF pitch")
         mode.add_argument("--low-level-dir", type=Path)
         mode.add_argument("--predictor", type=Path)
         mode.add_argument("--calibration", type=Path)
         mode.add_argument("--smoke", action="store_true", help="CPU asset and network test, no Kit or output")
+    train.add_argument("--require-people-training", action="store_true",
+                       help="Require both the detector and the predictor to have trained with people")
     train.add_argument("--prepare-if-missing", action="store_true",
                        help="Build the default 50 Hz predictor on the server before new PPO training")
     train.add_argument("--lab31-probe", action="store_true",
@@ -75,7 +79,8 @@ def parse_args(argv):
     play.add_argument("--gui-env", type=int, default=0, help="Initial pitch in the GUI, 0 to 255")
     play.add_argument("--gui-speed", type=float, default=1.0, help="Initial playback rate, 0.1 to 1.0")
     play.add_argument("--tof-profile", choices=("light", "full"), default="light")
-    play.set_defaults(assets_from=None, init_dot_actor=None, num_envs=256, tof_batch=256, steps=60, warm_start=None, resume=None)
+    play.set_defaults(assets_from=None, init_dot_actor=None, num_envs=256, tof_batch=256,
+                      steps=6 * PLANNER_HZ, warm_start=None, resume=None)
     args = parser.parse_args(argv)
     if args.mode == "play":
         if not 0 <= args.gui_env < args.num_envs:
@@ -156,6 +161,8 @@ def main(argv=None):
             raise SystemExit("CUDA is required to prepare the forecast model.")
         build = [sys.executable, "-B", "-u", str(ROOT / "scripts/prepare_ego_predictor_50hz.py"),
                  "--output-dir", str(args.predictor.parent)]
+        if args.people:
+            build.append("--people")
         if args.calibration.is_file():
             build.extend(("--calibration", str(args.calibration)))
         elif args.calibration != DEFAULT_PREDICTOR.resolve().with_name("head_camera.json"):
@@ -163,6 +170,8 @@ def main(argv=None):
         subprocess.run(build, cwd=ROOT, check=True)
     try:
         assets = check_assets(args.low_level_dir, args.predictor, args.calibration)
+        if getattr(args, "require_people_training", False) and not assets["predictor"]["people_trained"]:
+            raise ValueError("Run prepare --people for the selected clock before using this training profile")
         if args.assets_from:
             _verify_assets(args.assets_from, assets)
     except ValueError as exc:

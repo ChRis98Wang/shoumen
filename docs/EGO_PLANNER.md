@@ -2,6 +2,42 @@
 
 使用 `50-recovery` 的三技能和 `catch_v2`，移植自 `experiment/ego-planner` 的 ToF 随机化、分批检测、PPO 检查和配对评估。默认从零初始化高层。底层权重、相机标定、预测器和训练记录均留在运行机器上。
 
+## 人形干扰与快球训练入口
+
+原入口保留旧配置。新入口 `scripts/ego_fast.sh` 默认启用人形干扰，按配置分开保存感知权重和 PPO 记录，拒绝在训练时误用未经人形训练的 CNN 或 GRU。低层仍是冻结的三技能，控制 50 Hz，物理 500 Hz。按相机实际能给出的**独立曝光**选择配置。
+
+| 配置 | ToF 与 Planner | 准备时间 | 发出命令后到跳跃、侧移、侧扑关键点 | 两帧到齐后首次可提交的时刻，按曝光起点计 |
+| --- | --- | --- | --- | --- |
+| `standard` | 10 Hz | 200 ms | 440、460、500 ms | 200 或 300 ms |
+| `fast10` | 10 Hz | 100 ms | 340、360、400 ms | 200 或 300 ms |
+| `fast` | 25 Hz | 100 ms | 340、360、400 ms | 120 或 160 ms |
+
+假定发球与第一帧同时，前两帧有效。相机延迟仍为 80–105 ms。25 Hz 下只有延迟恰好 80 ms 才能赶上 120 ms 的决策点，其余通常为 160 ms。四槽 GRU 只读取已交付帧，队列另外容纳 2 或 3 张在途图像。25 Hz 默认每轮采样 40 次决策，保持 1.6 秒，并按时间等效换算 PPO 折扣和 GAE 衰减。训练后仍要验证缩短准备期对低层跟踪和落地的影响。
+
+在 4 m 发球、机身距门线 0.2 m、零曲线残差、105 ms 相机延迟下，侧移、侧扑、跳跃的标称轴向速度预算分别为 `standard` 4.72、4.43、4.64 m/s，`fast10` 5.44、5.06、5.36 m/s，`fast` 6.90、6.33、6.86 m/s。计算用发球点到标称前脚中点拦截面的距离除以最早决策时间与技能关键时长之和。球按匀速直线运动，忽略丢帧、推理开销、选错技能和跟踪误差。采样器的 4–8 m/s 只表示初始朝门速度分量的范围。实际扑救能力看配对评估的 `on_target_by_launch_axial_m_s`，每档宽 1 m/s。
+
+在已配置好下节环境、标定和默认三技能的训练机上，按以下顺序试 10 Hz 设备。先审查采集计划，正式构建时去掉 `--dry-run`。各阶段都用同一个时钟。若只算时间预算，安装了 PyTorch 的项目环境即可。
+
+```bash
+mode=fast10
+bash scripts/ego_fast.sh "$mode" budget --launch-x-m 4
+bash scripts/ego_fast.sh "$mode" prepare --calibration runs/calibration/head_camera.json --dry-run
+bash scripts/ego_fast.sh "$mode" prepare --calibration runs/calibration/head_camera.json
+bash scripts/ego_fast.sh "$mode" smoke --interception-reward
+bash scripts/ego_fast.sh "$mode" probe --interception-reward
+```
+
+确认两轮探测训练中存在有效预测，三个冻结技能和感知模型均保持不变后，可启动独立高层训练。下面的无球测试前半段不加载策略，统计检测与预测。加上 `--checkpoint` 则同时统计固定站姿下每场第一次非等待命令，见 `scenes_with_false_commit` 和 `first_skill`。它不下发动作。
+
+```bash
+bash scripts/ego_fast.sh "$mode" no-ball --seed 8402 --scenes 256
+bash scripts/ego_fast.sh "$mode" train --interception-reward
+bash scripts/ego_fast.sh "$mode" no-ball --seed 91467 --scenes 256 \
+  --checkpoint "runs/planner/ego-50hz-people-$mode/latest.pt"
+```
+
+采集、训练和评估的 Python 入口也可在启动前设置 `SHOUMEN_EGO_TIMING`。未设置时使用 `standard`。新入口的配套模型目录为 `private/ego-50hz-people-$mode`，不会自动覆盖旧模型。配对评估仅比较同配置和同预测器的两份策略，跨配置试验按相同留出种子分别评估。人形比例、无球负样本和留出指标见本文末尾。
+
 ## Isaac Lab 3.1 服务器启动
 
 在 `50-recovery` 的仓库根目录执行。使用 Python 3.12、Newton 1.9 XPBD 和独立 URDF 导入器，训练、采集、配对评估均可无界面运行。旧的 3.0 Kit 环境可以保留。只迁移自视角 Planner，低层训练继续用原环境。
@@ -85,7 +121,7 @@ bash scripts/train_ego_50hz.sh --smoke
 
 ## 时序和训练边界
 
-- ToF 和 Planner 为 10 Hz，每次决策覆盖 5 个 50 Hz 控制周期，每周期 10 个 500 Hz 物理步。跳跃、侧移和侧扑使用的预测时刻由技能关键步加准备期决定。预测器按 22、23、25 个控制步输出，即 440、460、500 ms。旧 30 Hz 预测器会被拒绝。
+- 默认配置的 ToF 和 Planner 为 10 Hz，每次决策覆盖 5 个 50 Hz 控制周期，每周期 10 个 500 Hz 物理步。跳跃、侧移和侧扑使用的预测时刻由技能关键步加准备期决定。预测器按 22、23、25 个控制步输出，即 440、460、500 ms。旧 30 Hz 预测器会被拒绝。
 - 高层使用机身视角深度、IMU、关节反馈以及本地历史与命令状态。球真值用于生成仿真图像、监督标签和环境评分，不进入策略输入。高层每次输出一个技能选择和 13 维连续指令，含双前足距离。预测或执行条件不满足时等待。
 - PPO 期间冻结检测器、预测器和三份 438→12 底层 Actor。沿用高层球场的 `deploy` 随机域和 Dot 的 ToF 扰动。底层可来自 `deploy-wide`，其训练历史与当前球场随机域分别记录。
 
@@ -190,7 +226,7 @@ bash scripts/ego_lab31.sh play --gui-env 0 --gui-speed 0.5 \
 
 ## 有球配对评估
 
-在同一套仿真环境中，选择两份固定的 50 Hz 高层快照。每个种子 256 个环境，各跑 60 次决策。两组使用相同初始射门、相机和扰动记录，并通过空门对照筛选射正。结果见 `comparison.json`，分别看进球、触球、持球、摔倒及未决回合。低层无球命中率不能换算为扑救率。
+在同一套仿真环境中，选择两份固定的 50 Hz 高层快照。每个种子 256 个环境，各跑 6 秒，10 Hz 为 60 次决策，25 Hz 为 150 次。两组使用相同初始射门、相机和扰动记录，并通过空门对照筛选射正。结果见 `comparison.json`，分别看进球、触球、持球、摔倒及未决回合。低层无球命中率不能换算为扑救率。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/eval_ego_pair.py \
@@ -207,3 +243,38 @@ python scripts/eval_ego_pair.py --baseline "$OLD/latest.pt" --candidate "$NEW/la
 ```
 
 在 `comparison.json` 的 `empty_on_target` 下，先比较 `conservative_save`、`goal`、`fall`、`unresolved` 和 `held_at_end`。再查进球前双足同时受力、连续 100 ms 受力及 `directions.left/right`。方向用空门轨迹在指令平面相对出手时前足中点和航向的左右偏差评分，排除中线 ±8 cm 和已过拦截面的球。`timing` 分别记录预测、关键步、前足首次进入目标 10 cm 范围相对空门或实际过面的时差，负数表示早。缺测只报告有效样本数，不能将触球或未进球直接计为扑救。
+
+## 人形干扰与无球误报
+
+在 `50-recovery` 可用 `--people` 开启。默认关闭。按回合抽取空场 30%、单人 45%、双人 25%。人形由头、颈、躯干和四肢的椭球组成，头宽 16–22 cm，高位或低位，半数静止，半数横移。在场地坐标中采样，随实际相机外参、机器人位姿重投影。合成时逐像素取最近轴向 Z，然后加传感器噪声、空洞和丢帧，最后做 32×32 池化。人形只出现在 ToF 内，不参与球路、碰撞和计分，外部第三人称画面不会显示它们。人形位置和遮挡标签不进 Actor、Critic 或预测器。
+
+感知采集时额外将约四分之一的有人场景设为无球，真球静置在镜头后方。无球帧使用全零热图，并屏蔽 GRU 回归。有人遮住球时，只统计未被占据且与球面深度相符的中心采样点。不足 4/9 个支持点的模糊遮挡帧不作正例。正常 PPO 和配对评估保留原发球分布。
+
+**先重新构建 CNN 和 GRU。** 仅在训练 Planner 时加开关会继续使用原来的冻结预测器。示例假定已有同仓库的相机标定和默认三技能目录，构建前可加 `--dry-run` 核对路径。
+
+```bash
+P=private/ego50-people
+bash scripts/ego_lab31.sh prepare --people --output-dir "$P" \
+  --calibration private/ego-50hz/head_camera.json --work-dir runs/ego50-people-data
+args=(--people --predictor "$P/predictor.pt" --calibration "$P/head_camera.json")
+bash scripts/ego_lab31.sh smoke "${args[@]}" --interception-reward
+bash scripts/ego_lab31.sh probe "${args[@]}" --interception-reward
+```
+
+检查 `runs/ego50-people-data/network/report.json` 的 `by_scene`。在独立验证种子上按 5 cm 内定位数减三倍误检数选择置信度阈值，人形模式扩展候选至 0.95。验证时同时看 `people_no_ball.false_alarm_rate`、`people_shot.recall5` 和 `clear_shot.recall5`。另可在装有 Newton/Warp 和 PyTorch 的环境中做无球 CPU 检查。
+
+```bash
+python scripts/probe_people.py --weights "$P/predictor.pt" \
+  --calibration "$P/head_camera.json" --seed 8402 --scenes 256 --frames 10
+```
+
+探针使用固定站姿和平地，每个场景记录一次有无错误预测，包含最后一帧的投递延迟。未提供策略时只验证两帧物理预测门。使用同一预测器的两份高层快照可在 `eval` 加同一组 `"${args[@]}"`，在 `comparison.json` 查看 `split_on_target.people` 和 `clear_pitch`。换预测器后需要用新资产单独训练高层，分别在同种子下评估各自匹配的快照和预测器。不得把新 CNN 直接换入旧 GRU 包。旧的 field26 本地实验有独立的 50 Hz 曝光和 30 Hz 技能协议，不能直接载入本分支的 50 Hz 技能预测器。
+
+### 复核历史 field26 第 2052 轮
+
+`scripts/probe_field26.py` 在独立 CPU 进程中按原 50 Hz 曝光、10 Hz 发布和决策、30 Hz 技能时序执行一秒无球回放。`--compat` 指向归档运行时根目录，`--run-dir` 指向同时含有 `checkpoint.json`、`latest.pt` 和 `predictor.pt` 的归档。可用 `--confirm-detector` 检验同帧第二个 CNN 的否决效果。两者必须同时检出，且三维定位相距不超过 10 cm。原 GRU 始终读取原模型的点和描述子。这个选项仅用于对照，可能降低有球定位召回率。
+
+```bash
+python scripts/probe_field26.py --compat "$COMPAT" --run-dir "$FIELD26" \
+  --calibration "$CAMERA" --confirm-detector "$DETECTOR" --seed 8402 --scenes 256
+```

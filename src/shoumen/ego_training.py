@@ -7,6 +7,7 @@ from io import BytesIO
 import torch
 
 from shoumen import planner_run as runner
+from shoumen.ego_budget import speed_budget
 from shoumen.lab_runtime import configure_headless, is_lab31, open_ego_scene, runtime_info
 from shoumen.learning.planner import SKILLS, make_policy
 from shoumen.learning.policy import PpoConfig
@@ -14,10 +15,13 @@ from shoumen.learning.shot_reward import catch_identity
 from shoumen.perception import ego_camera
 from shoumen.perception.ego_tof import FmnCamera, PROFILE_SEED, RAMP_CONTROLS
 from shoumen.perception.ego_fusion import FORECAST_STEPS
-from shoumen.timing import CONTROLS_PER_STEP, CONTROL_HZ, PLANNER_HZ, PHYSICS_HZ
+from shoumen.ego_clock import CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.timing import CONTROL_HZ, PHYSICS_HZ
 
 
 PROFILE = "dot-ego-tof-keeper50-v1"
+if EGO_TIMING != "standard":
+    PROFILE += f"-{EGO_TIMING}"
 
 
 def init_dot_actor(policy, path, expected_sha=None):
@@ -57,6 +61,8 @@ def restore_camera(camera, checkpoint):
     controls = checkpoint["updates"] * checkpoint["identity"]["rollout_steps"] * CONTROLS_PER_STEP
     camera.steps.fill_(min(controls, RAMP_CONTROLS))
     camera.profile_rng.set_state(checkpoint["tof_rng_state"].cpu())
+    if checkpoint["identity"].get("people"):
+        camera.people.rng.set_state(checkpoint["people_rng_state"].cpu())
 
 
 @torch.inference_mode()
@@ -132,6 +138,10 @@ def preflight(args):
         profile=PROFILE,
         profile_seed=PROFILE_SEED,
         clock_hz=[PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ],
+        ego_timing=EGO_TIMING,
+        preparation_steps=PLANNER_PREPARATION_STEPS,
+        forecast_steps=list(FORECAST_STEPS),
+        nominal_speed_budget=speed_budget(),
         tof_batch=args.tof_batch,
         num_envs=args.num_envs,
         seed=args.seed,
@@ -167,7 +177,7 @@ def preflight(args):
                 rollout_steps=args.rollout_steps, tof_batch=args.tof_batch,
                 device="cuda:0",
                 randomize=True,
-                ppo=asdict(PpoConfig()),
+                ppo=asdict(runner.planner_ppo(PpoConfig())),
             )
         runner._verify_identity(ck["identity"], expected)
         policy.load_state_dict(ck["policy"], strict=True)
@@ -187,6 +197,11 @@ def preflight(args):
                 if any(state[k].shape != param.shape for k in ("exp_avg", "exp_avg_sq")):
                     raise ValueError("Invalid Adam moment shape")
             rng = ck["generator_state"]
+            if ck["identity"].get("people"):
+                args.people = True
+                state = ck.get("people_rng_state")
+                if not torch.is_tensor(state) or state.dtype != torch.uint8 or state.shape != (16,):
+                    raise ValueError("Expected CUDA generator state for people")
             camera_rng = ck.get("tof_rng_state")
             if (rng.dtype != torch.uint8 or rng.shape != (16,) or not torch.is_tensor(camera_rng)
                     or camera_rng.dtype != rng.dtype or camera_rng.shape != rng.shape):
@@ -212,6 +227,7 @@ def preflight(args):
         )
     else:
         report["tof_profile"] = args.tof_profile
+    report["people"] = args.people
     if args.smoke:
         from shoumen.ego_smoke import smoke
 
@@ -269,6 +285,8 @@ def launch(args, command):
                 if app.has_gui or app.is_rendering:
                     raise RuntimeError("Expected a headless Newton simulation with only the native ToF sensor")
             env._camera.training_chunk = args.tof_batch
+            if args.people:
+                env._camera.enable_people(env.scene.env_origins, args.seed)
             if args.mode == "train":
                 runner.train(env, app, args, command)
             else:

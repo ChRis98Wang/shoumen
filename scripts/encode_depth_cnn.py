@@ -9,21 +9,40 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ
 from shoumen.perception.depth_cnn import CNN_PROTOCOL, load_detector
 from shoumen.perception.ego_fusion import FORECAST_STEPS, fusion_layout, fused_history
-from shoumen.timing import PLANNER_HZ
 from shoumen.perception.head_camera import CameraMount
 from shoumen.perception.relative_memory import relative_measurement
+
+
+def delivered_windows(samples, valid, delay):
+    """Match RelativeTrack.slots for each planner decision from frame two onward."""
+    t, n = samples.shape[:2]
+    device = samples.device
+    # The online queue accepts a frame due exactly on the tick (+10 ns tolerance).
+    lag = ((delay.double() - 1e-8) * PLANNER_HZ).ceil().long()
+    decision = torch.arange(2, t, device=device)[None, :, None]
+    slot = decision - lag[:, None, None] + torch.arange(-3, 1, device=device)
+    index = slot.clamp_min(0)
+    rows = torch.arange(n, device=device)[:, None, None]
+    ages = ((decision - index) / PLANNER_HZ).masked_fill(slot < 0, -1.)
+    return fused_history(samples[index, rows], ages, valid[index, rows] & (slot >= 0))
 
 
 @torch.no_grad()
 def encode(source, detector, calibration, out, *, device="cuda"):
     d = torch.load(source, weights_only=True, map_location="cpu", mmap=True)
-    if tuple(d["forecast_steps"]) != FORECAST_STEPS:
+    if tuple(d["forecast_steps"]) != FORECAST_STEPS or d.get("ego_timing", "standard") != EGO_TIMING:
         raise ValueError(f"Collect a fresh dataset at 50 Hz for {FORECAST_STEPS}")
     if d["calibration_sha256"] != sha256(calibration.read_bytes()).hexdigest():
         raise ValueError("Camera calibration mismatch")
     payload = torch.load(detector, weights_only=True, map_location="cpu")
+    people = "people_active" in d
+    if payload.get("ego_timing", "standard") != EGO_TIMING or payload.get("people", False) != people:
+        raise ValueError("CNN and source must match the requested timing and people augmentation")
+    if people and (d["use"][d["no_ball"]].any() or d["key"][d["no_ball"]].any()):
+        raise ValueError("No-ball scenes must never supervise the GRU")
     cnn = load_detector(payload, device, d["calibration_sha256"])
     mount = CameraMount.from_json(calibration)
     t, n = d["depth"].shape[:2]
@@ -34,21 +53,15 @@ def encode(source, detector, calibration, out, *, device="cuda"):
     q = body[..., 3:15] + d["stance"].to(device)
     geom = relative_measurement(xyz, q, body[..., :2], mount)
     raw = torch.cat((geom, body[..., 3:], visual), -1)
-    delay = d["delay"].to(device)
-    rows = torch.arange(n, device=device)[:, None]
-    windows = []
-    for i in range(2, t):
-        newest = i - (delay * PLANNER_HZ).ceil().long()
-        ids = newest[:, None] + torch.arange(-3, 1, device=device)
-        idx = ids.clamp_min(0)
-        ages = ((i-idx) / PLANNER_HZ).masked_fill(ids < 0, -1.)
-        windows.append(fused_history(raw[idx, rows], ages, ok[idx, rows] & (ids >= 0)))
-    x = torch.stack(windows, 1).cpu()
+    x = delivered_windows(raw, ok, d["delay"].to(device)).cpu()
+    if x.shape[:2] != d["y"].shape[:2]:
+        raise ValueError("Forecast labels and exposure windows do not share a timeline")
     if not x.isfinite().all() or not x[..., 36:].any() or x[..., 36:][x[..., 7] == 0].any():
         raise ValueError("Bad CNN descriptor, visibility or padding")
     subset = {k: d[k] for k in ("seed", "nod", "rolling", "delay", "y", "use", "key", "pitch",
                                 "calibration_sha256", "forecast_steps")}
-    subset.update(x=x, protocol=CNN_PROTOCOL, layout=fusion_layout(cnn=True, pooled=cnn.model.pooled), detector=payload,
+    subset.update(x=x, people=people, ego_timing=EGO_TIMING,
+                  protocol=CNN_PROTOCOL, layout=fusion_layout(cnn=True, pooled=cnn.model.pooled), detector=payload,
                   detector_sha256=sha256(detector.read_bytes()).hexdigest())
     out.parent.mkdir(exist_ok=True, parents=True)
     if out.exists():

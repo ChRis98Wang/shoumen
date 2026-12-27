@@ -12,6 +12,7 @@ from torch.nn import functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from shoumen.ego_clock import EGO_TIMING
 from shoumen.perception.depth_cnn import CNN_PROTOCOL, POOL32_PROTOCOL
 from shoumen.perception.ego_fusion import FORECAST_STEPS, FUSED_PROTOCOL, ProprioGRU, fusion_layout
 from shoumen.perception.relative_memory import RelativePredictor, physical_forecast
@@ -23,9 +24,13 @@ def load(path):
     cnn = data.get("protocol") == CNN_PROTOCOL
     pooled = cnn and (data.get("detector") or {}).get("protocol") == POOL32_PROTOCOL
     if (data.get("layout") != fusion_layout(cnn=cnn, pooled=pooled) or data.get("protocol") not in (FUSED_PROTOCOL, CNN_PROTOCOL)
+            or data.get("ego_timing", "standard") != EGO_TIMING
             or data["forecast_steps"] != FORECAST_STEPS or data["x"].shape[-2:] != (4, 52 if cnn else 36)
             or (cnn and not data.get("detector"))):
         raise ValueError("Collect synchronized features and labels with collect_ego_fusion.py")
+    if cnn and (data["detector"].get("people", False) != data.get("people", False)
+                or data["detector"].get("ego_timing", "standard") != EGO_TIMING):
+        raise ValueError("Detector and GRU data differ in timing or people augmentation")
     return data
 
 
@@ -82,6 +87,7 @@ def fit(name, data, batches, seed, out, calibration, detector=None):
     pooled = with_cnn and detector["protocol"] == POOL32_PROTOCOL
     path = out / f"{name}.pt"
     torch.save(dict(model=model.state_dict(), optimizer=optim.state_dict(), variant="gru", seed=seed,
+                    ego_timing=EGO_TIMING, people=(detector or {}).get("people", False),
                     updates=len(batches), forecast_steps=FORECAST_STEPS, calibration_sha256=calibration,
                     protocol=CNN_PROTOCOL if with_cnn else (FUSED_PROTOCOL if with_body else PROTOCOL),
                     layout=fusion_layout(cnn=with_cnn, pooled=pooled) if with_body else None,
@@ -134,6 +140,7 @@ def run(args):
     if len(set(seeds)) != len(seeds) or any(d["calibration_sha256"] != data["calibration_sha256"] for d in tests):
         raise ValueError("Use independent shot seeds with matching calibration")
     if any(d["protocol"] != data["protocol"] or d.get("detector_sha256") != data.get("detector_sha256")
+           or d.get("people", False) != data.get("people", False)
            for d in tests):
         raise ValueError("Train and test require identical sensor protocols and CNN weights")
     blocks = []
@@ -157,7 +164,8 @@ def run(args):
     for test in tests:
         heldout[test["seed"]] = {key: score(test, models, miss) for key, miss in (("normal", False), ("miss", True))}
         print(test["seed"], heldout[test["seed"]]["normal"]["near"], flush=True)
-    report = dict(protocol=data["protocol"], detector_sha256=data.get("detector_sha256"), train_seed=seeds[0], heldout=heldout, steps=args.steps, batch=args.batch,
+    report = dict(ego_timing=EGO_TIMING, people=data.get("people", False),
+                  protocol=data["protocol"], detector_sha256=data.get("detector_sha256"), train_seed=seeds[0], heldout=heldout, steps=args.steps, batch=args.batch,
                   fit_seed=args.seed, training_windows=len(train[0]), checks=checks, command=sys.argv,
                   data_sha256={str(p): sha256(p.read_bytes()).hexdigest() for p in [args.train, *args.test]})
     (args.out / "result.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")

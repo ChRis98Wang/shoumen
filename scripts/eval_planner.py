@@ -1,4 +1,4 @@
-"""Measure how the saved 10 Hz depth planner hands a shot to the 50 Hz controller.
+"""Measure how the saved depth planner hands a shot to the 50 Hz controller.
 
 One randomized shot per lane, scored up to its first terminal event. This
 diagnostic does not use an empty goal, so it does not estimate a save rate.
@@ -19,7 +19,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from shoumen.timing import ACTION_STEPS, CONTROLS_PER_STEP, KEY_STEPS
+from shoumen.ego_clock import CONTROLS_PER_STEP
+from shoumen.timing import ACTION_STEPS, KEY_STEPS
 
 NAMES = ("stand", "sidestep", "dive", "jump")
 KEYS = np.array(KEY_STEPS, dtype=int)

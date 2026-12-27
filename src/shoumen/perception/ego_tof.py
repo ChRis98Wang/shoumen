@@ -7,7 +7,7 @@ import torch
 from shoumen.perception.ego_camera import EgoDepthCamera
 from shoumen.perception.ego_depth import EGO
 from shoumen.perception.planner_camera import _quat_product
-from shoumen.timing import CONTROLS_PER_STEP
+from shoumen.ego_clock import CONTROLS_PER_STEP
 
 PROFILE_SEED = 54672
 RAMP_CONTROLS = 30_000
@@ -38,7 +38,7 @@ class FmnCamera(EgoDepthCamera):
         return torch.rand(shape, device=self.device, generator=self.profile_rng)
 
     def reset(self, time_s, ids):
-        self.buffer.reset(time_s, ids)
+        self._reset_scene(time_s, ids)
         if not self.randomize:
             return
         # Keep Dot's draw order. Each episode holds one light or heavy profile.
@@ -62,7 +62,7 @@ class FmnCamera(EgoDepthCamera):
         self.rect[ids, 2:] = ((0.02 + 0.02 * s) * p[:, 13]).sqrt()[:, None]
 
     def _measure_chunks(self, raw, ids):
-        # PlannerEnv acquires all lanes once every five controls. Extra indexed
+        # PlannerEnv acquires all lanes once per decision. Extra indexed
         # captures on reset take zero simulation time, even for a full reset.
         if self.randomize and ids is None:
             self.steps.add_(CONTROLS_PER_STEP).clamp_max_(RAMP_CONTROLS)

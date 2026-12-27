@@ -8,7 +8,8 @@ from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND
 from shoumen.learning.policy import Policy, PpoConfig, compute_gae, ppo_update
 from shoumen.learning.shot_reward import can_submit
 from shoumen.tasks.goalkeeper_direct.config.t1 import PLANNER_TASK_ID as TASK_ID
-from shoumen.timing import CONTROL_HZ, CONTROLS_PER_STEP as CONTROLS_PER_STEP, PLANNER_HZ as PLANNER_HZ
+from shoumen.ego_clock import CONTROLS_PER_STEP as CONTROLS_PER_STEP, PLANNER_HZ as PLANNER_HZ
+from shoumen.timing import CONTROL_HZ
 
 
 OBS_DIM = 205

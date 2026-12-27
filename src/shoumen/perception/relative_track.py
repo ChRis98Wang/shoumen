@@ -2,11 +2,14 @@
 
 from hashlib import sha256
 from io import BytesIO
+from math import ceil
 from pathlib import Path
 
 import torch
 from torch.nn.functional import one_hot
 
+from shoumen.ego_clock import EGO_TIMING
+from shoumen.perception.ego_depth import EGO
 from shoumen.learning.front_pair import append_gap_observation
 from shoumen.learning.observations import planner_observation
 from shoumen.perception.depth_cnn import CHANNELS, CNN_PROTOCOL, POOL32_PROTOCOL, load_detector
@@ -20,7 +23,7 @@ PROTOCOL = "relative-grip-preview-v2"
 
 
 class RelativeTrack:
-    """Store six captures, allowing two pending exposures and four delivered slots."""
+    """Keep four delivered exposures plus all captures in flight."""
 
     def __init__(self, count, device, predictor_path):
         raw = Path(predictor_path).read_bytes()
@@ -32,6 +35,11 @@ class RelativeTrack:
         if (pt.get("variant") != "gru" or tuple(pt.get("forecast_steps", ())) != FORECAST_STEPS
                 or self.protocol not in (PROTOCOL, FUSED_PROTOCOL, CNN_PROTOCOL)):
             raise ValueError(f"Use a versioned relative GRU trained for {FORECAST_STEPS} controls at 50 Hz")
+        detector = pt.get("detector") or {}
+        self.people_trained = pt.get("people") is True and detector.get("people") is True
+        if (pt.get("ego_timing", "standard") != EGO_TIMING
+                or (self.cnn and detector.get("ego_timing", "standard") != EGO_TIMING)):
+            raise ValueError(f"Expected CNN and GRU trained with SHOUMEN_EGO_TIMING={EGO_TIMING}")
         self.pooled = self.cnn and (pt.get("detector") or {}).get("protocol") == POOL32_PROTOCOL
         if self.fused and pt.get("layout") != fusion_layout(cnn=self.cnn, pooled=self.pooled):
             raise ValueError("Unexpected synchronized GRU feature layout")
@@ -50,9 +58,10 @@ class RelativeTrack:
             # Include the actual image encoder in the frozen-parameter and buffer checks.
             self.predictor.add_module("image_encoder", self.detector.model)
         raw_dim = (RAW_DIM if self.fused else 6) + (CHANNELS if self.cnn else 0)
-        self.samples = torch.zeros(count, 6, raw_dim, device=device)
-        self.visible = torch.zeros(count, 6, device=device, dtype=torch.bool)
-        self.stamp = torch.full((count, 6), -torch.inf, dtype=torch.float64, device=device)
+        capacity = 4 + ceil(max(EGO.delay_s) * EGO.hz)
+        self.samples = torch.zeros(count, capacity, raw_dim, device=device)
+        self.visible = torch.zeros(count, capacity, device=device, dtype=torch.bool)
+        self.stamp = torch.full((count, capacity), -torch.inf, dtype=torch.float64, device=device)
         self.ready = torch.full_like(self.stamp, torch.inf)
         self.last_read = self.stamp[:, 0].clone()
         self._slots = torch.arange(-3, 1, device=device)
@@ -93,7 +102,6 @@ class RelativeTrack:
         return torch.where(fresh[:, None], point, 0.), fresh
 
     def slots(self, now):
-        # At most two pending frames with the configured 80–105 ms delay.
         _, index = self.stamp.masked_fill(self.ready > now + 1e-8, -torch.inf).max(1)
         ids = (index[:, None] + self._slots).clamp_min(0)
         stamps = self.stamp.gather(1, ids)
@@ -114,7 +122,7 @@ class RelativeTrack:
         forecast, ok = self.predictor(x)
         timing = torch.stack((prior[:, 6], last[:, 6], last[:, 5]), -1)
         observed = torch.stack((prior[:, :3], last[:, :3], timing), 1)
-        seen = (last[:, 7] > 0) & (last[:, 6] <= .200001)
+        seen = (last[:, 7] > 0) & (last[:, 6] <= EGO.max_age_s + 1e-6)
         masks = torch.stack(((prior[:, 7] > 0) & seen, seen, seen, ok, ok, ok), 1)
         features = torch.cat((observed, forecast), 1)
         features = torch.where(masks[..., None], features, 0.)

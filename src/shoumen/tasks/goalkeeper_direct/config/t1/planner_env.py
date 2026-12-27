@@ -1,4 +1,4 @@
-"""10 Hz goalkeeper decisions executed by frozen, 50 Hz T1 skills in Newton."""
+"""Goalkeeper decisions executed by frozen, 50 Hz T1 skills in Newton."""
 
 from dataclasses import asdict
 from pathlib import Path
@@ -24,7 +24,8 @@ from shoumen.learning.shot_reward import (
 )
 from shoumen.play_skills import PREPARED_RUN, load_skill_actors
 from shoumen.sim.gpu_physics import T1GPUStep
-from shoumen.timing import ACTIVE_STEPS, CONTROL_HZ, CONTROLS_PER_STEP, PHYSICS_HZ, PLANNER_HZ
+from shoumen.ego_clock import CONTROLS_PER_STEP, PLANNER_HZ
+from shoumen.timing import ACTIVE_STEPS, CONTROL_HZ, PHYSICS_HZ
 from shoumen.soccer.shooting import sample_shots
 
 from .planner_pitch import PlannerPitchEnv, PlannerPitchEnvCfg
@@ -344,7 +345,7 @@ class PlannerEnv(PlannerPitchEnv):
         ended = torch.zeros_like(self.scored)
         fell_during = torch.zeros_like(ended)
         invalid_during = torch.zeros_like(ended)
-        # All worlds advance five controls. Keep event evidence only through
+        # All worlds advance one decision. Keep event evidence only through
         # each lane's first terminal control, before the automatic reset.
         shot_ticks = torch.zeros_like(self.goal_tick)
         robot_ticks = torch.zeros_like(self.robot_touch_tick)

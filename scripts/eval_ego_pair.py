@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from shoumen.ego_assets import DEFAULT_CALIBRATION, DEFAULT_LOW_LEVEL, DEFAULT_PREDICTOR
-from shoumen.ego_score import N_ENVS, SEEDS, STEPS, counts, require, score
+from shoumen.ego_clock import EGO_TIMING
+from shoumen.ego_score import N_ENVS, SEEDS, STEPS, axial_speed_groups, counts, require, score
 
 
 LAUNCHER = ROOT / "scripts/ego_planner.py"
@@ -43,7 +44,7 @@ def _capture(seed_dir, seed, arm, checkpoint, assets, reference=None):
     ]
     if reference is not None:
         command.extend(("--reference", str(reference)))
-    _write(seed_dir / f"{arm}_launch.json", dict(command=command, checkpoint_sha256=_digest(checkpoint)))
+    _write(seed_dir / f"{arm}_launch.json", dict(command=command, ego_timing=EGO_TIMING, checkpoint_sha256=_digest(checkpoint)))
     with (seed_dir / f"{arm}.log").open("x", encoding="utf-8") as log:
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
     analysis = capture / "analysis"
@@ -51,6 +52,8 @@ def _capture(seed_dir, seed, arm, checkpoint, assets, reference=None):
     audit = _read(analysis / "pair_checks.json")
     required = {"pos", "vel", "spin", "first_image_features", "obs", "_sensor_bias", "_action_delay", "_gain",
                 "steps", "scale", "sigma", "rect", "holes", "miss"}
+    if "--people" in assets:
+        required.add("people_layout")
     require(audit["A_rng_archive_checked_decisions"] == STEPS and required <= set(audit["empty_fixture_exact_fields"]),
             f"{capture}: incomplete fixture or A replay")
     if reference is not None:
@@ -86,6 +89,7 @@ def _on_target(baseline, candidate, predicate):
 
 def main():
     parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--people", action="store_true", help="Use identical mixed human distractors for both arms")
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--out-dir", required=True, type=Path, help="New output directory")
@@ -108,6 +112,8 @@ def main():
         "--calibration", str(args.calibration.resolve()),
         "--tof-profile", args.tof_profile,
     ]
+    if args.people:
+        assets.append("--people")
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
     hashes = {path: _digest(path) for path in (baseline, candidate)}
@@ -126,7 +132,7 @@ def main():
     total = compare(old_shots, new_shots)
     require(total["baseline"]["empty_on_target_n"] > 480, "Fewer than 481 verified on-target shots")
     report = dict(
-        tof_profile=args.tof_profile,
+        tof_profile=args.tof_profile, ego_timing=EGO_TIMING,
         per_seed=per_seed,
         all=total,
         empty_on_target=_on_target(old_shots, new_shots, lambda row: True),
@@ -146,6 +152,16 @@ def main():
             )
         },
     )
+    old_groups, new_groups = axial_speed_groups(old_shots), axial_speed_groups(new_shots)
+    require(old_groups.keys() == new_groups.keys(), "Different shot speed bins")
+    report["on_target_by_launch_axial_m_s"] = {
+        name: _on_target(group, new_groups[name], lambda row: True)
+        for name, group in old_groups.items()
+    }
+    if args.people:
+        for present in (True, False):
+            name = "people" if present else "clear_pitch"
+            report["split_on_target"][name] = _on_target(old_shots, new_shots, lambda row: row["people"] == present)
     _write(out / "comparison.json", report)
     result = report["empty_on_target"]
     print(f"{result['baseline']['n']} paired shots on target")

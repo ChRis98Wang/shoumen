@@ -5,25 +5,48 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sys
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from shoumen.ego_clock import EGO_TIMING
 from shoumen.perception.depth_cnn import DepthCNN, NeuralBallDetector, STRIDE
 from shoumen.perception.ego_depth import EGO, DepthBallDetector
 from shoumen.soccer.shooting import BALL
 
 
-def load(path):
+class PeopleLabels(NamedTuple):
+    active: torch.Tensor
+    no_ball: torch.Tensor
+    cap_occluded: torch.Tensor
+
+
+def load(path, *, device="cuda", require_people=False):
     d = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
-    return (d["depth"].flatten(0, 1).cuda(), d["optical_label"].reshape(-1, 3).cuda(),
-            d["received"].flatten().cuda(), d["seed"], d["calibration_sha256"])
+    if d.get("ego_timing", "standard") != EGO_TIMING:
+        raise ValueError(f"Collect CNN frames using timing {EGO_TIMING}")
+    t, n = d["depth"].shape[:2]
+    labels = None
+    fields = ("people_active", "no_ball", "cap_occluded")
+    if require_people or d.get("people", False) or any(key in d for key in fields):
+        if any(key not in d or d[key].dtype != torch.bool or d[key].shape != shape
+               for key, shape in zip(fields, ((n,), (n,), (t, n, 9)))):
+            raise ValueError("Collect --people data with scene flags and nine occlusion flags per frame")
+        if require_people and (not d["no_ball"].any() or (d["no_ball"] & ~d["people_active"]).any()
+                               or not (d["people_active"] & ~d["no_ball"]).any()):
+            raise ValueError("--people requires populated scenes both with a ball and without one")
+        labels = PeopleLabels(d["people_active"].repeat(t).to(device), d["no_ball"].repeat(t).to(device),
+                              d["cap_occluded"].flatten(0, 1).to(device))
+    frames = (d["depth"].flatten(0, 1).to(device), d["optical_label"].reshape(-1, 3).to(device),
+              d["received"].flatten().to(device), d["seed"], d["calibration_sha256"])
+    return frames if labels is None else (*frames, labels)
 
 
-def screens(depth, xyz):
-    """Optical labels for supervision/scoring only. Require observed central cap support."""
+def cap_pixels(xyz):
+    """Share the nine central cap pixels between optical supervision and occlusion capture."""
     fx, fy, cx, cy = EGO.intrinsics
     x, y, z = xyz.unbind(1)
     u = x * fx / z.clamp_min(.1) + cx
@@ -32,18 +55,31 @@ def screens(depth, xyz):
     offset = radius[:, None] * z.new_tensor([-.33, 0., .33])
     col = (u[:, None] + offset).round().long().clamp(0, EGO.width-1)
     row = (v[:, None] + offset).round().long().clamp(0, EGO.height-1)
-    index = row[:, :, None] * EGO.width + col[:, None, :]
-    patch = depth.flatten(1).gather(1, index.flatten(1)).float()
+    return u, v, radius, (row[:, :, None] * EGO.width + col[:, None, :]).flatten(1)
+
+
+def screens(depth, xyz, people=None):
+    """Optical labels for supervision/scoring only. Require observed central cap support."""
+    u, v, radius, index = cap_pixels(xyz)
+    z = xyz[:, 2]
+    patch = depth.flatten(1).gather(1, index).float()
     cap = z - BALL.radius * z / xyz.norm(dim=-1).clamp_min(.1)
     in_view = (z > .35) & (z < 5.1) & (u >= 0) & (u < EGO.width) & (v >= 0) & (v < EGO.height)
-    visible = in_view & (((patch - cap[:, None]).abs() < .080).sum(1) >= 4)
+    support = (patch - cap[:, None]).abs() < .080
     absent = (z < .12) | (u < -1.5*radius) | (u > EGO.width+1.5*radius) | (v < -1.5*radius) | (v > EGO.height+1.5*radius)
+    if people is not None:
+        # Nearby heads can pass the depth tolerance. Do not label those pixels as ball.
+        support &= ~people.cap_occluded
+        in_view &= ~people.no_ball
+        absent |= people.no_ball
+    visible = in_view & (support.sum(1) >= 4)
     return u, v, radius, visible, absent
 
 
 def supervision(data, model):
     z, xyz = data[:2]
-    u, v, radius, usable, absent = screens(z, xyz)
+    people = data[5] if len(data) > 5 else None
+    u, v, radius, usable, absent = screens(z, xyz, people)
     h, w = model.output_hw
     sy, sx = torch.meshgrid(torch.arange(h, device=z.device), torch.arange(w, device=z.device), indexing="ij")
     if model.pooled:
@@ -54,7 +90,10 @@ def supervision(data, model):
         wx = wy = (.42 * radius).clamp(3.1, 11.)
     r2 = ((sx-u[:, None, None])/wx[:, None, None]).square() + ((sy-v[:, None, None])/wy[:, None, None]).square()
     target = torch.exp(-.5*r2) * usable[:, None, None]
-    return target.half(), (usable | absent).nonzero().flatten()
+    rows = usable | absent
+    if people is not None:
+        rows &= data[2]
+    return target.half(), rows.nonzero().flatten()
 
 
 def corrupted(depth, gen, factor):
@@ -68,19 +107,19 @@ def corrupted(depth, gen, factor):
 def fit(data, args):
     depth = data[0]
     torch.manual_seed(args.seed)
-    gen = torch.Generator(device="cuda").manual_seed(args.seed)
-    model = DepthCNN(pooled=not args.native_resolution).cuda().to(memory_format=torch.channels_last)
+    gen = torch.Generator(device=depth.device).manual_seed(args.seed)
+    model = DepthCNN(pooled=not args.native_resolution).to(device=depth.device, memory_format=torch.channels_last)
     target, rows = supervision(data, model)
     opt = torch.optim.AdamW(model.parameters(), lr=.002, weight_decay=.0001)
     initial = [p.detach().clone() for p in model.parameters()]
     losses = []
     for step in range(args.steps):
-        idx = rows[torch.randint(len(rows), (args.batch,), generator=gen, device="cuda")]
+        idx = rows[torch.randint(len(rows), (args.batch,), generator=gen, device=depth.device)]
         images = depth[idx].float()
         if step % 2:
             images = corrupted(images, gen, 1.)
         gt = target[idx].float()
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=depth.is_cuda):
             logits, _ = model(model.prepare(images[:, None]).contiguous(memory_format=torch.channels_last))
         logits = logits.float()
         prob = logits.sigmoid()
@@ -102,12 +141,13 @@ def fit(data, args):
 
 @torch.no_grad()
 def score(data, model, thresholds, noise):
-    gen = torch.Generator(device="cuda").manual_seed(321 + data[3])
     d, xyz, received = data[:3]
-    *_, visible, absent = screens(d, xyz)
+    gen = torch.Generator(device=d.device).manual_seed(321 + data[3])
+    people = data[5] if len(data) > 5 else None
+    *_, visible, absent = screens(d, xyz, people)
     visible &= received
     absent &= received
-    dets = {"geometry": DepthBallDetector("cuda")}
+    dets = {"geometry": DepthBallDetector(d.device)}
     dets.update({str(t): NeuralBallDetector(model, t) for t in thresholds})
     preds = {k: [] for k in dets}
     for frame in d.split(128):
@@ -128,38 +168,56 @@ def score(data, model, thresholds, noise):
                             outlier=int((ok & ~hits).sum()), false_alarm=int((absent & valid).sum()),
                             median_cm=float(100*err[ok].median()) if ok.any() else None,
                             p90_cm=float(100*err[ok].quantile(.9)) if ok.any() else None)
+        if people is not None:
+            groups = {}
+            for who, active in (("people", people.active), ("clear", ~people.active)):
+                for kind, lanes in (("no_ball", people.no_ball), ("shot", ~people.no_ball)):
+                    mask = active & lanes & received
+                    positives, negatives = int((mask & visible).sum()), int((mask & absent).sum())
+                    localized = int((mask & hits).sum())
+                    false = int((mask & absent & valid).sum())
+                    groups[f"{who}_{kind}"] = dict(
+                        received=int(mask.sum()), visible=positives, absent=negatives,
+                        localized5=localized, recall5=localized / positives if positives else None,
+                        false_alarm=false, false_alarm_rate=false / negatives if negatives else None)
+            report[name]["by_scene"] = groups
     return report
 
 
 def main(args):
     args.out.mkdir(parents=True, exist_ok=False)
-    data = load(args.train)
-    train_seed, calibration = data[3:]
+    data = load(args.train, require_people=args.people)
+    if not args.people and len(data) > 5:
+        raise ValueError("Use --people to train and validate a detector on human distractors")
+    train_seed, calibration = data[3:5]
     model, curve = fit(data, args)
     del data
-    val = load(args.validation)
+    val = load(args.validation, require_people=args.people)
     if val[3] == train_seed or val[4] != calibration:
         raise ValueError("Choose independent validation shots with the training calibration")
-    thresholds = (.15, .30, .50)
+    # With hard negatives the optimum may be above the legacy search ceiling.
+    # Select only on the independent validation seed. Keep the old sweep intact.
+    thresholds = (.15, .30, .50, .60, .70, .80, .90, .95) if args.people else (.15, .30, .50)
     val_rows = [score(val, model, thresholds, noisy) for noisy in (False, True)]
     def utility(t):
         return sum(r[str(t)]["localized5"] - 3 * r[str(t)]["false_alarm"] for r in val_rows)
     best = max(thresholds, key=utility)
     path = args.out / "detector.pt"
-    torch.save(dict(protocol=model.protocol, model=model.state_dict(), threshold=best, seed=args.seed,
+    metadata = dict(people=args.people, ego_timing=EGO_TIMING)
+    torch.save(dict(**metadata, protocol=model.protocol, model=model.state_dict(), threshold=best, seed=args.seed,
                     calibration_sha256=calibration, steps=args.steps), path)
     restored = DepthCNN(pooled=model.pooled).cuda().to(memory_format=torch.channels_last)
     restored.load_state_dict(torch.load(path, map_location="cuda", weights_only=True)["model"])
     restored.eval().requires_grad_(False)
     z = model.prepare(val[0][:32, None].float())
     torch.testing.assert_close(restored(z)[0], model(z)[0], atol=0, rtol=0)
-    summary = dict(protocol=model.protocol, input_hw=model.input_hw, steps=args.steps, batch=args.batch, command=sys.argv, train=train_seed, validation=val[3],
+    summary = dict(**metadata, protocol=model.protocol, input_hw=model.input_hw, steps=args.steps, batch=args.batch, command=sys.argv, train=train_seed, validation=val[3],
                    calibration_sha256=calibration, loss_curve=curve, threshold=best,
                    parameters=sum(p.numel() for p in model.parameters()), validation_rows=val_rows, tests={},
                    detector_sha256=sha256(path.read_bytes()).hexdigest())
     del val
     for file in args.test:
-        test = load(file)
+        test = load(file, require_people=args.people)
         if test[3] in (train_seed, summary["validation"], *summary["tests"]) or test[4] != calibration:
             raise ValueError("Invalid test split")
         summary["tests"][test[3]] = [score(test, restored, [best], noisy) for noisy in (False, True)]
@@ -176,6 +234,7 @@ if __name__ == "__main__":
     p.add_argument("--test", type=Path, nargs="*", default=[])
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--native-resolution", action="store_true", help="Reproduce the older native-resolution ablation")
+    p.add_argument("--people", action="store_true", help="Require human distractor labels in all datasets")
     p.add_argument("--steps", type=int, default=600)
     p.add_argument("--batch", type=int, default=64)
     p.add_argument("--seed", type=int, default=41)

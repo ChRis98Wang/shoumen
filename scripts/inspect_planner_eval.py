@@ -12,7 +12,8 @@ if __package__:
 else:
     from eval_planner import KEYS, NAMES, sha, summarize
 
-from shoumen.timing import CONTROL_HZ, PHYSICS_HZ, PLANNER_HZ
+from shoumen.ego_clock import PLANNER_HZ
+from shoumen.timing import CONTROL_HZ, PHYSICS_HZ
 
 
 def command_readiness(rows):

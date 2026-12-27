@@ -340,15 +340,16 @@ class FakePlannerEnv:
     device = "cpu"
     low_level_directory = Path("frozen")
 
-    def __init__(self, root):
+    def __init__(self, root, *, training=None):
+        training = training or {}
         self.cfg = FakeConfig(root / "predictor.pt", root / "camera.json")
         self.cfg.calibration.write_text("{}")
         calibration = sha256(self.cfg.calibration.read_bytes()).hexdigest()
         torch.save(dict(
-            protocol=CNN_PROTOCOL, variant="gru", forecast_steps=FORECAST_STEPS,
+            **training, protocol=CNN_PROTOCOL, variant="gru", forecast_steps=FORECAST_STEPS,
             calibration_sha256=calibration, layout=fusion_layout(cnn=True, pooled=True),
             model=ProprioGRU(cnn=True).state_dict(),
-            detector=dict(protocol=POOL32_PROTOCOL, model=DepthCNN().state_dict(),
+            detector=dict(**training, protocol=POOL32_PROTOCOL, model=DepthCNN().state_dict(),
                           calibration_sha256=calibration, threshold=.5),
         ), self.cfg.predictor_path)
         self._track = RelativeTrack(self.num_envs, self.device, self.cfg.predictor_path)

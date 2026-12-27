@@ -11,6 +11,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from shoumen.ego_clock import EGO_TIMING
 from shoumen.onboard import ACTOR_FORMAT, _load_actor
 from shoumen.perception.relative_track import RelativeTrack
 
@@ -37,10 +38,12 @@ def _inference_pair(saved, track, actor):
     # At load time it expects the two models in separate state dictionaries.
     gru = {k: v for k, v in track.predictor.state_dict().items() if not k.startswith("image_encoder.")}
     cnn = track.detector.model
+    metadata = dict(ego_timing=EGO_TIMING, people=track.people_trained)
     predictor = _serialize(dict(
+        **metadata,
         model=gru, variant="gru", forecast_steps=identity["forecast_steps"],
         calibration_sha256=track.calibration_sha256, protocol=track.protocol, layout=identity["fused_sensors"],
-        detector=dict(protocol=cnn.protocol, model=cnn.state_dict(), threshold=track.detector.threshold,
+        detector=dict(**metadata, protocol=cnn.protocol, model=cnn.state_dict(), threshold=track.detector.threshold,
                       calibration_sha256=track.calibration_sha256),
     ))
     source = original.get("source_predictor_sha256") if saved["format"] == ACTOR_FORMAT else None
@@ -62,8 +65,11 @@ def pack(checkpoint, output):
     files = {"README.md": (ROOT / "docs/ONBOARD.md").read_bytes(),
              "LICENSE": (ROOT / "LICENSE").read_bytes(),
              **_inference_pair(saved, track, actor)}
+    if EGO_TIMING != "standard":
+        files["README.md"] = (f"本包在导入 shoumen 前需设置 `export SHOUMEN_EGO_TIMING={EGO_TIMING}`。\n\n".encode()
+                              + files["README.md"])
     modules = {
-        "": ("onboard", "timing", "keeper_export", "low_level_replay"),
+        "": ("onboard", "ego_clock", "timing", "keeper_export", "low_level_replay"),
         "assets": ("t1_joints",),
         "learning": ("bezier", "front_pair", "imitation", "motion", "observations"),
         "soccer": ("shooting",),

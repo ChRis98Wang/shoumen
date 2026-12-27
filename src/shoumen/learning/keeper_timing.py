@@ -11,7 +11,8 @@ from shoumen.learning.front_pair import decode_midpoint_curves, midpoint_curve_t
 from shoumen.perception.ego_depth import EGO
 from shoumen.perception.ego_fusion import FORECAST_STEPS
 from shoumen.perception.relative_track import forecast_ready
-from shoumen.timing import ACTION_STEPS, CONTROL_HZ, KEY_STEPS, PLANNER_HZ, PREPARATION_STEPS
+from shoumen.ego_clock import PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, KEY_STEPS
 
 
 @dataclass(frozen=True)
@@ -45,7 +46,7 @@ class KeeperTiming:
     def __init__(self, device):
         # The predictor is time ordered (jump, sidestep, dive), unlike action IDs.
         self.horizons = torch.tensor(FORECAST_STEPS, device=device) / CONTROL_HZ
-        self.slot = torch.tensor([0] + [FORECAST_STEPS.index(PREPARATION_STEPS + step)
+        self.slot = torch.tensor([0] + [FORECAST_STEPS.index(PLANNER_PREPARATION_STEPS + step)
                                         for step in KEY_STEPS[1:]], device=device)
         self.tables = midpoint_curve_tables(self.horizons)
         phases = [step / ACTION_STEPS for step in KEY_STEPS]

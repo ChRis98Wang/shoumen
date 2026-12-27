@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from shoumen.assets.t1_joints import STANDING
+from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
 from shoumen.learning.front_pair import GAP_DEFAULT_M, append_gap_observation, decode_gap
 from shoumen.learning.observations import planner_observation
 from shoumen.learning.planner import INTERCEPT_VALID, LAST_SKILL, make_policy
@@ -21,15 +22,22 @@ from test_ego_depth import render_sphere
 
 @pytest.fixture
 def bundle(tmp_path):
+    return make_bundle(tmp_path)
+
+
+def make_bundle(tmp_path, *, calibration_sha256="c"*64):
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         torch.manual_seed(1044)
         net = DepthCNN()
         net.heatmap.weight.zero_()
         net.heatmap.bias.fill_(30.)
-        detector = dict(protocol=net.protocol, model=net.state_dict(), calibration_sha256="c"*64, threshold=.5)
+        detector = dict(protocol=net.protocol, model=net.state_dict(), calibration_sha256=calibration_sha256, threshold=.5)
         layout = fusion_layout(cnn=True, pooled=True)
         predictor = dict(model=ProprioGRU(cnn=True).state_dict(), detector=detector, variant="gru",
-                         layout=layout, protocol=CNN_PROTOCOL, forecast_steps=FORECAST_STEPS, calibration_sha256="c"*64)
+                         layout=layout, protocol=CNN_PROTOCOL, forecast_steps=FORECAST_STEPS, calibration_sha256=calibration_sha256)
+        if EGO_TIMING != "standard":
+            for stage in (predictor, detector):
+                stage.update(ego_timing=EGO_TIMING, people=True)
         path = tmp_path / "predictor.pt"
         torch.save(predictor, path)
         policy = make_policy((0, 1, 3), ego_depth=True)
@@ -40,12 +48,12 @@ def bundle(tmp_path):
                         observation_protocol="relative-depth-pool32-proprio-gru-v4",
                         action_protocol="wait-for-relative-forecast-conditional-command-v1",
                         skills=[0, 1, 3], obs_dim=205, action_dim=14, continuous_action_dim=13, activation="ELU",
-                        planner_hz=10, control_hz=50, physics_hz=500, predictor_shape=[4, 52], forecast_steps=list(FORECAST_STEPS),
+                        planner_hz=PLANNER_HZ, control_hz=50, physics_hz=500, predictor_shape=[4, 52], forecast_steps=list(FORECAST_STEPS),
                         predictor_sha256=sha256(path.read_bytes()).hexdigest(), predictor_protocol=CNN_PROTOCOL,
-                        fused_sensors=layout, calibration_sha256="c"*64, gap_command_m=[.2, .3],
-                        catch=dict(preparation_steps=10))
+                        fused_sensors=layout, calibration_sha256=calibration_sha256, gap_command_m=[.2, .3],
+                        catch=dict(preparation_steps=PLANNER_PREPARATION_STEPS))
         checkpoint = tmp_path / "latest.pt"
-        torch.save(dict(format="shoumen-planner-ppo-v1", identity=identity, policy=policy.state_dict()), checkpoint)
+        torch.save(dict(format="shoumen-planner-ppo-v1", updates=1, identity=identity, policy=policy.state_dict()), checkpoint)
         return checkpoint, policy.eval()
 
 

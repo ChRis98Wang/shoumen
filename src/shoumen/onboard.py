@@ -7,7 +7,10 @@ import torch
 from torch import nn
 
 from shoumen.assets.t1_joints import STANDING
-from shoumen.timing import ACTION_STEPS, CONTROL_HZ, CONTROLS_PER_STEP, PHYSICS_HZ, PLANNER_HZ, PREPARATION_STEPS
+from shoumen.ego_clock import CONTROLS_PER_STEP, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.timing import ACTION_STEPS, CONTROL_HZ, PHYSICS_HZ
+from shoumen.keeper_export import restore_actors
+from shoumen.low_level_replay import KeeperReplay
 from shoumen.learning.front_pair import GAP_DEFAULT_M, GAP_MAX_M, GAP_MIN_M, decode_gap
 from shoumen.perception.depth_cnn import CHANNELS
 from shoumen.perception.ego_depth import EGO
@@ -66,7 +69,7 @@ def _load_actor(saved, track, device):
     for key, value in expected.items():
         if identity.get(key) != value:
             raise ValueError(f"Incompatible egocentric Planner field: {key}")
-    if identity["catch"]["preparation_steps"] != PREPARATION_STEPS:
+    if identity["catch"]["preparation_steps"] != PLANNER_PREPARATION_STEPS:
         raise ValueError("Mismatched skill preparation clock")
     with torch.random.fork_rng(devices=[]):
         return _Actor(saved["policy"], identity["skills"]).to(device)
@@ -195,5 +198,21 @@ class EgocentricPlanner:
             self._skill = action[:, 0].long()
             self._coefficients = action[:, 1:13].clone()
             self._gap = decode_gap(action[:, 13])
-            self._start = self._ticks + PREPARATION_STEPS
+            self._start = self._ticks + PLANNER_PREPARATION_STEPS
         return action[0]
+
+
+class _PlannerReplay(KeeperReplay):
+    """Enter the frozen Keeper's preview at the same negative phase as simulation."""
+
+    def _submit(self, request):
+        waiting = self._age is None
+        super()._submit(request)
+        if waiting and self._age is not None:
+            self._age = -PLANNER_PREPARATION_STEPS
+
+
+def load_planner_replay(path, *, low_level_sha256=None):
+    """Load a low-level CPU replay aligned to the selected Planner timing profile."""
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    return _PlannerReplay(restore_actors(payload, low_level_sha256=low_level_sha256))
