@@ -13,13 +13,14 @@ from shoumen.ego_score import (
     fixed_gap_action, require, same_fields, same_people_fixture,
 )
 from shoumen.learning.front_pair import decode_gap, decode_midpoint_curves, front_pair_geometry
+from shoumen.learning.goal_curve import CURVE_PROFILE
 from shoumen.learning.planner import policy_observation
 from shoumen.learning.shot_reward import CATCH
 from shoumen.planner_run import _environment_identity, _load_checkpoint, _verify_identity, make_env_policy
 from shoumen.perception.ego_fusion import FORECAST_STEPS
 from shoumen.perception.ego_tof import RAMP_CONTROLS
 from shoumen.timing import ACTIVE_STEPS, PHYSICS_HZ
-from shoumen.soccer.shooting import sample_shots
+from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH, sample_shots
 
 
 def _cpu(value):
@@ -65,6 +66,9 @@ def _fixture(env, obs):
     if cam.people is not None:
         fixture["people_layout"] = cam.people.layout
     result = {key: _cpu(value) for key, value in fixture.items()}
+    # The paired replay checks this metadata along with all sampled initial states.
+    result.update(goal_width_m=np.array(GOAL_WIDTH), goal_height_m=np.array(GOAL_HEIGHT),
+                  curve_profile=np.array(CURVE_PROFILE))
     if cam.people is not None and getattr(cam.people, "walking", False):
         result["walking_people"] = np.array(True)
     if EGO_TIMING != "standard":
@@ -179,6 +183,7 @@ def play(env, app, args):
     ckpt = _load_checkpoint(args.checkpoint)
     _verify_identity(ckpt["identity"], _environment_identity(env))
     _stamp(out, "checkpoint", update=ckpt["updates"], seed=args.seed, path=str(args.checkpoint),
+           goal_width_m=GOAL_WIDTH, goal_height_m=GOAL_HEIGHT, curve_profile=CURVE_PROFILE,
            tof_profile=args.tof_profile, ego_timing=EGO_TIMING, fixed_gap_m=fixed_gap_m, people_ab_arm=people_ab_arm)
     policy = make_env_policy(env, tuple(ckpt["identity"]["skills"])).eval()
     policy.load_state_dict(ckpt["policy"])

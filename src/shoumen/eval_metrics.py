@@ -11,10 +11,13 @@ from shoumen.evaluate_skills import (
     CONTROL_HZ, SKILL_IDS, SKILL_STEPS, Sample, SkillCriteria, front_key_pose_hit,
     summarize_episode, summarize_side,
 )
+from shoumen.learning.bezier import bezier
 from shoumen.learning.bezier_metrics import TOLERANCE_M
 from shoumen.learning.front_pair import ALIGNMENT_TOLERANCE_M, GAP_TOLERANCE_M
 from shoumen.learning.grip_v2 import GRIP
 from shoumen.learning.motion import SKILL_NAMES
+from shoumen.soccer.goal_regions import GOAL_REGIONS, LEGACY_GOAL, goal_region
+from shoumen.soccer.shooting import BALL, GOAL_BALL_Y_MAX, GOAL_BALL_Z_MAX, GOAL_HEIGHT, GOAL_WIDTH
 from shoumen.timing import KEY_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, PREPARATION_STEPS
 
 FAILURES = (None, "fall", "self_contact", "tracking_error", "simulation_invalid")
@@ -22,6 +25,20 @@ STAGES = ("wait", "skill", "recover")
 CRITERIA = SkillCriteria()
 JOINTS = tuple(f"{leg}_{joint}" for leg in ("FL", "FR", "RL", "RR") for joint in ("HIP_ROLL", "HIP_PITCH", "KNEE"))
 ERROR_COLUMNS = tuple(f"error_{step:02d}_m" for step in range(1, SKILL_STEPS + 1))
+COMMAND_REGIONS = tuple(r for r in GOAL_REGIONS if r != "unknown") + ("outside_opening",)
+
+
+def key_target_region(target):
+    """Project a ground-referenced midpoint command onto the goal YZ bounds.
+
+    A low-level trial has no ball. Keep the assigned region even on a failure
+    before the skill starts. Allow for FP32 rounding at the outer tangents.
+    """
+    _, y, z = target
+    tol = 1e-6
+    if abs(y) > GOAL_BALL_Y_MAX + tol or not BALL.radius - tol <= z <= GOAL_BALL_Z_MAX + tol:
+        return "outside_opening"
+    return goal_region(target)
 
 
 def recovery_stats(recovered, clean_timeout):
@@ -175,8 +192,11 @@ def score_batch(cfg, trace, spec):
             recovered, failure, terminated, truncated, end, CRITERIA,
         )
         key = KEY_STEPS[skill]
+        target = bezier(cfg["points"][i], key / SKILL_STEPS)[0]
+        midpoint = None
         pose = None
         if len(errors) >= key:
+            midpoint = trace["toe_xyz_m"][i, start + key - 1].mean(axis=0)
             pose = {k: float(trace["pair_gap_" + k][i, start + key - 1]) for k in
                     ("error_m", "actual_m", "target_m", "signed_lateral_m", "misalignment_m")}
         pair_hit = front_key_pose_hit(skill, pose)
@@ -217,6 +237,11 @@ def score_batch(cfg, trace, spec):
                    active_return=float(trace["reward"][i, active].sum(dtype=np.float64)),
                    recovery_return=float(trace["reward"][i, start+SKILL_STEPS:stop].sum(dtype=np.float64)))
         row.update(recovery_stats(recovered, truncated))
+        row.update(key_target_region=key_target_region(target),
+                   key_hit_and_stable=bool(mid_hit and row["stable_last_second"] and not terminated))
+        for j, axis in enumerate("xyz"):
+            row[f"key_target_{axis}_m"] = float(target[j])
+            row[f"key_midpoint_{axis}_m"] = float(midpoint[j]) if midpoint is not None else None
         row.update(terminal_diagnostics(row, i, end, cfg, trace))
         row["strict_pass"] = bool(row["episode_pass"] and row["combined_key_hit"] and row["stable_last_second"])
         if "initial_yaw_rad" in cfg:
@@ -274,11 +299,30 @@ def _pair_misses(rows):
 
 
 def _rate(rows, name):
-    if any(r.get(name) is None for r in rows):
+    if not rows or any(r.get(name) is None for r in rows):
         return None
     n = len(rows)
     hits = sum(int(r[name]) for r in rows)
     return dict(hits=hits, denominator=n, rate=hits/n, wilson95=wilson(hits, n))
+
+
+def _target_regions(rows):
+    """Use assigned trials for all rates and complete slip windows for distances."""
+    result = {}
+    for name in COMMAND_REGIONS:
+        group = [r for r in rows if r["key_target_region"] == name]
+        slip = [r["landing_contact_slip_m"] for r in group if r["landing_contact_slip_m"] is not None]
+        result[name] = dict(
+            episodes=len(group), measured_key=sum(r["key_error_m"] is not None for r in group),
+            key_hit=_rate(group, "key_hit"), combined_key_hit=_rate(group, "combined_key_hit"),
+            failure=_rate(group, "terminated"), failures=dict(Counter(r["failure"] for r in group if r["failure"])),
+            landing_contact_slip_m=dict(episodes=len(slip), median=statistics.median(slip) if slip else None,
+                                        p95=float(np.quantile(slip, .95)) if slip else None),
+            stable_last_second=_rate(group, "stable_last_second"),
+            key_hit_and_stable=_rate(group, "key_hit_and_stable"),
+            strict_facing_pass=_rate(group, "strict_facing_pass"),
+        )
+    return result
 
 
 def _deployment(rows):
@@ -346,7 +390,7 @@ def summarize(rows):
     first = [r["first_verified_s"] for r in rows if r["verified_once"]]
     return dict(
         episodes=n, metrics=metrics, measured_steps=len(errors), planned_steps=n*SKILL_STEPS,
-        deployment=_deployment(rows), dr_bins=_dr_bins(rows),
+        deployment=_deployment(rows), dr_bins=_dr_bins(rows), by_key_target_region=_target_regions(rows),
         tracking_error_mean_m=statistics.fmean(errors) if errors else None,
         tracking_error_p90_m=float(np.quantile(errors, .9)) if errors else None,
         physical_failures=dict(Counter(r["failure"] for r in rows if r["failure"])),
@@ -376,4 +420,10 @@ def summarize_all(rows):
     if len({v["episodes"] for v in table}) != 1 or sum(v["episodes"] for v in table) != len(rows):
         raise ValueError("Expected equal sample counts in all six groups")
     return dict(overall=summarize(rows), skills=skills, table=table,
+                key_target_reference=dict(goal_width_m=GOAL_WIDTH, goal_height_m=GOAL_HEIGHT,
+                                          legacy_goal_m=LEGACY_GOAL, ball_radius_m=BALL.radius,
+                                          max_abs_y_m=GOAL_BALL_Y_MAX, max_z_m=GOAL_BALL_Z_MAX,
+                                          preparation_ms=1000 * PREPARATION_STEPS / CONTROL_HZ,
+                                          frame="reset heading, origin at initial base projection on ground",
+                                          point="commanded front toe midpoint at skill key step, no ball"),
                 all_sides_accepted=all(v["accepted"] for v in table))

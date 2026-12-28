@@ -91,7 +91,8 @@ def main():
     from shoumen.learning.front_pair import PAIR_REWARD_WEIGHTS, GAP_TOLERANCE_M, ALIGNMENT_TOLERANCE_M
     from shoumen.learning.grip_v2 import reward_settings
     from shoumen.learning.imitation import KEEPER_V1
-    from shoumen.learning.reward_profiles import FIFTY_HZ, clock_identity
+    from shoumen.learning.reward_profiles import FIFTY_HZ, clock_identity, reward_identity
+    from shoumen.learning.goal_curve import CURVE_PROFILE
     from shoumen.play_skills import checkpoint_group, load_skill_actors
 
     torch.set_num_threads(1)
@@ -134,6 +135,8 @@ def main():
         version=NATIVE_PROTOCOL, checkpoint_dir=str(directory), update=update, weights=hashes,
         checkpoint_metadata=meta, urdf=str(args.urdf), asset=asset, batch_plan=plan,
         seed=args.seed, trials_per_side=args.trials_per_side, num_envs=args.num_envs, baseline_curves=args.baseline_curves,
+        evaluation_curve_profile="video_v1" if args.baseline_curves else CURVE_PROFILE,
+        evaluation_reward_sha256=reward_identity(FIFTY_HZ)["reward_profile_sha256"],
         randomize=not args.nominal, suppress_pulse=args.no_pulse, save_traces=args.save_traces,
         device=args.device, gpu=torch.cuda.get_device_name(args.device), physics="Newton XPBD",
         episode_steps=EPISODE_STEPS, **clock_identity(),

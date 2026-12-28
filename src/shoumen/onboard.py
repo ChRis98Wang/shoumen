@@ -11,6 +11,7 @@ from shoumen.ego_clock import CONTROLS_PER_STEP, PLANNER_HZ, PLANNER_PREPARATION
 from shoumen.timing import ACTION_STEPS, CONTROL_HZ, PHYSICS_HZ
 from shoumen.keeper_export import restore_actors
 from shoumen.low_level_replay import KeeperReplay
+from shoumen.learning.goal_curve import CURVE_PROFILE
 from shoumen.learning.front_pair import GAP_DEFAULT_M, GAP_MAX_M, GAP_MIN_M, decode_gap
 from shoumen.perception.depth_cnn import CHANNELS
 from shoumen.perception.ego_depth import EGO
@@ -55,6 +56,8 @@ def _load_actor(saved, track, device):
     if saved.get("format") not in ("shoumen-planner-ppo-v1", ACTOR_FORMAT) or not track.pooled:
         raise ValueError("Expected a Planner checkpoint and a frozen 32x32 CNN/GRU")
     identity = saved["identity"]
+    if identity.get("curve_profile", "legacy") != CURVE_PROFILE:
+        raise ValueError("Planner and Keeper curve_profile differ. Check SHOUMEN_KEEPER_CURVE.")
     expected = dict(
         vision_mode="relative-depth", planner_reward="catch_v2", legacy_baseline=False,
         action_protocol="wait-for-relative-forecast-conditional-command-v1",

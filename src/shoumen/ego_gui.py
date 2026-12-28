@@ -8,6 +8,8 @@ import time
 import numpy as np
 
 from shoumen.ego_score import SKILLS
+from shoumen.learning.goal_curve import CURVE_PROFILE
+from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH
 from shoumen.timing import CONTROL_HZ
 
 
@@ -158,6 +160,7 @@ class KeeperWindow:
     def _panel(self, ui):
         skill, left, right, goal, fell, invalid, held = self.status[self.frame][self.lane]
         ui.text(f"T1 Keeper   |   Pitch {self.lane:03d}   |   {self.frame / CONTROL_HZ:.2f} s")
+        ui.text(f"Opening {GOAL_WIDTH:.2f} x {GOAL_HEIGHT:.2f} m   |   {CURVE_PROFILE}")
         ui.text(f"{SKILLS[int(skill)].upper()}   |   {'Replay' if self.complete else 'Recording'}")
         ui.text(f"Front touch   L {'yes' if left else '-'}   R {'yes' if right else '-'}")
         if self.walkers is not None:

@@ -200,13 +200,19 @@ def main(argv=None):
         subprocess.run(build, cwd=ROOT, check=True)
     try:
         assets = check_assets(args.low_level_dir, args.predictor, args.calibration)
+        from shoumen.learning.goal_curve import CURVE_PROFILE
+
+        if args.mode == "train" and any(skill.get("curve_profile", "legacy") != CURVE_PROFILE
+                                        for skill in assets["low_level"].values()):
+            raise ValueError("Evaluate the old skills with scripts/eval.py, then fine-tune a matching "
+                             "goal180 milestone before starting Planner PPO")
         if getattr(args, "require_people_training", False) and not assets["predictor"]["people_trained"]:
             raise ValueError("Run prepare --people for the selected clock before using this training profile")
         if args.assets_from:
             _verify_assets(args.assets_from, assets)
     except ValueError as exc:
         raise SystemExit(f"Planner preflight failed: {exc}") from exc
-    report = preflight(args)
+    report = preflight(args, skills=assets["low_level"])
     print(json.dumps(dict(assets=assets, **report), ensure_ascii=False, allow_nan=False), flush=True)
     if args.smoke:
         return

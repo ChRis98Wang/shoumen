@@ -36,7 +36,7 @@ def restore(output, urdf):
     from shoumen.learning.keeper_motion import portable_reference
 
     portable_reference(ROOT, expected=identity["imitation_reference_sha256"])
-    reward = reward_identity(FIFTY_HZ)
+    reward = reward_identity(FIFTY_HZ, curve_parent_sha256=manifest.get("curve_parent_sha256"))
     verify_reward_identity(manifest, reward, source / "manifest.json")
     verify_reward_identity(run, reward, settings)
     validate_milestone(source, model)

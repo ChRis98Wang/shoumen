@@ -174,6 +174,7 @@ class ViewerTest(unittest.TestCase):
         ui.slider_float.return_value = (False, 1.0)
         ui.button.return_value = False
         self.gui._panel(ui)
+        ui.text.assert_any_call(f"Opening 1.80 x 1.20 m   |   {ego_gui.CURVE_PROFILE}")
         ui.checkbox.assert_called_once_with("Auto next", True)
         self.tick()
         self.tick(3)

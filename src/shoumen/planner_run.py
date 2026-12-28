@@ -20,6 +20,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import torch
 
+from shoumen.learning.goal_curve import CURVE_PROFILE
+from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH
 from shoumen.learning.motion import SKILL_NAMES
 from shoumen.learning.front_pair import GAP_MIN_M, GAP_MAX_M
 from shoumen.learning.rewards import PlannerRewardConfig
@@ -174,6 +176,8 @@ def _load_checkpoint(path):
     identity = checkpoint.get("identity")
     if not isinstance(identity, dict):
         raise ValueError("Planner checkpoint is missing its identity")
+    if identity.get("curve_profile", "legacy") != CURVE_PROFILE:
+        raise ValueError("Planner curve_profile mismatch. Check SHOUMEN_KEEPER_CURVE before launch.")
     _check_protocol(identity.get("vision_mode"), identity.get("planner_reward"), identity.get("legacy_baseline"))
     if (identity.get("planner_hz"), identity.get("control_hz"), identity.get("physics_hz")) != (
         PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ
@@ -334,6 +338,7 @@ def _train(env, app, args, command):
     config = planner_ppo(config)
     allowed_skills = SKILLS[args.skills or "all"]
     identity = _environment_identity(env) | {
+        "goal_width_m": GOAL_WIDTH, "goal_height_m": GOAL_HEIGHT, "curve_profile": CURVE_PROFILE,
         "skills": list(allowed_skills), "seed": args.seed, "randomize": env.cfg.randomize,
         "num_envs": env.num_envs, "rollout_steps": args.rollout_steps, "device": str(env.device),
         "ppo": asdict(config), "actor_widths": [256, 128], "critic_widths": [256, 128], "activation": "ELU",
@@ -415,8 +420,11 @@ def _train(env, app, args, command):
     if ego and getattr(args, "init_keeper_actor", None):
         from shoumen.ego_training import init_keeper_actor
 
+        if identity["low_level_sha256"] != args.keeper_target_sha:
+            raise ValueError("Keeper target skills changed after preflight")
         init_keeper_actor(policy, args.init_keeper_actor, identity["low_level_sha256"],
-                          identity["calibration_sha256"], expected_sha=args.keeper_actor_sha)
+                          identity["calibration_sha256"], expected_sha=args.keeper_actor_sha,
+                          curve_parent=env.low_level_metadata["sidestep"].get("curve_parent_sha256"))
     if getattr(args, "warm_start", None) is not None:
         warm = _load_checkpoint(args.warm_start)
         _verify_identity(warm["identity"], _environment_identity(env) | {"skills": list(allowed_skills)})

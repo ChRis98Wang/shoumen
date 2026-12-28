@@ -12,6 +12,7 @@ import numpy as np
 from shoumen.ego_clock import (
     CAMERA_HZ, CONTROLS_PER_CAPTURE, CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS,
 )
+from shoumen.soccer.goal_regions import BALL_RADIUS_M, LEGACY_GOAL, goal_region
 from shoumen.timing import ACTIVE_STEPS, CONTROL_HZ, KEY_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
 
 
@@ -29,7 +30,6 @@ TAIL_CONTROLS = CONTROL_HZ // 2
 FORECAST_STEPS = tuple(PLANNER_PREPARATION_STEPS + KEY_STEPS[i] for i in (3, 1, 2))
 FORECAST_MS = np.array(FORECAST_STEPS) * CONTROL_MS
 
-BALL_RADIUS_M = 0.61 / (2 * math.pi)
 SKILLS = ("stand", "sidestep", "dive", "jump")
 HIGH_M = 0.40
 SIDE_DEADBAND_M = 0.08
@@ -44,6 +44,15 @@ CAMERA_NEAR_M, CAMERA_FAR_M = 0.25, 6.0
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def goal_dimensions(fixture):
+    if not LEGACY_GOAL.keys() & fixture.keys():
+        return LEGACY_GOAL.copy()
+    require(LEGACY_GOAL.keys() <= fixture.keys(), "Incomplete goal dimensions")
+    goal = {key: float(fixture[key]) for key in LEGACY_GOAL}
+    require(all(math.isfinite(v) and v > 2 * BALL_RADIUS_M for v in goal.values()), "Invalid goal dimensions")
+    return goal
 
 
 def fixed_gap_action(gap_m):
@@ -530,6 +539,7 @@ def _feet_at_empty(i, fixture, physics, at_ms, stop_ms):
 
 
 def pair_shots(rows, empty, fixture, empty_physics, physics=None):
+    goal = dict(**goal_dimensions(fixture), curve_profile=str(fixture.get("curve_profile", "legacy")))
     for i, (row, ref) in enumerate(zip(rows, empty, strict=True)):
         target = row["target_m"]
         empty_stop = ref["observation_stop_ms"]
@@ -537,6 +547,9 @@ def pair_shots(rows, empty, fixture, empty_physics, physics=None):
         empty_cross, empty_at_cross = crossing(empty_ball, target[0] if target is not None else None)
         # An empty run stopped by fall, invalidity, or recording cutoff is unknown.
         on_target = True if ref["goal"] else False if ref["horizon_reached"] else None
+        region = goal_region(ref["goal_line_cross_xyz_m"]) if on_target else None
+        row.update(**goal, empty_goal_region=region)
+        ref.update(**goal, empty_goal_region=region)
         conservative_save = bool(on_target and row["touch_before_goal"] and row["non_goal_evidence"]
                                  and not any(row[k] for k in ("goal", "fall", "invalid")))
         if row["goal"]:
@@ -743,6 +756,7 @@ def score(capture, baseline, output):
         clear_live = files.read(baseline, "A_decisions", "rng ms live")["live"] if baseline is not None else None
         _check_people_exposures(people_log, clear_log, a["live"], clear_live)
     checks = verify_pair(files, capture, baseline, empty_dir, initial, draw, a, empty, people_ab=clear_log is not None)
+    checks.update(goal_dimensions(initial), curve_profile=str(initial.get("curve_profile", "legacy")))
     checks["people_ab_arm"] = str(people_log["arm"]) if people_log is not None else None
     checks["walking_people"] = bool(initial.get("walking_people", False))
     packet = files.read(capture, "original_packet", optional=True)
@@ -761,6 +775,9 @@ def score(capture, baseline, output):
                 row["eligible_people_frames"] = len(row["people_frames"])
                 require(row["people"] or not row["people_frames"], "Visible human pixels in a clear lane")
     summary = summarize(rows, reference, toe_error)
+    summary["definitions"].update(goal_dimensions(initial), legacy_goal_m=LEGACY_GOAL, curve_profile=checks["curve_profile"],
+                                  empty_goal_region="Whole-ball clearance at the first empty-net x=0 crossing, "
+                                                    "relative to the legacy opening. Left is positive Y.")
     summary["definitions"]["fixed_gap_m"] = checks["fixed_gap_m"]
     summary["definitions"]["people_ab_arm"] = checks["people_ab_arm"]
     summary["definitions"]["walking_people"] = checks["walking_people"]

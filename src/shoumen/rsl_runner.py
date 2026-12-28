@@ -18,6 +18,7 @@ from rsl_rl.env import VecEnv
 from rsl_rl.runners import OnPolicyRunner
 from tensordict import TensorDict
 
+from shoumen.learning import goal_curve
 from shoumen.learning.front_pair import GAP_OBS_DIM
 from shoumen.learning.grip_v2 import GripRewardV2, score_window
 from shoumen.learning.imitation import (
@@ -28,7 +29,7 @@ from shoumen.learning.keeper_compat import (
 )
 from shoumen.learning.reward_profiles import (
     BEZIER_V2, FIFTY_HZ, GRIP_PROFILES, GRIP_V1, GRIP_V2, MIGRATION_PARENTS, PAPER_V1, policy_observation_dim,
-    reward_file_digest, reward_identity, reward_profile_from,
+    legacy_curve_reward, reward_file_digest, reward_identity, reward_profile_from,
     saved_reward_identity, verify_reward_identity,
 )
 from shoumen.learning.symmetry import keeper_symmetry_cfg
@@ -571,7 +572,9 @@ def _read_source(path, skill, *, resume_physics=None, require_ppo_state=False):
         raise ValueError(f"Frozen milestone manifest disagrees with {checkpoint}")
     if min(payload["updates"], payload["sample_steps"], payload["completed_episodes"], payload["seed"]) < 0:
         raise ValueError(f"Invalid cumulative counters in {checkpoint}")
-    if resume_physics is not None and is_deploy_parent(payload):
+    curve_parent = (goal_curve.CURVE_PROFILE == "goal180" and reward_profile_from(payload) == FIFTY_HZ
+                    and "curve_profile" not in payload)
+    if resume_physics is not None and (is_deploy_parent(payload) or curve_parent):
         require_ppo_state = True
         optimizer = saved.get("optimizer_state_dict") or {}
         parameters = {p for group in optimizer.get("param_groups", ()) for p in group["params"]}
@@ -623,7 +626,7 @@ def _reward_migration(source, skills, checkpoints, imitation, profile):
     }
 
 
-def _keeper_transfer(source, output, skills, checkpoints, imitation, reward):
+def _keeper_transfer(source, output, skills, checkpoints, imitation, reward, *, curve=False):
     """Pin the exact three PPO states used to initialize the new recovery run."""
     manifest_path = source / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -637,7 +640,11 @@ def _keeper_transfer(source, output, skills, checkpoints, imitation, reward):
     for path, parent, native in checkpoints:
         if not native or path.parent != source or parent["updates"] != manifest["updates"]:
             raise ValueError(f"Expected one frozen native PPO generation at {source}")
-        verify_deploy_parent(parent, imitation, reward, path)
+        if curve:
+            verify_imitation_identity(parent, imitation, path)
+            verify_reward_identity(parent, legacy_curve_reward(), path)
+        else:
+            verify_deploy_parent(parent, imitation, reward, path)
         hashes[path.name] = reward_file_digest(path)
     return {
         "source": str(source), "updates": manifest["updates"],
@@ -841,11 +848,14 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
     if landing and profile != FIFTY_HZ:
         raise ValueError("Soft landing requires 50hz Keeper and native Newton")
     transfer = prior.get("keeper_transfer") if local else None
-    changing_recovery = importing and is_deploy_parent(payloads[0])
-    if changing_recovery:
+    changing_curve = importing and goal_curve.CURVE_PROFILE == "goal180" and "curve_profile" not in payloads[0]
+    changing_recovery = importing and goal_curve.CURVE_PROFILE == "legacy" and is_deploy_parent(payloads[0])
+    transferring = changing_recovery or changing_curve
+    if transferring:
         if agent_cfg is not None:
             raise ValueError("Use the saved PPO configuration for Keeper transfer")
-        transfer = _keeper_transfer(resume_from, output, skills, checkpoints, imitation, reward_identity(profile))
+        transfer = _keeper_transfer(resume_from, output, skills, checkpoints, imitation, reward_identity(profile),
+                                    curve=changing_curve)
     else:
         if importing and prior.get("keeper_transfer"):
             raise ValueError("The Keeper transfer source changed before the first local checkpoint")
@@ -861,11 +871,18 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
             migration = saved_reward_identity(prior)["reward_migration"]
         else:
             migration = _reward_migration(resume_from, skills, checkpoints, imitation, profile)
-    reward_metadata = reward_identity(profile, migration)
+    # Preserve the exact original three-skill hashes across local restarts
+    # and same-curve imports. A fresh goal180 run has no eligible ancestor.
+    parent_hashes = None
+    if changing_curve:
+        parent_hashes = {Path(k).stem: v for k, v in transfer["checkpoint_sha256"].items()}
+    elif profile == FIFTY_HZ:
+        parent_hashes = (prior or payloads[0] or {}).get("curve_parent_sha256")
+    reward_metadata = reward_identity(profile, migration, curve_parent_sha256=parent_hashes)
     if run_path.exists():
         verify_reward_identity(prior, reward_metadata, run_path)
     for checkpoint in checkpoints:
-        if checkpoint is not None and not changing_recovery:
+        if checkpoint is not None and not transferring:
             expected = reward_identity(MIGRATION_PARENTS[profile]) if migration is not None and not local else reward_metadata
             verify_reward_identity(checkpoint[1], expected, checkpoint[0])
     identity = {**imitation, **reward_metadata}
@@ -983,18 +1000,19 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
         if importing:
             # The runner reloads the models after simulator setup. Never commit
             # a different checkpoint than the generation validated at startup.
-            if changing_recovery and transfer != _keeper_transfer(
-                resume_from, output, skills, checkpoints, imitation, reward_metadata
+            if transferring and transfer != _keeper_transfer(
+                resume_from, output, skills, checkpoints, imitation, reward_metadata, curve=changing_curve
             ):
                 raise ValueError("Keeper transfer source changed while loading PPO states")
             for lane, (path, parent, _) in zip(lanes, checkpoints, strict=True):
                 new_landing = parent.get("soft_landing") != landing
-                if (new_landing or changing_recovery or parent.get("tracker_dr") != tracker_dr or parent["randomize"] != randomize
+                if (new_landing or transferring or parent.get("tracker_dr") != tracker_dr or parent["randomize"] != randomize
                         or parent["imitation_controller_sha256"] != imitation["imitation_controller_sha256"]):
                     # Do not publish the parent's last measurements under the new preset.
                     lane.last_metric = None
                     lane.origin = {
-                        "kind": "soft_landing" if new_landing else ("keeper_transfer" if changing_recovery else "tracker_resume"),
+                        "kind": ("curve_transfer" if changing_curve else "soft_landing" if new_landing
+                                 else "keeper_transfer" if changing_recovery else "tracker_resume"),
                         "checkpoint": str(path), "updates": lane.updates,
                         "reward_profile_sha256": parent["reward_profile_sha256"],
                         "tracker_dr": parent.get("tracker_dr"), "randomize": parent["randomize"],

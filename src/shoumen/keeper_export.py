@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from shoumen.assets.t1_joints import LEG_JOINTS
+from shoumen.learning.goal_curve import CURVE_PROFILE
 from shoumen.learning.front_pair import GAP_OBS_DIM
 from shoumen.learning.motion import SKILL_NAMES
 from shoumen.low_level_replay import KeeperReplay
@@ -21,10 +22,10 @@ def replay_identity():
     """Bind weights to the exact sensor layout, FK, command decoder and target logic."""
     digest = sha256()
     for file in ("keeper_export.py", "low_level_replay.py", "assets/t1_joints.py", "learning/observations.py",
-                 "learning/front_pair.py", "learning/imitation.py", "learning/motion.py",
+                 "learning/front_pair.py", "learning/goal_curve.py", "learning/imitation.py", "learning/motion.py",
                  "perception/relative_memory.py", "soccer/shooting.py", "timing.py"):
         digest.update(sha256((Path(__file__).parent / file).read_bytes()).digest())
-    return dict(format="T1-keeper-replay-v1", control_hz=CONTROL_HZ, physics_hz=PHYSICS_HZ,
+    return dict(format="T1-keeper-replay-v1", curve_profile=CURVE_PROFILE, control_hz=CONTROL_HZ, physics_hz=PHYSICS_HZ,
                 observation_dim=GAP_OBS_DIM, joints=LEG_JOINTS, skills=SKILLS, io_sha256=digest.hexdigest())
 
 

@@ -10,7 +10,10 @@ import sys
 import numpy as np
 import pytest
 
-from shoumen.ego_score import DECISION_MS, FORECAST_MS, STEPS, crossing, eta, fixed_gap_action, score, validate_timeline
+from shoumen.ego_score import (
+    DECISION_MS, FORECAST_MS, STEPS, crossing, eta, fixed_gap_action, goal_dimensions, goal_region,
+    score, validate_timeline,
+)
 
 
 def test_nonuniform_forecast_intervals():
@@ -105,6 +108,10 @@ def test_first_shot_pair_recovers_physics_ms_and_stable_stop(tmp_path):
     out = tmp_path / "analysis"
     summary = score(tmp_path, None, out)
     row = json.loads((out / "shots.json").read_text())["A"][0]
+    assert summary["definitions"]["goal_width_m"] == 1.50
+    assert summary["definitions"]["goal_height_m"] == .90
+    assert summary["definitions"]["curve_profile"] == "legacy"
+    assert row["empty_goal_region"] == "legacy_opening"
     assert summary["A"]["empty_on_target"]["conservative_save"] == 1
     assert row["touch_ms"] == row["front_touch_ms"][0] == row["key_ms"] == 700
     assert row["submission_estimate_ms"] == row["cross_ms"] == row["empty_plane_ms"] == 700
@@ -122,6 +129,36 @@ def test_first_shot_pair_recovers_physics_ms_and_stable_stop(tmp_path):
 def _read(path):
     with np.load(path, allow_pickle=False) as loaded:
         return dict(loaded)
+
+
+def test_scoring_preserves_captured_opening_and_refuses_mixed_goals(tmp_path):
+    goal = dict(goal_width_m=1.80, goal_height_m=1.20)
+    _fixture(tmp_path, **goal, curve_profile="goal180")
+    out = tmp_path / "ok"
+    summary = score(tmp_path, None, out)
+    assert goal_dimensions(summary["definitions"]) == goal
+    assert summary["definitions"]["curve_profile"] == "goal180"
+    assert goal_dimensions(json.loads((out / "pair_checks.json").read_text())) == goal
+    records = json.loads((out / "shots.json").read_text())
+    assert all(goal_dimensions(records[arm][0]) == goal for arm in ("A", "empty"))
+    initial = _read(tmp_path / "empty_initial.npz")
+    for key in goal:
+        initial.pop(key)
+    np.savez(tmp_path / "empty_initial", **initial)
+    with pytest.raises(ValueError, match="goal_width_m"):
+        score(tmp_path, None, tmp_path / "mixed")
+    with pytest.raises(ValueError, match="Incomplete goal"):
+        goal_dimensions(dict(goal_width_m=1.80))
+
+
+def test_goal_regions_include_sides_and_both_top_corners():
+    # Ball radius is ~9.7 cm. A centre at y=0.70 no longer fits the legacy opening.
+    assert goal_region([0., .65, .80]) == "legacy_opening"
+    assert goal_region([0., .1, 1.1]) == "top_extension"
+    for sign, side in ((1, "left"), (-1, "right")):
+        assert goal_region([0., sign * .70, .7]) == side + "_extension"
+        assert goal_region([0., sign * .80, 1.1]) == side + "_top_corner"
+    assert goal_region(None) == "unknown"
 
 
 def test_fixed_gap_audits_only_the_committed_gap(tmp_path):

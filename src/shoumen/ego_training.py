@@ -10,6 +10,8 @@ from shoumen import planner_run as runner
 from shoumen.ego_budget import speed_budget
 from shoumen.lab_runtime import configure_headless, is_lab31, open_ego_scene, runtime_info
 from shoumen.learning.planner import SKILLS, make_policy
+from shoumen.learning.goal_curve import CURVE_PROFILE
+from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH
 from shoumen.learning.policy import PpoConfig
 from shoumen.learning.shot_reward import catch_identity
 from shoumen.perception import ego_camera
@@ -30,15 +32,15 @@ def init_dot_actor(policy, path, expected_sha=None):
     return _init_actor(policy, path, expected_sha, keeper=None)
 
 
-def init_keeper_actor(policy, path, low_level_sha256, calibration_sha256, expected_sha=None):
+def init_keeper_actor(policy, path, low_level_sha256, calibration_sha256, expected_sha=None, *, curve_parent=None):
     """Deliberate transfer, including across preview lengths. Never load old PPO state."""
-    return _init_actor(policy, path, expected_sha, keeper=dict(
+    return _init_actor(policy, path, expected_sha, curve_parent=curve_parent, keeper=dict(
         low_level_sha256=low_level_sha256, calibration_sha256=calibration_sha256,
         control_hz=CONTROL_HZ, physics_hz=PHYSICS_HZ,
     ))
 
 
-def _init_actor(policy, path, expected_sha, *, keeper):
+def _init_actor(policy, path, expected_sha, *, keeper, curve_parent=None):
     """Transfer only the compatible mean policy. Keep all new-run state fresh."""
     raw = path.read_bytes()
     digest = sha256(raw).hexdigest()
@@ -55,6 +57,13 @@ def _init_actor(policy, path, expected_sha, *, keeper):
                 [22, 23, 25], [17, 18, 20]):
             raise ValueError("Unrecognized source Keeper clock or forecast steps")
         source = keeper
+        if prior.get("low_level_sha256") != keeper["low_level_sha256"]:
+            # Accept the exact, verified parent trio of a goal180 fine-tune.
+            # Unrelated or mixed skill directories must never qualify.
+            if (CURVE_PROFILE != "goal180" or prior.get("curve_profile", "legacy") != "legacy"
+                    or not curve_parent or curve_parent != prior.get("low_level_sha256")):
+                raise ValueError("Planner checkpoint configuration differs: low_level_sha256")
+            source = dict(keeper, low_level_sha256=curve_parent)
     runner._verify_identity(ck["identity"], dict(
         task=runner.planner_task("relative-depth"), vision_mode="relative-depth",
         observation_protocol="relative-depth-pool32-proprio-gru-v4",
@@ -73,7 +82,10 @@ def _init_actor(policy, path, expected_sha, *, keeper):
             raise ValueError(f"Invalid actor parameter: {key}")
         target[key] = src
     policy.load_state_dict(target, strict=True)
-    return dict(sha256=digest, update=ck["updates"], tensors=names)
+    result = dict(sha256=digest, update=ck["updates"], tensors=names)
+    if keeper and source is not keeper:
+        result.update(curve_parent_sha256=curve_parent)
+    return result
 
 
 def restore_camera(camera, checkpoint):
@@ -151,13 +163,13 @@ def fingerprint(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def preflight(args):
+def preflight(args, *, skills=None):
     """Strict, CPU-only load before creating a run or starting Kit."""
     torch.set_num_threads(1)
     torch.manual_seed(args.seed)
     policy = make_policy(SKILLS["all"], ego_depth=True)
     report = dict(
-        profile=PROFILE,
+        profile=PROFILE, curve_profile=CURVE_PROFILE, goal_width_m=GOAL_WIDTH, goal_height_m=GOAL_HEIGHT,
         profile_seed=PROFILE_SEED,
         clock_hz=[PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ],
         ego_timing=EGO_TIMING, camera_hz=CAMERA_HZ, predictor_timing=PREDICTOR_TIMING,
@@ -175,10 +187,14 @@ def preflight(args):
         report["dot_actor"] = init_dot_actor(policy, args.init_dot_actor)
         args.dot_actor_sha = report["dot_actor"]["sha256"]
     if args.init_keeper_actor:
+        from shoumen.ego_assets import check_skills
+
+        if skills is None:
+            skills = check_skills(args.low_level_dir)
+        args.keeper_target_sha = {k: v["sha256"] for k, v in skills.items()}
         report["keeper_actor"] = init_keeper_actor(
-            policy, args.init_keeper_actor,
-            {k: fingerprint(args.low_level_dir / f"{k}.pt") for k in ("sidestep", "dive", "jump")},
-            fingerprint(args.calibration),
+            policy, args.init_keeper_actor, args.keeper_target_sha, fingerprint(args.calibration),
+            curve_parent=skills["sidestep"].get("curve_parent_sha256"),
         )
         args.keeper_actor_sha = report["keeper_actor"]["sha256"]
     if args.source:
@@ -202,6 +218,7 @@ def preflight(args):
         expected.update(ego_profile=PROFILE, forecast_steps=list(FORECAST_STEPS))
         if args.resume:
             expected.update(
+                goal_width_m=GOAL_WIDTH, goal_height_m=GOAL_HEIGHT, curve_profile=CURVE_PROFILE,
                 seed=args.seed,
                 rollout_steps=args.rollout_steps, tof_batch=args.tof_batch,
                 device="cuda:0",

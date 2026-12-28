@@ -22,7 +22,8 @@ from shoumen.evaluate_skills import (
 )
 from shoumen.learning.imitation import imitation_mode_from, saved_imitation_identity, verify_imitation_identity
 from shoumen.learning.reward_profiles import (
-    policy_observation_dim, reward_provenance, saved_reward_identity, verify_reward_identity,
+    FIFTY_HZ, policy_observation_dim, reward_provenance, saved_reward_identity, verify_keeper_evaluation,
+    verify_reward_identity,
 )
 
 
@@ -64,6 +65,8 @@ def validate_milestone(checkpoint_dir, asset):
     entries = manifest["skills"]
     identity = saved_imitation_identity(manifest)
     reward = saved_reward_identity(manifest)
+    if reward.get("reward_profile") == FIFTY_HZ:
+        verify_keeper_evaluation(manifest, checkpoint_dir / "manifest.json")
     obs_dim = policy_observation_dim(manifest)
     if set(entries) != set(SKILLS):
         raise ValueError("The milestone manifest must describe sidestep, dive, and jump")
@@ -227,6 +230,9 @@ def run(checkpoint_dir, output, *, references=(), urdf, workers):
         report = evaluate(checkpoint_dir, SKILL_IDS, urdf, seed=SEED, trials=TRIALS,
                           randomize=True, criteria=CRITERIA, workers=workers)
     seeds = validate_report(report, entries)
+    if any(previous.get("evaluation_curve_profile", "legacy") != report.get("evaluation_curve_profile", "legacy")
+           for previous, _ in reference_reports):
+        raise ValueError("Evaluation command curves differ from a reference report")
     if any(seeds != paired for paired in reference_seeds):
         raise ValueError("Evaluation seeds differ from a reference report")
     if hashes != milestone_hashes(checkpoint_dir) or asset != asset_identity(urdf):

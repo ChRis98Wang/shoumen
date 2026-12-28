@@ -2,6 +2,10 @@
 
 使用 `50-recovery` 的三技能和 `catch_v2`，移植自 `experiment/ego-planner` 的 ToF 随机化、分批检测、PPO 检查和配对评估。默认从零初始化高层。底层权重、相机标定、预测器和训练记录均留在运行机器上。
 
+## 实机门框与旧权重迁移
+
+按 [实机球门检查](../README.md) 验证并微调三技能。手动运行新曲线时先执行 `export SHOUMEN_KEEPER_CURVE=goal180`，切换到验收过的新三技能目录。按新门框和走动行人重新生成感知数据、训练 CNN 和 GRU，再冻结感知和底层。迁移旧 Planner 时使用 `--init-keeper-actor`，重新初始化 Critic 和 PPO 优化器。门框或曲线变化后重新采集对照。
+
 ## 看行人走动与抗干扰
 
 桌面入口 `bash scripts/ego_lab31.sh play` 默认让每个场地出现一到两位行人。原来的命令和权重仍可用。加 `--no-people` 看空场。直接运行无界面的 `scripts/ego_planner.py play` 要显式加 `--walking-people`。原来的 `--people --no-walking-people` 仅合成静止或横移的 ToF 人形。
@@ -43,7 +47,7 @@ bash scripts/ego_fast.sh reactive smoke "${trial[@]}"
 bash scripts/ego_fast.sh reactive probe "${trial[@]}"
 ```
 
-`--init-keeper-actor` 要求匹配标定、三份低层哈希和 V4 输入输出。只复制策略均值网络与技能头。需从零训练时省略它。同一时钟和资产下更换奖励可用 `--warm-start`。严格续训使用 `--resume`，继承原奖励和行人配置。检查两轮 GPU 探测训练后再决定正式预算。
+`--init-keeper-actor` 要求匹配标定和 V4 输入输出。三份底层哈希需一致，或由新三技能快照记录的迁移来源逐一匹配原哈希。只复制策略均值网络与技能头。需从零训练时省略它。同一时钟和资产下更换奖励可用 `--warm-start`。严格续训使用 `--resume`，继承原奖励和行人配置。检查两轮 GPU 探测训练后再决定正式预算。
 
 | `--save-reward` | 增量训练信号 |
 | --- | --- |

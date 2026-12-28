@@ -5,7 +5,7 @@ import math
 
 import torch
 
-from shoumen.soccer.shooting import BALL, GOAL_HEIGHT, GRAVITY, GoalLine, ShotOutcome, classify_shots, sample_shots
+from shoumen.soccer.shooting import BALL, GOAL_HEIGHT, GOAL_WIDTH, GRAVITY, GoalLine, ShotOutcome, classify_shots, sample_shots
 
 
 def main():
@@ -25,7 +25,7 @@ def main():
 
     # Direct, outside post, above bar, rolling. Centre-plane crossing alone
     # cannot score. Reverse crossings toward the shooter cannot score either.
-    y = torch.tensor([0.0, 0.75, 0.0, 0.3])
+    y = torch.tensor([0.0, GOAL_WIDTH / 2, 0.0, 0.3])
     z = torch.tensor([0.45, 0.4, GOAL_HEIGHT + 0.03, BALL.radius])
     def position(x):
         return torch.stack((torch.full_like(y, x), y, z), dim=1)

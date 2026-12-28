@@ -19,6 +19,7 @@ from shoumen.assets.asset import DEFAULT_URDF
 from shoumen.assets.t1_joints import LEG_JOINTS
 from shoumen.keeper_export import SKILLS, replay_identity, restore_actors
 from shoumen.learning.front_pair import GAP_OBS_DIM
+from shoumen.learning.goal_curve import CURVE_PROFILE
 from shoumen.learning.motion import LEG_POSITION_LIMITS
 from shoumen.play_skills import load_skill_actors
 
@@ -34,6 +35,8 @@ def export(checkpoint_dir, output, urdf=DEFAULT_URDF):
         if bound is None or float(bound.get("lower")) != lower or float(bound.get("upper")) != upper:
             raise ValueError(f"Keeper replay and URDF joint limits differ for {name}")
     _, actors, meta = load_skill_actors(checkpoint_dir, fingerprint=True)
+    if any(info.get("curve_profile", "legacy") != CURVE_PROFILE for info in meta.values()):
+        raise ValueError("Export requires three skills trained on the selected Keeper curves")
     source = {name: hashes[f"{name}.pt"] for name in SKILLS}
     if milestone_hashes(checkpoint_dir) != hashes or any(meta[n]["sha256"] != source[n] for n in SKILLS):
         raise ValueError("Milestone changed during export")

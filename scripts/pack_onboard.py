@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from shoumen.ego_clock import EGO_TIMING, PREDICTOR_TIMING
+from shoumen.learning.goal_curve import CURVE_PROFILE
 from shoumen.onboard import ACTOR_FORMAT, _load_actor
 from shoumen.perception.relative_track import RelativeTrack
 
@@ -31,6 +32,8 @@ def _inference_pair(saved, track, actor):
         "predictor_shape", "forecast_steps", "predictor_protocol", "calibration_sha256", "fused_sensors",
         "gap_command_m", "skills",
     )}
+    if "curve_profile" in original:
+        identity["curve_profile"] = original["curve_profile"]
     if "low_level_sha256" in original:
         identity["low_level_sha256"] = original["low_level_sha256"]
     identity["catch"] = {"preparation_steps": original["catch"]["preparation_steps"]}
@@ -69,10 +72,13 @@ def pack(checkpoint, output):
     if EGO_TIMING != "standard":
         files["README.md"] = (f"本包在导入 shoumen 前需设置 `export SHOUMEN_EGO_TIMING={EGO_TIMING}`。\n\n".encode()
                               + files["README.md"])
+    if CURVE_PROFILE != "legacy":
+        files["README.md"] = (f"导入前请设置 `export SHOUMEN_KEEPER_CURVE={CURVE_PROFILE}`。\n\n".encode()
+                              + files["README.md"])
     modules = {
         "": ("onboard", "ego_clock", "timing", "keeper_export", "low_level_replay"),
         "assets": ("t1_joints",),
-        "learning": ("bezier", "front_pair", "imitation", "motion", "observations"),
+        "learning": ("bezier", "front_pair", "goal_curve", "imitation", "motion", "observations"),
         "soccer": ("shooting",),
         "perception": ("d435i", "depth_cnn", "ego_depth", "ego_fusion", "head_camera", "relative_memory",
                        "relative_track", "tof"),

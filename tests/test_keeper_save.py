@@ -9,6 +9,7 @@ import torch
 from shoumen.learning.keeper_save import CONTACT_MS, SAVE, SAVE_MODES, KeeperSaveReward, save_identity
 from shoumen.learning.keeper_save_env import SaveRewardMixin
 from shoumen.learning.shot_reward import CATCH
+from shoumen.soccer.shooting import BALL, GOAL_WIDTH
 from shoumen.timing import PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
 
 
@@ -63,7 +64,7 @@ def test_clearance_is_sampled_once_150ms_after_first_force_and_revoked_on_failur
     delayed = window(7, 70, touch=4, front=4)
     delayed["velocity"][9, :, 0] = torch.tensor([-3., 2., 5., 0., 1., 1., -9.])
     delayed["ball"][9, 2, 0] = 1.1
-    delayed["ball"][9, 3, 1] = -.9
+    delayed["ball"][9, 3, 1] = -SAVE.safe_y_m - .05
     delayed["velocity"][9, 3, 1] = -2.
     sample = reward.step(**delayed)[:, 1]
     assert sample.tolist() == pytest.approx([.25, 1.5, 3., 2., 0., 0., 0.])
@@ -73,6 +74,20 @@ def test_clearance_is_sampled_once_150ms_after_first_force_and_revoked_on_failur
     ending["fell"][2:4] = True
     adjusted = reward.step(**ending)[:, 1]
     assert (adjusted + sample).tolist() == pytest.approx([-1.5, -1.5, 0., 0., 0., 0., 0.])
+
+
+def test_side_escape_requires_whole_ball_outside_the_wider_goal():
+    assert SAVE.safe_y_m == pytest.approx(GOAL_WIDTH / 2 + BALL.radius)
+    reward = KeeperSaveReward(4, "cpu", "clearance")
+    contact = window(4, touch=4)
+    contact["velocity"][3, :, 0] = -6.
+    reward.step(**contact)
+    delayed = window(4, 70, touch=4)
+    # At +/-0.90 m the ball still overlaps the opening, even if moving outward.
+    sign = torch.tensor([1., -1., 1., -1.])
+    delayed["ball"][9, :, 1] = sign * torch.tensor([.90, .90, 1.01, 1.01])
+    delayed["velocity"][9, :, 1] = 2. * sign
+    assert reward.step(**delayed)[:, 1].tolist() == pytest.approx([.5, .5, 2., 2.])
 
 
 def test_native_capture_requires_current_force_geometry_and_braking_together():

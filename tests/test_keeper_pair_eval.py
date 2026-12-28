@@ -13,6 +13,8 @@ from scripts import eval_ego_pair
 from shoumen.ego_paired import _PairedExposures, _play_action, _reset_camera_profile
 from shoumen.ego_score import bilateral_evidence, counts, pair_shots
 from shoumen.perception.ego_tof import RAMP_CONTROLS
+from shoumen.soccer.goal_regions import BALL_RADIUS_M
+from shoumen.soccer.shooting import BALL
 
 
 def test_paired_camera_restarts_both_arms_from_same_draw():
@@ -26,6 +28,15 @@ def test_paired_camera_restarts_both_arms_from_same_draw():
             draws.append(torch.rand(4, generator=cam.profile_rng))
             cam.steps.add_(5)
         assert torch.equal(*draws)
+
+
+def test_pair_refuses_legacy_shots_with_identical_launch_id_and_new_opening():
+    assert BALL_RADIUS_M == BALL.radius
+    old = dict(lane=1, empty_on_target=True, target_yz_m=[.1, .2], empty_goal_ms=880)
+    with pytest.raises(ValueError, match="Different goal dimensions"):
+        eval_ego_pair.compare([old], [dict(old, goal_width_m=1.8, goal_height_m=1.2)])
+    with pytest.raises(ValueError, match="Different command curve profiles"):
+        eval_ego_pair.compare([old], [dict(old, curve_profile="goal180")])
 
 
 def test_bilateral_uses_consecutive_ticks_strictly_before_goal():
@@ -135,8 +146,9 @@ def test_pair_cli_forwards_camera_profile_to_each_arm(tmp_path, monkeypatch, ext
         assert ("--fixed-gap-m" in assets) == (arm == "candidate" and "--candidate-gap-m" in extra)
         captures.append((seed, arm, assets[assets.index("--tof-profile") + 1]))
         row = dict.fromkeys(eval_ego_pair.SCORE_FIELDS, False)
-        row.update(empty_on_target=True, empty_goal_ms=900, target_yz_m=[.2, .3], shot_side="left",
-                   high=False, outcome="unresolved", unresolved=True)
+        row.update(empty_on_target=True, empty_goal_ms=900, target_yz_m=[.78, 1.05], shot_side="left",
+                   high=True, outcome="unresolved", unresolved=True, **eval_ego_pair.GOAL, curve_profile=eval_ego_pair.CURVE_PROFILE,
+                   empty_goal_region="left_top_corner")
         if arm == "candidate":
             row.update(bilateral_before_goal=True, bilateral_100ms=True, longest_bilateral_ms=104)
         return [dict(row, lane=i + 1) for i in range(eval_ego_pair.N_ENVS)]
@@ -147,6 +159,11 @@ def test_pair_cli_forwards_camera_profile_to_each_arm(tmp_path, monkeypatch, ext
     assert captures == [(s, a, expected) for s in seeds for a in ("baseline", "candidate")]
     result = json.loads((out / "comparison.json").read_text())
     assert result["tof_profile"] == expected
+    assert result["curve_profile"] == eval_ego_pair.CURVE_PROFILE
+    assert (result["goal_width_m"], result["goal_height_m"]) == (1.8, 1.2)
+    zones = result["on_target_by_goal_region"]
+    assert zones["left_top_corner"]["baseline"]["n"] == 256 * len(seeds)
+    assert sum(zone["candidate"]["n"] for zone in zones.values()) == 256 * len(seeds)
     assert result["empty_on_target"]["on_target_delta"]["bilateral_100ms"]["delta"] == 256 * len(seeds)
     assert result["empty_on_target"]["candidate"]["longest_bilateral_ms_when_present"]["median"] == 104
     assert result["empty_on_target"]["baseline"]["longest_bilateral_ms_when_present"]["n"] == 0
@@ -167,6 +184,7 @@ def test_people_ab_cli_replays_one_model_and_counts_paired_regressions(tmp_path,
         assert assets[-2:] == ["--people-ab-arm", "clear" if baseline else "people"]
         row = dict.fromkeys(eval_ego_pair.SCORE_FIELDS, False)
         row.update(empty_on_target=True, empty_goal_ms=900, target_yz_m=[.2, .3], shot_side="left",
+                   empty_goal_region="legacy_opening", **eval_ego_pair.GOAL, curve_profile=eval_ego_pair.CURVE_PROFILE,
                    high=False, outcome="save", conservative_save=True, then_goal=False, gate="accepted",
                    submit_ms=200, command_direction="left", skill_name="dive", first_ready_ms=180, end_decision_ms=900,
                    key_minus_empty_ms=5., direction_correct=True, target_to_empty_yz_m=.03,
@@ -186,4 +204,5 @@ def test_people_ab_cli_replays_one_model_and_counts_paired_regressions(tmp_path,
     assert exposed["submit_delta_ms"]["median"] == 100
     assert result["unexposed"]["n"] == 255 and result["unexposed"]["commit_lost"] == 1
     pairs = json.loads((out / "people_pairs.json").read_text())
+    assert pairs[0]["goal_width_m"] == 1.80 and pairs[0]["empty_goal_region"] == "legacy_opening"
     assert pairs[0]["exposed"] and not pairs[1]["exposed"] and pairs[1]["direction_changed"] is None

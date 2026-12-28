@@ -24,8 +24,8 @@ from shoumen.learning.keeper_compat import verify_runtime_imitation_identity
 from shoumen.learning.motion import DIVE, JUMP, MOTION_DURATION, SIDESTEP, SKILL_NAMES
 from shoumen.learning.policy import Policy
 from shoumen.learning.reward_profiles import (
-    FIFTY_HZ, GRIP_PROFILES, policy_observation_dim, reward_identity, reward_profile_from, saved_reward_identity,
-    verify_reward_identity,
+    FIFTY_HZ, GRIP_PROFILES, policy_observation_dim, reward_profile_from, saved_reward_identity,
+    verify_keeper_evaluation, verify_reward_identity,
 )
 from shoumen.assets.asset import DEFAULT_URDF
 from shoumen.timing import ACTION_STEPS as SKILL_STEPS, CONTROL_HZ, EPISODE_STEPS, KEY_STEPS, PHYSICS_HZ
@@ -79,7 +79,7 @@ def load_policy(checkpoint, skill):
     meta.update(identity)
     meta.update(saved_reward_identity(metadata))
     if reward_profile_from(meta) in GRIP_PROFILES:
-        verify_reward_identity(meta, reward_identity(reward_profile_from(meta), meta.get("reward_migration")), checkpoint)
+        verify_keeper_evaluation(meta, checkpoint)
     if meta["sample_steps"] < 0 or meta["updates"] < 0 or meta["obs_dim"] != policy_observation_dim(meta):
         raise ValueError(f"{checkpoint} has invalid training metadata")
     if native:
@@ -400,6 +400,10 @@ def evaluate(checkpoint_dir, skills, urdf, *, seed, trials, randomize, criteria,
             verify_imitation_identity(result["checkpoint_metadata"], identity, result["checkpoint"])
             verify_reward_identity(result["checkpoint_metadata"], reward, result["checkpoint"])
         report.update(identity, **reward)
+        if reward.get("reward_profile") == FIFTY_HZ:
+            from shoumen.learning.goal_curve import CURVE_PROFILE
+
+            report["evaluation_curve_profile"] = CURVE_PROFILE
     for job in jobs:
         skill, checkpoint = job
         name = SKILL_NAMES[skill]

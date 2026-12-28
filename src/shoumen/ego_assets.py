@@ -77,7 +77,7 @@ def check_skills(directory: Path) -> dict:
         if any(not torch.isfinite(parameter).all() for actor in actors for parameter in actor.parameters()):
             raise ValueError("low-level actor weights must be finite")
         fields = ("sha256", "updates", "sample_steps", "seed", "obs_dim", "reward_profile", "imitation_mode")
-        return {name: {key: info[key] for key in fields}
+        return {name: {key: info[key] for key in (*fields, "curve_profile", "curve_parent_sha256") if key in info}
                 for name, info in metadata.items()}
     except (OSError, AttributeError, KeyError, TypeError, RuntimeError, UnpicklingError, EOFError, BadZipFile,
             ValueError) as exc:

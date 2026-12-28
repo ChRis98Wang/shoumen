@@ -83,3 +83,28 @@ def test_actor_transfer_does_not_copy_critic_and_rejects_different_assets(tmp_pa
         init_keeper_actor(fresh, path, dict(low, dive="other"), "cal")
     with pytest.raises(ValueError, match="calibration_sha256"):
         init_keeper_actor(fresh, path, low, "other")
+
+
+def test_goal180_actor_transfer_only_from_verified_trio(tmp_path, monkeypatch):
+    from shoumen import ego_training
+
+    monkeypatch.setattr(ego_training, "CURVE_PROFILE", "goal180")
+    source = make_policy(SKILLS["all"], ego_depth=True)
+    fresh = make_policy(SKILLS["all"], ego_depth=True)
+    parent = {k: str(i) * 64 for i, k in enumerate(("sidestep", "dive", "jump"))}
+    current = {k: str(i + 3) * 64 for i, k in enumerate(parent)}
+    meta = dict(task=planner_task("relative-depth"), observation_protocol="relative-depth-pool32-proprio-gru-v4",
+                vision_mode="relative-depth", planner_reward="catch_v2", legacy_baseline=False,
+                action_protocol="wait-for-relative-forecast-conditional-command-v1", skills=[0, 1, 2, 3],
+                forecast_steps=[22, 23, 25], predictor_shape=[4, 52], obs_dim=205, action_dim=14,
+                continuous_action_dim=13, planner_hz=10, control_hz=50, physics_hz=500, gap_command_m=[.2, .3],
+                low_level_sha256=parent, calibration_sha256="cal", actor_widths=[256, 128], activation="ELU")
+    path = tmp_path / "source.pt"
+    torch.save(dict(format=CHECKPOINT_FORMAT, identity=meta, updates=20_000, policy=source.state_dict()), path)
+    for wrong in (None, dict(parent, dive="e" * 64)):
+        with pytest.raises(ValueError, match="low_level_sha256"):
+            init_keeper_actor(fresh, path, current, "cal", curve_parent=wrong)
+    info = init_keeper_actor(fresh, path, current, "cal", curve_parent=parent)
+    assert info["curve_parent_sha256"] == parent and info["update"] == 20_000
+    with pytest.raises(ValueError, match="calibration_sha256"):
+        init_keeper_actor(fresh, path, current, "different", curve_parent=parent)

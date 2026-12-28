@@ -13,11 +13,16 @@ sys.path.insert(0, str(ROOT / "src"))
 from shoumen.ego_assets import DEFAULT_CALIBRATION, DEFAULT_LOW_LEVEL, DEFAULT_PREDICTOR
 from shoumen.ego_clock import EGO_TIMING
 from shoumen.ego_score import (
-    ALL_SEEDS, N_ENVS, SEEDS, STEPS, axial_speed_groups, counts, difference, fixed_gap_action, require, score, stats,
+    ALL_SEEDS, N_ENVS, SEEDS, STEPS, axial_speed_groups, counts, difference,
+    fixed_gap_action, goal_dimensions, require, score, stats,
 )
+from shoumen.learning.goal_curve import CURVE_PROFILE
+from shoumen.soccer.goal_regions import GOAL_REGIONS, LEGACY_GOAL
+from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH
 
 
 LAUNCHER = ROOT / "scripts/ego_planner.py"
+GOAL = dict(goal_width_m=GOAL_WIDTH, goal_height_m=GOAL_HEIGHT)
 SCORE_FIELDS = ("conservative_save", "goal", "touch_before_goal", "front_before_end",
                 "bilateral_before_goal", "bilateral_100ms", "held_at_end", "fall", "unresolved")
 
@@ -46,19 +51,22 @@ def _capture(seed_dir, seed, arm, checkpoint, assets, reference=None):
     ]
     if reference is not None:
         command.extend(("--reference", str(reference)))
-    _write(seed_dir / f"{arm}_launch.json", dict(command=command, ego_timing=EGO_TIMING, checkpoint_sha256=_digest(checkpoint)))
+    _write(seed_dir / f"{arm}_launch.json", dict(command=command, ego_timing=EGO_TIMING,
+                                                checkpoint_sha256=_digest(checkpoint), curve_profile=CURVE_PROFILE, **GOAL))
     with (seed_dir / f"{arm}.log").open("x", encoding="utf-8") as log:
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
     analysis = capture / "analysis"
     score(capture, reference, analysis)
     audit = _read(analysis / "pair_checks.json")
+    require(goal_dimensions(audit) == GOAL, f"{capture}: unexpected goal dimensions")
+    require(audit["curve_profile"] == CURVE_PROFILE, f"{capture}: unexpected command curve profile")
     expected_gap = float(assets[assets.index("--fixed-gap-m") + 1]) if "--fixed-gap-m" in assets else None
     require(audit.get("fixed_gap_m") == expected_gap, f"{capture}: unexpected fixed-gap override")
     treatment = assets[assets.index("--people-ab-arm") + 1] if "--people-ab-arm" in assets else None
     require(audit.get("people_ab_arm") == treatment and audit["walking_people"] == ("--walking-people" in assets),
             f"{capture}: unexpected people mode")
     required = {"pos", "vel", "spin", "first_image_features", "obs", "_sensor_bias", "_action_delay", "_gain",
-                "steps", "scale", "sigma", "rect", "holes", "miss"}
+                "steps", "scale", "sigma", "rect", "holes", "miss", "curve_profile", *GOAL}
     if "--people" in assets:
         required.add("people_layout")
     if treatment == "people":
@@ -77,7 +85,12 @@ def _capture(seed_dir, seed, arm, checkpoint, assets, reference=None):
 
 def compare(baseline, candidate):
     pairs = list(zip(baseline, candidate, strict=True))
+    geometry = goal_dimensions(pairs[0][0]) if pairs else None
+    profile = pairs[0][0].get("curve_profile", "legacy") if pairs else None
     for old, new in pairs:
+        require(goal_dimensions(old) == goal_dimensions(new) == geometry, "Different goal dimensions across paired shots")
+        require(old.get("curve_profile", "legacy") == new.get("curve_profile", "legacy") == profile,
+                "Different command curve profiles across paired shots")
         require(all(old[k] == new[k] for k in ("lane", "empty_on_target", "target_yz_m", "empty_goal_ms")),
                 f"Different shot or empty reference in lane {old['lane']}")
     on_target = [(old, new) for old, new in pairs if old["empty_on_target"] is True]
@@ -108,6 +121,8 @@ def people_pair(seed, clear, people):
               "direction_correct", "target_to_empty_yz_m", "gate")
     return dict(
         seed=seed, lane=clear["lane"], empty_on_target=clear["empty_on_target"], people_count=people["people_count"],
+        **goal_dimensions(clear), curve_profile=clear.get("curve_profile", "legacy"),
+        empty_goal_region=clear.get("empty_goal_region"),
         cutoff_ms=cutoff, eligible_people_frames=len(frames), exposed=bool(frames), frames=frames,
         clear={k: clear[k] for k in fields}, people={k: people[k] for k in fields},
         submit_delta_ms=difference(b, a),
@@ -233,6 +248,11 @@ def main():
     minimum = 240 * len(args.seeds) + 1
     require(total["baseline"]["empty_on_target_n"] >= minimum, f"Fewer than {minimum} verified on-target shots")
     report = dict(
+        **GOAL, legacy_goal_m=LEGACY_GOAL, curve_profile=CURVE_PROFILE,
+        on_target_by_goal_region={
+            name: _on_target(old_shots, new_shots, lambda row: row.get("empty_goal_region", "unknown") == name)
+            for name in GOAL_REGIONS
+        },
         tof_profile=args.tof_profile, ego_timing=EGO_TIMING, seeds=args.seeds, candidate_gap_m=args.candidate_gap_m,
         baseline_sha256=hashes[baseline], candidate_sha256=hashes[candidate], walking_people=args.walking_people,
         per_seed=per_seed,
@@ -269,13 +289,18 @@ def main():
         _write(out / "people_pairs.json", pairs)
     _write(out / "comparison.json", report)
     result = report["empty_on_target"]
-    print(f"{result['baseline']['n']} paired shots on target")
+    print(f"{result['baseline']['n']} paired shots on target, clear goal {GOAL_WIDTH:.2f} x {GOAL_HEIGHT:.2f} m, {CURVE_PROFILE} curves")
     for arm in ("baseline", "candidate"):
         row = result[arm]
         print(f"{arm}: {row['conservative_save']} conservative saves, {row['goal']} goals, "
               f"{row['touch_before_goal']} touches before goal, {row['held_at_end']} holds at end, "
               f"{row['bilateral_before_goal']} bilateral contacts ({row['bilateral_100ms']} sustained for >=100 ms), "
               f"{row['fall']} falls, {row['unresolved']} unresolved")
+    for name, region in report["on_target_by_goal_region"].items():
+        a, b = region["baseline"], region["candidate"]
+        if a["n"]:
+            print(f"  {name} ({a['n']} on target)  saves {a['conservative_save']} -> {b['conservative_save']}, "
+                  f"goals {a['goal']} -> {b['goal']}")
     print(out / "comparison.json")
     if args.people_ab:
         exposed = report["people_ab"]["exposed"]

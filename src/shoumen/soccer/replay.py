@@ -156,6 +156,8 @@ def load_empty_goal_fixture(path: str | Path) -> tuple[ShotBatch, torch.Tensor]:
     protocol = fixture.get("protocol", {})
     if protocol.get("physics_dt_s") != DT_S or protocol.get("physics_steps") != PHYSICS_STEPS:
         raise ValueError("Recreate the empty-goal fixture with 500 Hz physics for the current shot clock")
+    if (protocol.get("goal_width_m"), protocol.get("goal_height_m")) != (GOAL_WIDTH, GOAL_HEIGHT):
+        raise ValueError(f"Recreate the empty-goal fixture with the current {GOAL_WIDTH:.2f} x {GOAL_HEIGHT:.2f} m goal")
     rows = fixture["shots"]
     count = fixture["count"]
     if count < 1 or len(rows) != count or [row["id"] for row in rows] != list(range(count)):

@@ -13,8 +13,10 @@ import torch
 from torch import Tensor
 
 
-GOAL_WIDTH = 1.50
-GOAL_HEIGHT = 0.90
+# Hardware clear opening in metres, measured between the inner post faces
+# and from the ground to the underside of the crossbar.
+GOAL_WIDTH = 1.80
+GOAL_HEIGHT = 1.20
 GRAVITY = 9.81
 
 
@@ -34,6 +36,8 @@ class SoccerBall:
 
 
 BALL = SoccerBall()
+GOAL_BALL_Y_MAX = GOAL_WIDTH / 2 - BALL.radius
+GOAL_BALL_Z_MAX = GOAL_HEIGHT - BALL.radius
 
 
 @dataclass(frozen=True)
@@ -62,8 +66,8 @@ def sample_shots(count: int, *, generator: torch.Generator, rolling_fraction: fl
     launch_z = torch.where(rolling, h, 0.16 + 0.44 * u[:, 3])
     speed_x = 4.0 + 4.0 * u[:, 4]
     # Sample the entire clear opening. Post strikes remain possible for oblique shots.
-    target_y = (2 * u[:, 5] - 1) * (GOAL_WIDTH / 2 - BALL.radius)
-    target_z = h + torch.rand(count, device=generator.device, generator=generator) * (GOAL_HEIGHT - 2 * h)
+    target_y = (2 * u[:, 5] - 1) * GOAL_BALL_Y_MAX
+    target_z = h + torch.rand(count, device=generator.device, generator=generator) * (GOAL_BALL_Z_MAX - h)
     target_z = torch.where(rolling, h, target_z)
     flight = launch_x / speed_x
     speed_y = (target_y - launch_y) / flight
@@ -103,9 +107,9 @@ class GoalLine:
         fraction = x0 / torch.where(dx != 0, dx, 1.0)
         yz = previous[:, 1:] + fraction[:, None] * (current[:, 1:] - previous[:, 1:])
         in_mouth = (
-            (yz[:, 0].abs() <= GOAL_WIDTH / 2 - BALL.radius)
+            (yz[:, 0].abs() <= GOAL_BALL_Y_MAX)
             & (yz[:, 1] >= BALL.radius - self.ground_tolerance)
-            & (yz[:, 1] <= GOAL_HEIGHT - BALL.radius)
+            & (yz[:, 1] <= GOAL_BALL_Z_MAX)
         )
         self.through_mouth = torch.where(center_crossed, in_mouth, self.through_mouth) & (x1 <= 0)
         trailing_edge_crossed = (x0 >= -BALL.radius) & (x1 < -BALL.radius)

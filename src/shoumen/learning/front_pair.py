@@ -6,6 +6,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from shoumen.learning import goal_curve
 from shoumen.learning.imitation import KEEPER_V1, VIDEO_V1
 from shoumen.learning.motion import DIVE, JUMP, SIDESTEP, STAND, _CURVE_SCALE, curve_offsets
 from shoumen.soccer.shooting import BALL
@@ -49,25 +50,35 @@ def uses_front_pair(skill_id):
     return (skill_id >= SIDESTEP) & (skill_id <= JUMP)
 
 
-def midpoint_curve_tables(like: Tensor, imitation_mode=KEEPER_V1) -> tuple[Tensor, Tensor]:
+def midpoint_curve_tables(like: Tensor, imitation_mode=KEEPER_V1) -> tuple[Tensor, ...]:
     """Return gather tables in skill ID order on the caller's device."""
     if imitation_mode not in (KEEPER_V1, VIDEO_V1):
         raise ValueError("Front midpoint sidestep requires calibrated T1 curve offsets")
     offsets = curve_offsets(imitation_mode)
-    return (
+    tables = (
         like.new_tensor((((0, 0, 0),) * 4, _SIDESTEP_MIDPOINT_OFFSETS, offsets[DIVE], offsets[JUMP])),
         like.new_tensor(((0, 0, 0), tuple(np.asarray(_CURVE_SCALE[SIDESTEP]) * 0.65),
                          _CURVE_SCALE[DIVE], _CURVE_SCALE[JUMP])),
     )
+    if imitation_mode == KEEPER_V1 and goal_curve.CURVE_PROFILE == "goal180":
+        return (*tables, goal_curve.key_table(like))
+    return tables
 
 
 def decode_midpoint_curves(skill_ids: Tensor, coefficients: Tensor, feet: Tensor, *,
                            imitation_mode=KEEPER_V1, tables=None) -> tuple[Tensor, Tensor]:
     """Decode batched normalized 4x3 coefficients at nominal FL/FR toe centers."""
-    offsets, scale = midpoint_curve_tables(feet, imitation_mode) if tables is None else tables
+    tables = midpoint_curve_tables(feet, imitation_mode) if tables is None else tables
+    offsets, scale = tables[:2]
     anchor = feet.mean(dim=-2, keepdim=True)
     sides = 1 - 2 * (coefficients[:, 1, 1] < 0).long()
     sides = sides.masked_fill(skill_ids == STAND, 0)
+    if len(tables) == 3:
+        action = coefficients.clamp(-1, 1)
+        x = offsets[skill_ids, :, 0] + action[..., 0] * scale[skill_ids, None, 0]
+        yz = goal_curve.solve_yz(action, sides, tables[2][skill_ids])
+        free = anchor + torch.cat((x.unsqueeze(-1), yz), dim=-1)
+        return sides, torch.cat((anchor, free), dim=1)
     free = offsets[skill_ids]
     free[..., 1] *= sides[:, None]
     free = anchor + free + coefficients.clamp(-1, 1) * scale[skill_ids, None]

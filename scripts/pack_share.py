@@ -107,7 +107,7 @@ def add_trio(files, directory, *, frozen=False):
     identity = saved_imitation_identity(manifest)
     if identity.get("imitation_mode") != KEEPER_V1:
         raise ValueError("50hz snapshots require the Keeper prior")
-    reward = reward_identity(FIFTY_HZ)
+    reward = reward_identity(FIFTY_HZ, curve_parent_sha256=manifest.get("curve_parent_sha256"))
     verify_reward_identity(manifest, reward, directory / "manifest.json")
     u = manifest["updates"]
     if not manifest["all_skills_at_update"]:

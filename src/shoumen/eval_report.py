@@ -183,6 +183,38 @@ def _deployment_lines(report, labels):
     return lines
 
 
+def _target_region_lines(report):
+    if "key_target_reference" not in report:
+        return []
+    ref = report["key_target_reference"]
+    old = ref["legacy_goal_m"]
+    r = ref["ball_radius_m"]
+    names = dict(legacy_opening="原范围", left_extension="左侧新增", right_extension="右侧新增",
+                 top_extension="上方新增", left_top_corner="左上角新增", right_top_corner="右上角新增",
+                 outside_opening="球心范围外")
+    lines = [
+        "", "## 按贝塞尔关键步指令分区（无球）", "",
+        f"底层准备时间为 {ref['preparation_ms']:g} ms。按复位时的机身朝向，以双前足中点指令的横向位置 Y 和离地高度 Z 分组。"
+        f"将 {ref['goal_width_m']:.2f} × {ref['goal_height_m']:.2f} m 球门的球心范围投影到指令平面，"
+        f"左右各至 {100*ref['max_abs_y_m']:.1f} cm，高 {100*r:.1f}–{100*ref['max_z_m']:.1f} cm。"
+        f"以原球门左右各 {100*(old['goal_width_m']/2-r):.1f} cm、高至 {100*(old['goal_height_m']-r):.1f} cm 为分界。"
+        "新增侧区和上区均不包含两个新增角区。实际来球在拦截面和门线处的高度可能不同。", "",
+        "| 指令区域 | 回合 | 实测关键步 | 中点命中 | 中点与双足命中 | 提前失败 | 末秒站稳 | 中点命中且末秒站稳 | 落地滑移中位数 cm（有效数） |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for key, group in report["overall"]["by_key_target_region"].items():
+        slip = group["landing_contact_slip_m"]
+        values = [names[key], str(group["episodes"]), str(group["measured_key"])]
+        for field in ("key_hit", "combined_key_hit", "failure", "stable_last_second", "key_hit_and_stable"):
+            values.append(f"{group[field]['rate']:.1%}" if group[field] else "—")
+        values.append(f"{100*slip['median']:.2f} ({slip['episodes']})" if slip["episodes"] else "—")
+        lines.append("| " + " | ".join(values) + " |")
+    return lines + [
+        "", "命中率和站稳率均以本区全部指令为分母，未到关键步即失败仍计入。落地滑移只取动作结束后完整 0.5 秒的接触点滑移积分。"
+        "零样本表示尚未测试。分技能与方向数据见 report.json 的 by_key_target_region。", "",
+    ]
+
+
 def markdown(report):
     group = report["overall"]
     config = report["config"]
@@ -197,7 +229,7 @@ def markdown(report):
             mode += "，关闭外部冲击"
     labels = dict(sidestep="侧移", dive="侧扑", jump="跳跃", left="左", right="右")
     interception = "、".join(map(str, KEY_STEPS[1:]))
-    curves = "50" if config.get("baseline_curves") else "50-recovery"
+    curves = config.get("evaluation_curve_profile") or ("50" if config.get("baseline_curves") else "50-recovery")
     lines = [
         f"# T1 第 {config['update']} 轮 · 三技能独立评估", "",
         f"物理 {PHYSICS_HZ} Hz，策略 {CONTROL_HZ} Hz。"
@@ -216,6 +248,7 @@ def markdown(report):
             "key_hit", "all_steps_hit", "pair_hit", "recovered_at_episode_end",
             "stable_last_second", "episode_pass", "strict_pass"))
         lines.append("| " + " | ".join(values) + " |")
+    lines += _target_region_lines(report)
     lines += _deployment_lines(report, labels)
     lines += ["", "## 恢复失败排查", "",
               "| 技能 | 方向 | 摔倒 | 自碰 | 超差 | 无效 | 到时未恢复 | 仅关节超差 | 曾确认 | 曾确认后失稳 |",

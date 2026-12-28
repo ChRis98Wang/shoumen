@@ -134,7 +134,8 @@ def compare(base, alternate, *, checkpoint_mode=None):
     a, source_a = metadata(base)
     b, source_b = metadata(alternate)
     ca, cb = a["config"], b["config"]
-    if ca.get("baseline_curves") != cb.get("baseline_curves"):
+    if (ca.get("baseline_curves") != cb.get("baseline_curves")
+            or ca.get("evaluation_curve_profile", "legacy") != cb.get("evaluation_curve_profile", "legacy")):
         raise ValueError("Evaluation command curves differ")
     # A randomized run can always be paired with a nominal ablation. Two
     # randomized runs must have the same effective domains for a repeat.

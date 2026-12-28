@@ -113,6 +113,54 @@ def test_dive_jump_and_sidestep_need_real_amplitude():
     assert [r["key_step"] for r in rows] == [13, 13, 15, 15, 12, 12]
 
 
+def test_goal_regions_use_assigned_key_coordinates_even_before_early_failure():
+    cfg, trace = fixture()
+    cfg["initial_yaw_rad"] = np.zeros(6)
+    trace["grip_front_slip_mps"] = np.full((6, 500), .04)
+    targets = np.array([[.1, .20], [-.1, .96], [.75, .30], [-.75, .30], [.75, 1.02], [-.75, 1.02]])
+    # Solve just P2 so neither the raw P2 nor P4 could supply the right zone.
+    def weight(t):
+        return 6 * t**2 * (1 - t)**2
+    cfg["points"][:, 2, 1:] = targets / weight(np.array([13, 13, 15, 15, 12, 12])[:, None] / 25)
+    phases = np.arange(1, 26) / 25
+    trace["toe_xyz_m"][:, 10:35, :, 1:] += weight(phases)[None, :, None, None] * cfg["points"][:, None, None, 2, 1:]
+    trace["terminated"][4, 8] = True
+    trace["failure"][4, 8] = 1
+    # Right jump misses the corner, yet must be counted under corner commands.
+    trace["toe_xyz_m"][5, 21, :, 1] += .3
+    trace["tracking_error_m"][5, 21] = .3
+    trace["recovered"][3, -1] = False
+    trace["foot_load"][3, -1, 0] = False
+    trim_after_done(trace)
+    validate_trace(cfg, trace)
+    rows = score_batch(cfg, trace, trial_plan(6, 1, 41)[0])
+    assert [row["key_target_region"] for row in rows] == [
+        "legacy_opening", "top_extension", "left_extension", "right_extension", "left_top_corner", "right_top_corner"]
+    np.testing.assert_allclose([[r["key_target_y_m"], r["key_target_z_m"]] for r in rows], targets)
+    assert rows[4]["key_midpoint_z_m"] is None
+    np.testing.assert_allclose(rows[5]["key_midpoint_y_m"], -.45)
+    report = summarize_all(rows)
+    zones = report["overall"]["by_key_target_region"]
+    assert sum(z["episodes"] for z in zones.values()) == len(rows)
+    assert zones["outside_opening"]["key_hit"] is None
+    assert zones["left_top_corner"]["measured_key"] == 0
+    assert zones["left_top_corner"]["failure"]["rate"] == 1
+    assert zones["left_top_corner"]["key_hit"]["denominator"] == 1
+    assert zones["left_top_corner"]["landing_contact_slip_m"]["median"] is None
+    assert zones["right_top_corner"]["measured_key"] == 1
+    assert zones["right_top_corner"]["key_hit"]["rate"] == 0
+    assert zones["right_extension"]["key_hit"]["rate"] == 1
+    assert zones["right_extension"]["key_hit_and_stable"]["rate"] == 0
+    assert report["skills"]["dive"]["by_key_target_region"]["left_extension"]["key_hit_and_stable"]["rate"] == 1
+    assert report["table"][5]["by_key_target_region"]["right_top_corner"]["episodes"] == 1
+    np.testing.assert_allclose(zones["left_extension"]["landing_contact_slip_m"]["median"], .02)
+    rendered = markdown(dict(config=dict(update=1, randomize=True, suppress_pulse=False, seed=41,
+                                         trials_per_side=1), **report))
+    assert "按贝塞尔关键步指令分区（无球）" in rendered and "左上角新增 | 1 | 0" in rendered
+    assert "球心范围外 | 0 | 0 | —" in rendered
+    json.dumps(report, allow_nan=False)
+
+
 def test_pose_tolerances_and_wrong_order():
     pose = dict(error_m=.035, misalignment_m=.055, signed_lateral_m=.23)
     assert front_key_pose_hit(DIVE, pose) and front_key_pose_hit(JUMP, pose)
