@@ -2,11 +2,15 @@
 
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 
-from shoumen.ego_score import FORECAST_MS, crossing, eta, score, validate_timeline
+from shoumen.ego_score import DECISION_MS, FORECAST_MS, STEPS, crossing, eta, fixed_gap_action, score, validate_timeline
 
 
 def test_nonuniform_forecast_intervals():
@@ -22,13 +26,14 @@ def test_nonuniform_forecast_intervals():
 
 
 def _archive(path, arm, states):
-    """A dive at 200 ms intercepts a shot. Its empty-net replay scores at 956 ms."""
+    """A dive intercepts a shot at 700 ms. Its empty-net replay scores at 956 ms."""
     empty = arm == "empty"
-    n = 10 if empty else 60
-    ticks = np.arange(1, n * 50 + 1)
+    reactive = DECISION_MS == 20
+    n = (956 + DECISION_MS - 1) // DECISION_MS if empty else STEPS
+    ticks = np.arange(1, n * DECISION_MS // 2 + 1)
     ms = ticks * 2
     controls = ticks[9::10]
-    decisions = np.arange(n) * 100
+    decisions = np.arange(n) * DECISION_MS
     xyz = np.zeros((len(ticks), 1, 3))
     xyz[:, 0, 0] = 1.8 - .002 * ms
     xyz[:, 0, 2] = .1
@@ -52,28 +57,36 @@ def _archive(path, arm, states):
              pose=pose, velocity=np.zeros_like(pose[..., :3]), frame=np.arange(len(controls))[:, None],
              start=zero + 20, touch=touch, goal=goal, front=np.stack((touch, zero), -1),
              ground=zero, post=zero, invalid=zero.astype(bool), fell=zero.astype(bool), held=zero.astype(bool),
-             capture=controls[:, None] / 500, seen=~zero.astype(bool))
+             capture=controls[:, None] // 50 / 10, seen=~zero.astype(bool))
     last = decisions[:, None] == decisions[-1]
     action = np.zeros((n, 1, 14))
+    commit = 15 if reactive else 2
     if not empty:
-        action[2, 0, 0] = 2
+        action[commit, 0, 0] = 2
     obs = np.zeros((n, 1, 205))
-    obs[:3, 0, 186] = 1
-    obs[2, 0, 158] = 1
+    obs[:commit + 1, 0, 186] = 1
+    obs[commit, 0, 158] = 1
+    if reactive:
+        # First eligible at 180 ms, with one 20 ms interval without a valid track.
+        obs[9:commit, 0, 158] = 1
+        obs[12, 0, 158] = 0
+    slots = np.zeros((n, 1, 4, 52))
+    slots[commit, 0, -2:, 6:8] = [[.2, 1], [.1, 1]]
     features = np.zeros((n, 1, 6, 3))
-    features[2, 0, 3:, 0] = [.52, .48, .40]
+    features[commit, 0, 3:, 0] = [.52, .48, .40]
+    step = DECISION_MS // 20
     rng = np.array([sha256(state.tobytes()).hexdigest() for state in states[:n]])
     np.savez(path / f"{arm}_decisions", ms=decisions, term=last & empty, trunc=last & (not empty),
-             live=np.ones_like(last), invalid=np.zeros_like(last), end_goal=goal[4::5], end_touch=touch[4::5],
+             live=np.ones_like(last), invalid=np.zeros_like(last), end_goal=goal[step-1::step], end_touch=touch[step-1::step],
              obs=obs, features=features, action=action, proposed=action, rng=rng,
-             eligible=decisions[:, None] == 200, accepted=action[..., 0] != 0, valid=obs[..., 158:159].astype(bool),
+             eligible=obs[..., 158].astype(bool), accepted=action[..., 0] != 0, valid=obs[..., 158:159].astype(bool),
              first_active=np.full((n, 1), 20), gap=np.full((n, 1), .22), yaw=np.zeros((n, 1)),
-             mid=np.zeros((n, 1, 3)), slots=np.zeros((n, 1, 4, 52)),
+             mid=np.zeros((n, 1, 3)), slots=slots,
              points=np.broadcast_to([.4, 0, .1], (n, 1, 5, 3)))
 
 
-def test_first_shot_pair_recovers_physics_ms_and_stable_stop(tmp_path):
-    state = np.arange(60, dtype=np.uint8).reshape(60, 1, 1)
+def _fixture(tmp_path, **extra):
+    state = np.arange(STEPS, dtype=np.int32).astype(np.uint8).reshape(STEPS, 1, 1)
     np.savez(tmp_path / "rng", states=state)
     zeros = np.zeros((1, 3))
     pos = np.array([[1.8, 0, .1]])
@@ -83,8 +96,12 @@ def test_first_shot_pair_recovers_physics_ms_and_stable_stop(tmp_path):
         np.savez(tmp_path / f"{arm}_initial", world_origin=zeros, origin=zeros, axes=np.eye(3)[None],
                  root=np.array([[0., 0, 0, 0, 0, 0, 1]]), pos=pos, vel=zeros, spin=zeros, translation=zeros,
                  q=np.array([[0., 0, 0, 1]]), first_detection=np.array([True]), cam_delay=np.array([.08]),
-                 weights=np.broadcast_to([0., 0, 0, 0, 1], (26, 2, 5)), toe_offsets=np.zeros((2, 3)))
+                 weights=np.broadcast_to([0., 0, 0, 0, 1], (26, 2, 5)), toe_offsets=np.zeros((2, 3)), **extra)
         _archive(tmp_path, arm, state)
+
+
+def test_first_shot_pair_recovers_physics_ms_and_stable_stop(tmp_path):
+    _fixture(tmp_path)
     out = tmp_path / "analysis"
     summary = score(tmp_path, None, out)
     row = json.loads((out / "shots.json").read_text())["A"][0]
@@ -96,6 +113,84 @@ def test_first_shot_pair_recovers_physics_ms_and_stable_stop(tmp_path):
     assert row["key_error_m"] == pytest.approx(.022)
     assert row["end_ms"] == 6000 and row["empty_goal_ms"] == 956
     assert row["first_active_ms"] == 400 and row["outcome"] == "save"
+    assert row["actual_gap_at_empty_m"] == pytest.approx(.22)
+    assert row["mid_to_empty_at_cross_m"] == pytest.approx(.022)
+    assert row["target_minus_empty_yz_m"] == [0., 0.]
+    assert row["unresolved_reason"] is None
+
+
+def _read(path):
+    with np.load(path, allow_pickle=False) as loaded:
+        return dict(loaded)
+
+
+def test_fixed_gap_audits_only_the_committed_gap(tmp_path):
+    _fixture(tmp_path)
+    data = _read(tmp_path / "A_decisions.npz")
+    data["action"][2, 0, 13] = fixed_gap_action(.22)
+    np.savez(tmp_path / "A_decisions", **data)
+    with pytest.raises(ValueError, match="proposal"):
+        score(tmp_path, None, tmp_path / "missing_manifest")
+    np.savez(tmp_path / "original_packet", fire=np.array([2]), fixed_gap_m=.22,
+             packet=data["action"][2], points=data["points"][2], gap=data["gap"][2])
+    assert score(tmp_path, None, tmp_path / "ok")["definitions"]["fixed_gap_m"] == .22
+    data["action"][2, 0, 12] = -.6
+    np.savez(tmp_path / "A_decisions", **data)
+    with pytest.raises(ValueError, match="proposal"):
+        score(tmp_path, None, tmp_path / "invalid")
+
+
+def test_reactive_pair_reuses_images_until_next_camera_tick(tmp_path):
+    subprocess.run([sys.executable, "-B", __file__, str(tmp_path)], check=True,
+                   env={**os.environ, "SHOUMEN_EGO_TIMING": "reactive"})
+
+
+def _reactive_pair(tmp_path):
+    _fixture(tmp_path, ego_timing=np.array("reactive"))
+    summary = score(tmp_path, None, tmp_path / "ok")
+    row = json.loads((tmp_path / "ok/shots.json").read_text())["A"][0]
+    assert row["key_ms"] == row["empty_plane_ms"] == row["submission_estimate_ms"] == 700
+    assert row["first_ready_ms"] == 180 and row["submit_ms"] == 300
+    assert row["submit_wait_ms"] == 120 and row["eligible_wait_ms"] == 100
+    assert row["earliest_key_minus_empty_ms"] == -120
+    assert [x["ms"] for x in row["camera"]["exposures"]] == [0, 100, 200, 300]
+    assert summary["definitions"]["camera_hz"] == 10 and summary["definitions"]["planner_hz"] == 50
+    data = _read(tmp_path / "A_controls.npz")
+    data["capture"][0] = .02
+    np.savez(tmp_path / "A_controls", **data)
+    with pytest.raises(ValueError, match="camera exposure cadence mismatch"):
+        score(tmp_path, None, tmp_path / "invalid")
+
+
+def test_people_pair_rejects_sensor_changes_and_ignores_unavailable_images(tmp_path):
+    base, candidate = tmp_path / "clear", tmp_path / "people"
+    for path in (base, candidate):
+        path.mkdir()
+        frame = np.zeros((1, 49))
+        if path == candidate:
+            frame[0, -1] = 2.
+        layout = np.zeros((1, 2, 6))
+        layout[0, 0, 0] = 3.
+        _fixture(path, first_image_features=frame, people_layout=layout, walking_people=np.array(True))
+        pixels = np.zeros((61, 1), dtype=np.int32)
+        if path == candidate:
+            pixels[:3, 0] = [10, 15, 8]
+        received = np.ones((61, 1), dtype=bool)
+        received[0] = False
+        np.savez(path / "people_ab", arm=path.name, checkpoint_sha256="frozen", predictor_sha256="predictor",
+                 sensor_rng=np.zeros((61, 3, 16)), ms=np.arange(61)*100, received=received, pixels=pixels)
+    for name in ("empty_initial", "empty_decisions", "empty_controls", "empty_physics"):
+        (candidate / f"{name}.npz").unlink()
+    score(base, None, base / "ok")
+    score(candidate, base, candidate / "ok")
+    row = json.loads((candidate / "ok/shots.json").read_text())["A"][0]
+    assert row["people_count"] == 1
+    assert row["people_frames"] == [dict(capture_ms=100, available_ms=200, pixels=15)]
+    log = _read(candidate / "people_ab.npz")
+    log["sensor_rng"][5, 0, 0] += 1
+    np.savez(candidate / "people_ab", **log)
+    with pytest.raises(ValueError, match="sensor_rng"):
+        score(candidate, base, candidate / "invalid")
 
 
 def test_paired_replay_detects_different_sensor_draws():
@@ -107,3 +202,7 @@ def test_paired_replay_detects_different_sensor_draws():
     states[-1, -1, -1] ^= 1
     with pytest.raises(ValueError, match="RNG archive"):
         check_rng(decisions, {"states": states}, "candidate")
+
+
+if __name__ == "__main__":
+    _reactive_pair(Path(sys.argv[1]))

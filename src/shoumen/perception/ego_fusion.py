@@ -5,7 +5,7 @@ from torch import nn
 
 from shoumen.perception.depth_cnn import CHANNELS, ENCODER_PROTOCOL, POOL32_PROTOCOL
 from shoumen.perception.relative_memory import SKILL_KEY_STEPS, history, physical_forecast, relative_measurement
-from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.ego_clock import CAMERA_HZ, PLANNER_PREPARATION_STEPS, PREDICTOR_TIMING
 
 FUSED_PROTOCOL = "relative-grip-proprio-v3"
 FUSED_DIM = 36
@@ -23,8 +23,8 @@ def fusion_layout(*, cnn=False, pooled=False):
         rate_scale_rad_s=list(RATE_SCALE), rate_noise_rad_s=list(RATE_NOISE),
         relative_frame="front-midpoint-gravity-aligned", angle_noise_rad=.005,
     )
-    if EGO_TIMING != "standard":
-        layout.update(ego_timing=EGO_TIMING, camera_hz=PLANNER_HZ, preparation_steps=PLANNER_PREPARATION_STEPS)
+    if PREDICTOR_TIMING != "standard":
+        layout.update(ego_timing=PREDICTOR_TIMING, camera_hz=CAMERA_HZ, preparation_steps=PLANNER_PREPARATION_STEPS)
     if cnn:
         layout["features"].append("depth_cnn_local")
         layout["dims"].append(CHANNELS)

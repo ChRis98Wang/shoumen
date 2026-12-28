@@ -61,11 +61,16 @@ class FmnCamera(EgoDepthCamera):
         self.rect[ids, :2] = p[:, 11:13]
         self.rect[ids, 2:] = ((0.02 + 0.02 * s) * p[:, 13]).sqrt()[:, None]
 
-    def _measure_chunks(self, raw, ids):
-        # PlannerEnv acquires all lanes once per decision. Extra indexed
-        # captures on reset take zero simulation time, even for a full reset.
-        if self.randomize and ids is None:
+    def advance_controls(self):
+        if self.randomize:
             self.steps.add_(CONTROLS_PER_STEP).clamp_max_(RAMP_CONTROLS)
+
+    def _measure_chunks(self, raw, ids):
+        # Synchronous profiles acquire all lanes once per decision. With
+        # staggered captures the environment advances time before indexing.
+        # Extra reset captures always take zero simulation time.
+        if ids is None:
+            self.advance_controls()
         return super()._measure_chunks(raw, ids)
 
     def _measure(self, raw, rows):

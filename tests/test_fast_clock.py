@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("profile", ["standard", "fast10", "fast"])
+@pytest.mark.parametrize("profile", ["standard", "fast10", "fast", "reactive"])
 def test_profile(profile, tmp_path):
     env = dict(os.environ, SHOUMEN_EGO_TIMING=profile, OMP_NUM_THREADS="1")
     env["PYTHONPATH"] = os.pathsep.join((str(ROOT), str(ROOT / "src"), env.get("PYTHONPATH", "")))
@@ -22,7 +22,7 @@ def check(root):
     import torch
 
     from scripts.ego_planner import parse_args
-    from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ, CONTROLS_PER_STEP
+    from shoumen.ego_clock import CAMERA_HZ, EGO_TIMING, PLANNER_HZ, CONTROLS_PER_STEP, PREDICTOR_TIMING
     from shoumen.ego_budget import speed_budget
     from shoumen.ego_training import PROFILE
     from shoumen.learning.keeper_timing import KeeperTiming, timing_identity
@@ -38,14 +38,16 @@ def check(root):
     torch.set_num_threads(1)
     fast25 = EGO_TIMING == "fast"
     standard = EGO_TIMING == "standard"
-    assert PLANNER_HZ == (25 if fast25 else 10)
+    reactive = EGO_TIMING == "reactive"
+    assert CAMERA_HZ == (25 if fast25 else 10)
+    assert PLANNER_HZ == (50 if reactive else CAMERA_HZ)
     assert CONTROLS_PER_STEP * PLANNER_HZ == 50
     assert PREPARATION_STEPS == WAIT_MIN_STEPS == 10
     assert CATCH.exposures == 2 and CATCH.preparation_steps == (10 if standard else 5)
     assert FORECAST_STEPS == ((22, 23, 25) if standard else (17, 18, 20))
     assert KeeperTiming("cpu").slot.tolist() == [0, 1, 2, 0]
     assert rollout_clock(PLANNER_HZ, 500, 2, 1.)["physics_ticks"] == 500
-    assert parse_args(["train"]).rollout_steps == (40 if fast25 else 16)
+    assert parse_args(["train"]).rollout_steps == round(PLANNER_HZ * 1.6)
     old = dict(planner_hz=10, catch_sha256="9e4e31909fb521f182225b058c6f81bd29b9aefc216c64867e579e662939b311",
                interception_reward=dict(timing=dict(
                    sha256="7e92457169e783e7884702edaf6e8ac4fbc0f1dcde060e1962cd15d0170545cd")))
@@ -57,7 +59,7 @@ def check(root):
     else:
         assert mapped == old
 
-    env = FakePlannerEnv(root, training=dict(ego_timing=EGO_TIMING, people=True))
+    env = FakePlannerEnv(root, training=dict(ego_timing=PREDICTOR_TIMING, people=True))
     track = env._track
     assert track.people_trained and track.samples.size(1) == (7 if fast25 else 6)
     incompatible = torch.load(env.cfg.predictor_path, map_location="cpu", weights_only=True)
@@ -72,23 +74,27 @@ def check(root):
     samples = torch.zeros(2, 49)
     visible = torch.ones(2, dtype=torch.bool)
     first = [None, None]
-    for tick in range(7):
+    for tick in range(16 if reactive else 7):
         now = tick / PLANNER_HZ
         samples[:, 0] = 4 - 5 * now
-        track.capture(samples, visible, now, delay)
-        track.capture(samples, visible, now, delay)
+        if tick % (PLANNER_HZ // CAMERA_HZ) == 0:
+            track.capture(samples, visible, now, delay)
+            track.capture(samples, visible, now, delay)
         _, masks = track.features(now)
         for lane in range(2):
             if masks[lane, -1] and first[lane] is None:
                 first[lane] = round(now * 1000)
-    assert first == ([120, 160] if fast25 else [200, 300])
+    assert first == ([180, 220] if reactive else [120, 160] if fast25 else [200, 300])
     limits = speed_budget()["delay_endpoints"]
     assert [row["decision_ms"] for row in limits] == first
     assert [row["skills"]["jump"]["key_ms"] for row in limits] == [t + 20 * FORECAST_STEPS[0] for t in first]
     assert limits[1]["skills"]["jump"]["axial_m_s"] == pytest.approx(
-        {"standard": 4.636, "fast10": 5.361, "fast": 6.862}[EGO_TIMING], abs=.002)
+        {"standard": 4.636, "fast10": 5.361, "fast": 6.862, "reactive": 6.127}[EGO_TIMING], abs=.002)
     track.reset(torch.tensor([0]))
     assert track.features(now)[1][:, -1].tolist() == [False, True]
+
+    if reactive:
+        check_staggered()
 
     # Real PPO, optimizer, checkpoint and camera RNG on two stubbed CPU lanes.
     env.cfg.tracker_dr = {"preset": "deploy", "disable": []}
@@ -98,10 +104,16 @@ def check(root):
     cam.profile_rng = torch.Generator().manual_seed(54672)
     cam.people = SimpleNamespace(rng=torch.Generator().manual_seed(818))
     app = SimpleNamespace(is_running=lambda: True)
+    if reactive:
+        from unittest.mock import Mock
+        env.enable_save_reward = Mock()
+        env.set_save_progress = Mock()
     for update in (1, 2):
         out = root / f"run{update}"
         cli = ["train", "--people", "--num-envs", "2", "--rollout-steps", "4",
                "--updates", "1", "--out-dir", str(out)]
+        if reactive and update == 1:
+            cli.extend(["--save-reward", "combined"])
         if update == 2:
             cli.extend(["--resume", str(root / "run1/latest.pt")])
             cam.people.rng.manual_seed(876)
@@ -109,6 +121,11 @@ def check(root):
         train(env, app, args, cli)
         ck = _load_checkpoint(out / "latest.pt")
         identity = ck["identity"]
+        if reactive:
+            assert identity["save_reward"]["mode"] == "combined"
+            env.enable_save_reward.assert_called_with("combined")
+            env.set_save_progress.assert_called_with(4 * (update-1))
+            assert "save_timing" in ck["last_metric"]
         assert identity["ego_profile"] == PROFILE and identity["people"] is True
         assert identity["ppo"]["gamma"] ** PLANNER_HZ == pytest.approx(.99 ** 10)
         assert identity["ppo"]["gae_lambda"] ** PLANNER_HZ == pytest.approx(.95 ** 10)
@@ -117,6 +134,38 @@ def check(root):
         checks = ck["last_metric"]["first_update_verification"]
         assert checks["finite_high_level_gradients"] and checks["low_level_frozen_and_unchanged"]
         assert checks["cnn_frozen_and_unchanged"] and checks["predictor_frozen_and_unchanged"]
+
+
+def check_staggered():
+    import torch
+
+    from shoumen.perception.ego_tof import FmnCamera
+    from shoumen.perception.head_camera import CameraMount
+    from shoumen.tasks.goalkeeper_direct.config.t1.relative_planner_env import RelativePlannerEnv
+
+    # Launch lane 0 at control 0, lane 1 at 2. An indexed reset must not
+    # consume a control tick or advance an unrelated camera's schedule.
+    events = []
+    camera = object.__new__(FmnCamera)
+    camera.randomize, camera.steps = True, torch.zeros(2)
+    camera.buffer = SimpleNamespace(sampled_delay_s=torch.zeros(2))
+    camera.optical_detection = lambda state, pose, ids: (torch.ones(len(ids), 3), torch.ones(len(ids)).bool())
+    fb = SimpleNamespace(base_pose=None, q=torch.zeros(2, 12), rpy=torch.zeros(2, 3))
+    track = SimpleNamespace(fused=False, cnn=False,
+                            capture=lambda x, ok, t, delay, ids: events.append((round(1000*t), ids.tolist())))
+    env = SimpleNamespace(_camera=camera, _track=track, cfg=SimpleNamespace(randomize=False),
+                          _mount=CameraMount(), _ticks=0, episode_length_buf=torch.zeros(2).long(),
+                          body=SimpleNamespace(feedback=lambda: fb, manager=SimpleNamespace(get_state_0=lambda: None)))
+    RelativePlannerEnv._capture(env, torch.arange(2))
+    for i in range(1, 11):
+        env._ticks += 10
+        RelativePlannerEnv._capture(env)
+        env.episode_length_buf.add_(1)
+        if i == 2:
+            env.episode_length_buf[1] = 0
+            RelativePlannerEnv._capture(env, torch.tensor([1]))
+    assert events == [(0, [0, 1]), (40, [1]), (100, [0]), (140, [1]), (200, [0])]
+    assert camera.steps.tolist() == [10., 10.]
 
 
 if __name__ == "__main__":

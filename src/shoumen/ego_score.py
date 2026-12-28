@@ -9,16 +9,20 @@ from pathlib import Path
 
 import numpy as np
 
-from shoumen.ego_clock import CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.ego_clock import (
+    CAMERA_HZ, CONTROLS_PER_CAPTURE, CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS,
+)
 from shoumen.timing import ACTIVE_STEPS, CONTROL_HZ, KEY_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
 
 
-SEEDS = (202612220, 202612221)
+ALL_SEEDS = tuple(range(202612220, 202612228))
+SEEDS = ALL_SEEDS[:2]
 N_ENVS = 256
 STEPS = 6 * PLANNER_HZ
 TICK_MS = 1000 // PHYSICS_HZ
 CONTROL_MS = TICK_MS * PHYSICS_STEPS_PER_CONTROL
 DECISION_MS = CONTROL_MS * CONTROLS_PER_STEP
+CAPTURE_MS = CONTROL_MS * CONTROLS_PER_CAPTURE
 HORIZON_MS = STEPS * DECISION_MS
 TAIL_CONTROLS = CONTROL_HZ // 2
 # RelativeTrack outputs jump, sidestep, dive. The two intervals have different lengths.
@@ -42,6 +46,12 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def fixed_gap_action(gap_m):
+    """Inverse of the frozen 20–30 cm Keeper gap decoder, also checked at playback."""
+    require(.20 <= gap_m <= .30, "Expected a fixed front-toe gap in [0.20, 0.30] metres")
+    return 2 * (gap_m - .20) / (.30 - .20) - 1
+
+
 def equal(a, b):
     if a.shape != b.shape or a.dtype != b.dtype:
         return False
@@ -52,6 +62,20 @@ def same_fields(a, b, label):
     differing = sorted(key for key in a.keys() | b.keys() if key not in a or key not in b or not equal(a[key], b[key]))
     require(not differing, f"{label} differs in {', '.join(differing)}")
     return sorted(a)
+
+
+def same_people_fixture(a, b, label):
+    """Only the first image's detection and visual channels may differ across treatments."""
+    def shared(fixture):
+        result = dict(fixture)
+        detection = result.pop("first_detection")
+        frame = result.pop("first_image_features")
+        absent = ~(result["people_layout"][..., 0] > 0).any(1)
+        result.update(first_proprioception=frame[:, 3:33], no_people_image=frame[absent],
+                      no_people_detection=detection[absent])
+        return result
+
+    return same_fields(shared(a), shared(b), label)
 
 
 def first(mask):
@@ -113,10 +137,14 @@ def eta(xs, submit_ms, plane):
     return round(submit_ms + float(estimate), 3), "interpolated" if xs[0] >= plane >= xs[2] else "extrapolated"
 
 
+def toe_centers(toes, offsets, world_origin):
+    return toes[..., :3] + quaternion_rotate(toes[..., 3:], offsets) - world_origin
+
+
 def toe_geometry(toes, ball, offsets, world_origin):
     """Convert Newton link poses to the two URDF cylinder centers and ball gaps."""
     quat = toes[..., 3:]
-    feet = toes[..., :3] + quaternion_rotate(quat, offsets) - world_origin
+    feet = toe_centers(toes, offsets, world_origin)
     a = 1.5708  # Both cylinder collision frames use this pitch and yaw.
     local_axis = np.array([math.cos(a) * math.sin(a), math.sin(a) ** 2, math.cos(a)])
     axis = quaternion_rotate(quat, local_axis)
@@ -155,10 +183,11 @@ def check_rng(decisions, states, label):
     return len(trace)
 
 
-def verify_pair(files, capture, baseline, empty_dir, fixture, draw, a, empty):
+def verify_pair(files, capture, baseline, empty_dir, fixture, draw, a, empty, *, people_ab=False):
+    compare = same_people_fixture if people_ab else same_fields
     audits = {
         "capture": str(capture), "empty_source": str(empty_dir), "baseline": str(baseline) if baseline else None,
-        "empty_fixture_exact_fields": same_fields(fixture, files.read(empty_dir, "empty_initial"), "A vs empty fixture"),
+        "empty_fixture_exact_fields": compare(fixture, files.read(empty_dir, "empty_initial"), "A vs empty fixture"),
     }
     engine_position = draw["position"] + fixture["world_origin"] - fixture["world_origin"]
     require(equal(engine_position, fixture["pos"]), "Launch position differs from sampled draw after engine FP32 origin conversion")
@@ -176,7 +205,7 @@ def verify_pair(files, capture, baseline, empty_dir, fixture, draw, a, empty):
 
     if baseline is not None:
         base_a = files.read(baseline, "A_decisions", "rng ms")
-        audits["baseline_fixture_exact_fields"] = same_fields(fixture, files.read(baseline, "A_initial"), "A vs baseline A fixture")
+        audits["baseline_fixture_exact_fields"] = compare(fixture, files.read(baseline, "A_initial"), "A vs baseline A fixture")
         audits["baseline_draw_exact_fields"] = same_fields(draw, files.read(baseline, "draw"), "A vs baseline draw")
         settled = files.read(capture, "settled", optional=True)
         base_settled = files.read(baseline, "settled", optional=True)
@@ -197,7 +226,7 @@ def verify_pair(files, capture, baseline, empty_dir, fixture, draw, a, empty):
     return audits
 
 
-def validate_timeline(label, controls, decisions, physics, count):
+def validate_timeline(label, controls, decisions, physics, count, *, fixed_gap_m=None):
     ticks, times = controls["tick"], decisions["ms"]
     require(len(ticks) > 0 and len(times) > 0, f"{label} is empty")
     require(len(ticks) == CONTROLS_PER_STEP * len(times), f"{label} controls per decision mismatch")
@@ -209,6 +238,12 @@ def validate_timeline(label, controls, decisions, physics, count):
     terminated = decisions["term"] | decisions["trunc"]
     live_expected = np.vstack((np.ones((1, count), dtype=bool), ~np.logical_or.accumulate(terminated[:-1], axis=0)))
     require(np.array_equal(live, live_expected), f"{label} first-shot live mask differs from reset clocks")
+    if CAPTURE_MS > DECISION_MS:
+        # No new image between scheduled camera ticks, even when the policy runs faster.
+        expected = ticks * TICK_MS // CAPTURE_MS * CAPTURE_MS / 1000
+        active = np.repeat(live, CONTROLS_PER_STEP, axis=0)
+        require(np.allclose(controls["capture"][active], np.broadcast_to(expected[:, None], active.shape)[active],
+                            rtol=0, atol=1e-7), f"{label} camera exposure cadence mismatch")
     valid = decisions["valid"][:, :, -1]
     require(np.array_equal(valid, decisions["obs"][:, :, 158].astype(bool)), f"{label} observation/forecast bit mismatch")
     eligible = decisions["eligible"]
@@ -218,13 +253,19 @@ def validate_timeline(label, controls, decisions, physics, count):
     require(not np.any(accepted & ~live) and not np.any((accepted & live).sum(0) > 1), f"{label} commits after reset or commits twice")
     actual = decisions["action"]
     if label == "A":
-        require(equal(actual[live], decisions["proposed"][live]), "A executed an action other than its proposal")
+        expected = decisions["proposed"]
+        if fixed_gap_m is not None:
+            expected = expected.copy()
+            expected[..., 13][accepted] = fixed_gap_action(fixed_gap_m)
+            require(np.allclose(decisions["gap"][accepted], fixed_gap_m, rtol=0, atol=1e-7),
+                    "Recorded command does not match the fixed gap")
+        require(equal(actual[live], expected[live]), "A executed an action other than its audited proposal")
     else:
         require(not np.any(actual), "Empty arm executed a nonzero action")
 
 
 def camera_history(i, end_ms, initial, controls):
-    exposure_ms = np.arange(0, end_ms + 1, DECISION_MS)
+    exposure_ms = np.arange(0, end_ms + 1, CAPTURE_MS)
     control_rows = exposure_ms[1:] // CONTROL_MS - 1
     t0_pose = initial["root"][i].copy()
     t0_pose[:3] -= initial["world_origin"][i]
@@ -310,7 +351,8 @@ def bilateral_evidence(contact, goal_ms):
 
 def trace_arm(label, fixture, draw, c, d, p, packet=None):
     count = len(fixture["pos"])
-    validate_timeline(label, c, d, p, count)
+    fixed_gap_m = float(packet["fixed_gap_m"]) if packet is not None and "fixed_gap_m" in packet else None
+    validate_timeline(label, c, d, p, count, fixed_gap_m=fixed_gap_m)
     rows, toe_error = [], 0.0
     for i in range(count):
         lane = f"{label} lane {i + 1}"
@@ -354,6 +396,10 @@ def trace_arm(label, fixture, draw, c, d, p, packet=None):
                    ground_ms=event_ms(c["ground"][end, i]), post_ms=event_ms(c["post"][end, i]),
                    held_at_end=bool(c["held"][end, i]) if not invalid else None, non_goal_evidence=safe_evidence)
         row.update(bilateral_evidence(contact, goal))
+        if stable:
+            row.update(tail_min_x_m=float(c["ball"][tail, i, 0].min()),
+                       tail_min_vx_m_s=float(c["velocity"][tail, i, 0].min()),
+                       tail_max_speed_m_s=float(np.linalg.norm(c["velocity"][tail, i], axis=1).max()))
         if label == "A":
             diagnostics, error = diagnose_action(i, fixture, c, d, p, j, end, stop, ball, packet, invalid)
             row.update(diagnostics)
@@ -387,6 +433,9 @@ def diagnose_action(i, initial, c, d, p, j, end, stop, ball, packet, invalid):
         exposure_used = [int(round(submit_ms - 1000 * float(slot[6]))) for slot in slots if slot[7] > .5]
         require(all(submit_ms - exposure + 1e-4 >= initial["cam_delay"][i] * 1000 for exposure in exposure_used),
                 f"A lane {i + 1} forecast read a frame before delivery")
+        if CAPTURE_MS > DECISION_MS:
+            require(len(set(exposure_used)) >= 2 and all(t % CAPTURE_MS == 0 for t in exposure_used),
+                    f"A lane {i + 1} forecast requires two distinct camera exposures")
 
     feet, clearance = toe_geometry(p["toes"][:stop // TICK_MS, i], ball[1:], initial["toe_offsets"], initial["world_origin"][i])
     ticks = c["tick"][:end + 1]
@@ -421,6 +470,7 @@ def diagnose_action(i, initial, c, d, p, j, end, stop, ball, packet, invalid):
                 key_error = float(errors[(key_ms - active_ms) // TICK_MS - 1])
     camera = camera_history(i, min(stop, submit_ms if submit_ms is not None else 1000), initial, c)
     return dict(gate=gate, first_ready_ms=int(d["ms"][first_ready]) if first_ready is not None else None,
+                eligible_wait_ms=int(d["eligible"][:commit, i].sum()) * DECISION_MS if commit is not None else None,
                 first_valid_forecast_ms=int(d["ms"][first_valid]) if first_valid is not None else None,
                 rejected_moving_proposals=int(denied.sum()), submit_ms=submit_ms, first_actor_control_ms=submit_ms,
                 skill=skill, skill_name=SKILLS[skill] if skill is not None else None, command_direction=side,
@@ -449,7 +499,37 @@ def diagnose_action(i, initial, c, d, p, j, end, stop, ball, packet, invalid):
                 camera_delay_ms=float(initial["cam_delay"][i] * 1000), camera=camera), err
 
 
-def pair_shots(rows, empty, fixture, empty_physics):
+def _unresolved_reason(row, on_target):
+    """Name the missing evidence without changing the official outcome."""
+    if row["invalid"]:
+        return "invalid"
+    if on_target is None:
+        return "empty_reference_unknown"
+    if row.get("capture_censored"):
+        return "capture_censored"
+    if not row["touch_before_goal"]:
+        return "no_pre_goal_touch"
+    if "tail_min_x_m" not in row:
+        return "tail_unavailable"
+    if row["tail_min_x_m"] <= BALL_RADIUS_M:
+        return "near_or_behind_goal_line"
+    if row["tail_min_x_m"] <= 1:
+        return "inside_one_metre"
+    return "not_continuously_outbound"
+
+
+def _feet_at_empty(i, fixture, physics, at_ms, stop_ms):
+    """Linearly interpolate actual toe centers on the physics clock. Never read past a first shot."""
+    if physics is None or at_ms is None or at_ms < TICK_MS or at_ms > stop_ms:
+        return None
+    index = at_ms / TICK_MS - 1
+    left, right = math.floor(index), math.ceil(index)
+    toes = physics["toes"][[left, right], i]
+    centers = toe_centers(toes, fixture["toe_offsets"], fixture["world_origin"][i])
+    return centers[0] + (index - left) * (centers[1] - centers[0])
+
+
+def pair_shots(rows, empty, fixture, empty_physics, physics=None):
     for i, (row, ref) in enumerate(zip(rows, empty, strict=True)):
         target = row["target_m"]
         empty_stop = ref["observation_stop_ms"]
@@ -480,15 +560,29 @@ def pair_shots(rows, empty, fixture, empty_physics):
             lateral = math.cos(yaw) * dy - math.sin(yaw) * dx
             if abs(lateral) > SIDE_DEADBAND_M:
                 empty_side = direction(lateral)
+        target_delta = (np.asarray(target) - empty_at_cross)[1:] if empty_cross is not None else None
+        feet = _feet_at_empty(i, fixture, physics, empty_cross, row.get("observation_stop_ms", 0))
+        wait = difference(row["submit_ms"], row.get("first_ready_ms"))
+        key_error = difference(row["key_ms"], empty_cross)
+        eta_error = (difference(row["submission_estimate_ms"], empty_cross)
+                     if row["submit_ms"] is not None and empty_cross is not None and row["submit_ms"] < empty_cross
+                     else None)
+        unresolved = outcome in ("unresolved", "invalid")
         row.update(empty_on_target=on_target, empty_goal_ms=ref["goal_ms"], empty_plane_ms=empty_cross,
                    empty_plane_xyz_m=empty_at_cross, empty_goal_line_xyz_m=ref["goal_line_cross_xyz_m"],
                    empty_intercept_side=empty_side,
                    direction_correct=row["command_direction"] == empty_side if empty_side is not None else None,
-                   key_minus_empty_ms=difference(row["key_ms"], empty_cross),
+                   submit_wait_ms=wait, key_minus_empty_ms=key_error,
+                   earliest_key_minus_empty_ms=difference(key_error, wait),
                    arrival_minus_empty_ms=difference(row["first_within_10cm_ms"], empty_cross),
-                   estimate_minus_empty_ms=difference(row["submission_estimate_ms"], empty_cross)
-                   if row["submit_ms"] is not None and empty_cross is not None and row["submit_ms"] < empty_cross else None,
-                   conservative_save=conservative_save, unresolved=outcome in ("unresolved", "invalid"), outcome=outcome)
+                   nearest_minus_empty_ms=difference(row.get("nearest_mid_ms"), empty_cross),
+                   estimate_minus_empty_ms=eta_error, abs_estimate_minus_empty_ms=abs(eta_error) if eta_error is not None else None,
+                   target_minus_empty_yz_m=target_delta,
+                   target_to_empty_yz_m=float(np.linalg.norm(target_delta)) if target_delta is not None else None,
+                   actual_gap_at_empty_m=float(np.linalg.norm(feet[0] - feet[1])) if feet is not None else None,
+                   mid_to_empty_at_cross_m=float(np.linalg.norm(feet.mean(0) - empty_at_cross)) if feet is not None else None,
+                   conservative_save=conservative_save, unresolved=unresolved, outcome=outcome,
+                   unresolved_reason=_unresolved_reason(row, on_target) if unresolved else None)
         ref.update(empty_on_target=on_target, conservative_save=False,
                    unresolved=on_target is None,
                    outcome="goal" if on_target else "off_target" if on_target is False else "unresolved")
@@ -498,6 +592,11 @@ COUNT_FIELDS = ("goal", "fall", "invalid", "conservative_save", "unresolved", "c
                 "truncated", "any_touch", "touch_before_goal", "front_before_end", "then_goal", "touch_at_or_after_goal",
                 "bilateral_before_goal", "bilateral_100ms",
                 "held_at_end", "key_observed", "within_10cm", "active_window_censored", "target_side_mismatch")
+TIMING_FIELDS = ("first_ready_ms", "submit_ms", "submit_wait_ms", "eligible_wait_ms",
+                 "key_minus_empty_ms", "earliest_key_minus_empty_ms", "arrival_minus_empty_ms",
+                 "nearest_minus_empty_ms", "estimate_minus_empty_ms", "abs_estimate_minus_empty_ms",
+                 "key_minus_ball_ms", "arrival_minus_ball_ms", "estimate_minus_ball_ms")
+GEOMETRY_FIELDS = ("command_gap_m", "actual_gap_at_empty_m", "target_to_empty_yz_m", "mid_to_empty_at_cross_m")
 
 
 def counts(rows):
@@ -508,16 +607,14 @@ def counts(rows):
     result["empty_unknown_n"] = sum(x["empty_on_target"] is None for x in rows)
     result["save_rate_on_target"] = result["conservative_save"] / result["empty_on_target_n"] if result["empty_on_target_n"] else None
     result["outcomes"] = dict(Counter(x["outcome"] for x in rows))
+    result["unresolved_reasons"] = dict(Counter(x["unresolved_reason"] for x in rows if x.get("unresolved_reason")))
     result["cross_observed"] = sum(x.get("cross_ms") is not None for x in rows)
     result["nearest_observed"] = sum(x.get("nearest_mid_ms") is not None for x in rows)
     result["committed"] = sum(x.get("submit_ms") is not None for x in rows)
     result["longest_bilateral_ms_when_present"] = stats(
         x["longest_bilateral_ms"] for x in rows if x.get("bilateral_before_goal"))
-    result["timing"] = {
-        field: stats(x.get(field) for x in rows)
-        for field in ("first_ready_ms", "submit_ms", "key_minus_empty_ms", "arrival_minus_empty_ms", "estimate_minus_empty_ms",
-                      "key_minus_ball_ms", "arrival_minus_ball_ms", "estimate_minus_ball_ms")
-    }
+    result["timing"] = {field: stats(x.get(field) for x in rows) for field in TIMING_FIELDS}
+    result["geometry"] = {field: stats(x.get(field) for x in rows) for field in GEOMETRY_FIELDS}
     result["directions"] = {}
     for side in ("left", "right"):
         sided = [x for x in rows if x.get("empty_intercept_side") == side]
@@ -552,9 +649,9 @@ def summarize(rows, empty, toe_error):
                          shots_with_out_of_range=sum(x["out_of_range_n"] > 0 for x in camera),
                          shots_with_out_of_view=sum(x["out_of_view_n"] > 0 for x in camera),
                          first_hit_ms=stats(x["first_hit_ms"] for x in camera))
-    timing_fields = ("first_ready_ms", "submit_ms", "first_active_ms", "key_ms", "submission_estimate_ms", "cross_ms",
-                     "first_within_10cm_ms", "arrival_minus_ball_ms", "nearest_mid_ms", "estimate_minus_ball_ms", "estimate_minus_empty_ms", "key_minus_ball_ms",
-                     "key_minus_empty_ms", "arrival_minus_empty_ms", "gap_error_m",
+    timing_fields = TIMING_FIELDS + (
+                     "first_active_ms", "key_ms", "submission_estimate_ms", "cross_ms",
+                     "first_within_10cm_ms", "nearest_mid_ms", "gap_error_m",
                      "nearest_minus_ball_ms", "target_to_ball_at_plane_m", "nearest_error_m", "camera_delay_ms",
                      "minimum_toe_ball_clearance_m", "min_active_toe_ball_clearance_m")
     timing = {field: stats(x[field] for x in rows) for field in timing_fields}
@@ -571,10 +668,12 @@ def summarize(rows, empty, toe_error):
         command_directions=dict(Counter(x["command_direction"] or "no_commit" for x in rows)),
         target_directions=dict(Counter(x["target_direction"] or "no_commit" for x in rows)),
         eta_methods=dict(Counter(x["submission_eta_method"] or "no_commit" for x in rows)),
-        timing=timing, camera=camera_counts,
+        timing=timing, camera=camera_counts, geometry={field: stats(x[field] for x in rows) for field in GEOMETRY_FIELDS},
+        unresolved_reasons=dict(Counter(x["unresolved_reason"] for x in rows if x["unresolved_reason"])),
         definitions=dict(
             ego_timing=EGO_TIMING, preparation_ms=PLANNER_PREPARATION_STEPS * CONTROL_MS,
-            physics_hz=PHYSICS_HZ, control_hz=CONTROL_HZ, planner_hz=PLANNER_HZ, forecast_ms=FORECAST_MS.tolist(),
+            physics_hz=PHYSICS_HZ, control_hz=CONTROL_HZ, camera_hz=CAMERA_HZ, planner_hz=PLANNER_HZ,
+            forecast_ms=FORECAST_MS.tolist(),
             high_min_sampled_target_z_m=HIGH_M, left_is_positive_y=True, horizon_ms=HORIZON_MS,
             launch_axial_m_s="Initial -vx in 1 m/s bins. launch_speed_m_s is the initial 3D speed.",
             on_target="Paired empty net recorded a whole-ball goal by its first terminal or 6 s follow-up.",
@@ -585,6 +684,10 @@ def summarize(rows, empty, toe_error):
             bilateral="Simultaneous FL and FR ball contact before goal. The 100 ms threshold requires consecutive ticks. Held at end is scored separately.",
             directions=f"Empty ball crossing after commit, relative to front midpoint and yaw at commit for |Y| > {SIDE_DEADBAND_M} m.",
             timing="Scheduled key or first front midpoint within 10 cm of target minus ball arrival at command X. Negative is early. Empty uses the unblocked trajectory.",
+            submit_wait_ms="Time from first eligible decision to commit. eligible_wait_ms counts only eligible decision intervals.",
+            earliest_key_minus_empty_ms="Scheduled offset minus submit_wait_ms, holding chosen skill and target fixed. No new rollout.",
+            geometry="Empty crossing at the chosen X plane. YZ error uses the planned target. Actual gap and midpoint use interpolated toe centers through first-shot stop only.",
+            unresolved_reasons="First missing condition for a confirmed save. Tail checks use the final 0.5 s. Outcomes unchanged.",
             camera="Center projection with sampled camera extrinsics and 0.25–6 m axial range. Exposure 0 through commit or first 1 s, clipped at first-shot observation stop. Range and FOV flags may overlap.",
             eta=f"Offline linear interpolation/extrapolation of the {'/'.join(map(str, FORECAST_STEPS))}-step frozen forecast. Uncertainty unavailable.",
         ),
@@ -593,6 +696,33 @@ def summarize(rows, empty, toe_error):
 
 DECISION_FIELDS = "ms live proposed action features valid yaw mid slots rng obs eligible accepted points gap first_active term trunc end_goal end_touch invalid"
 CONTROL_FIELDS = "tick pose feet ball velocity frame start goal touch front ground post fell held invalid capture seen"
+
+
+def _check_people_exposures(log, clear, live, clear_live):
+    """Check noise draws on every exposure and packet delivery through both first shots."""
+    ms = np.arange(0, HORIZON_MS + 1, CAPTURE_MS)
+    shape = (len(ms), live.shape[1])
+    require(np.array_equal(log["ms"], ms) and log["pixels"].shape == log["received"].shape == shape,
+            "Incomplete people A/B exposure clock")
+    require(np.all(log["pixels"] >= 0), "Negative visible pixel count")
+    if clear is None:
+        require(str(log["arm"]) == "clear" and not log["pixels"].any(), "Expected a clear people A/B reference")
+        return
+    require(str(log["arm"]) == "people" and str(clear["arm"]) == "clear", "Unexpected people A/B arms")
+    for field in ("checkpoint_sha256", "predictor_sha256", "ms", "sensor_rng"):
+        require(equal(log[field], clear[field]), f"People A/B differs in {field}")
+    # An exposure occurs before any autoreset on the same tick.
+    common = (live & clear_live)[np.maximum(0, ms // DECISION_MS - 1)]
+    require(equal(log["received"][common], clear["received"][common]), "Different first-shot ToF drops")
+
+
+def _people_frames(log, i, row):
+    """Count exposures surviving actual occlusion, holes, packet drops and sensor delay."""
+    stop = row["submit_ms"] if row["submit_ms"] is not None else row["end_decision_ms"]
+    arrival = np.ceil((log["ms"] + row["camera_delay_ms"] - 1.e-5) / DECISION_MS).astype(int) * DECISION_MS
+    visible = (log["pixels"][:, i] > 0) & log["received"][:, i] & (arrival <= stop)
+    return [dict(capture_ms=int(log["ms"][j]), available_ms=int(arrival[j]), pixels=int(log["pixels"][j, i]))
+            for j in np.flatnonzero(visible)]
 
 
 def score(capture, baseline, output):
@@ -605,17 +735,35 @@ def score(capture, baseline, output):
     draw = files.read(capture, "draw")
     a = files.read(capture, "A_decisions", DECISION_FIELDS)
     empty = files.read(empty_dir, "empty_decisions", DECISION_FIELDS)
-    checks = verify_pair(files, capture, baseline, empty_dir, initial, draw, a, empty)
+    people_log = files.read(capture, "people_ab", optional=True)
+    clear_log = files.read(baseline, "people_ab", optional=True) if baseline is not None else None
+    if people_log is not None or clear_log is not None:
+        require(people_log is not None and "people_layout" in initial and (baseline is None or clear_log is not None),
+                "Incomplete people A/B pair")
+        clear_live = files.read(baseline, "A_decisions", "rng ms live")["live"] if baseline is not None else None
+        _check_people_exposures(people_log, clear_log, a["live"], clear_live)
+    checks = verify_pair(files, capture, baseline, empty_dir, initial, draw, a, empty, people_ab=clear_log is not None)
+    checks["people_ab_arm"] = str(people_log["arm"]) if people_log is not None else None
+    checks["walking_people"] = bool(initial.get("walking_people", False))
     packet = files.read(capture, "original_packet", optional=True)
-    rows, toe_error = trace_arm("A", initial, draw, files.read(capture, "A_controls", CONTROL_FIELDS), a,
-                                files.read(capture, "A_physics", "ball toes contacts"), packet)
+    checks["fixed_gap_m"] = float(packet["fixed_gap_m"]) if packet is not None and "fixed_gap_m" in packet else None
+    physics = files.read(capture, "A_physics", "ball toes contacts")
+    rows, toe_error = trace_arm("A", initial, draw, files.read(capture, "A_controls", CONTROL_FIELDS), a, physics, packet)
     empty_physics = files.read(empty_dir, "empty_physics", "ball contacts")
     reference, _ = trace_arm("empty", initial, draw, files.read(empty_dir, "empty_controls", CONTROL_FIELDS), empty, empty_physics)
-    pair_shots(rows, reference, initial, empty_physics)
+    pair_shots(rows, reference, initial, empty_physics, physics)
     if "people_layout" in initial:
-        for row, layout in zip(rows, initial["people_layout"], strict=True):
-            row["people"] = bool(layout[0, 0] > 0)
+        for i, (row, layout) in enumerate(zip(rows, initial["people_layout"], strict=True)):
+            row["people_count"] = int((layout[:, 0] > 0).sum()) if checks["people_ab_arm"] != "clear" else 0
+            row["people"] = row["people_count"] > 0
+            if people_log is not None:
+                row["people_frames"] = _people_frames(people_log, i, row)
+                row["eligible_people_frames"] = len(row["people_frames"])
+                require(row["people"] or not row["people_frames"], "Visible human pixels in a clear lane")
     summary = summarize(rows, reference, toe_error)
+    summary["definitions"]["fixed_gap_m"] = checks["fixed_gap_m"]
+    summary["definitions"]["people_ab_arm"] = checks["people_ab_arm"]
+    summary["definitions"]["walking_people"] = checks["walking_people"]
     output.mkdir(parents=True, exist_ok=False)
     for name, data in (("shots", dict(A=rows, empty=reference)), ("summary", summary), ("pair_checks", checks)):
         with (output / f"{name}.json").open("x", encoding="utf-8") as f:

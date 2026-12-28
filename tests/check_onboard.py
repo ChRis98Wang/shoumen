@@ -11,7 +11,7 @@ from shoumen.assets.t1_joints import STANDING
 from shoumen.onboard import EgocentricPlanner
 from shoumen.perception.ego_depth import EGO
 from shoumen.perception.head_camera import CameraMount
-from shoumen.ego_clock import CONTROLS_PER_STEP, EGO_TIMING
+from shoumen.ego_clock import CONTROLS_PER_CAPTURE, CONTROLS_PER_STEP, PREDICTOR_TIMING
 from shoumen.timing import CONTROL_HZ
 
 
@@ -20,8 +20,8 @@ def replay(checkpoint, calibration, recording, encoded=None):
     planner = EgocentricPlanner(checkpoint, mount=CameraMount.from_json(calibration),
                                intrinsics=EGO.intrinsics, radial=False)
     raw = torch.load(recording, map_location="cpu", weights_only=True)
-    if raw.get("ego_timing", "standard") != EGO_TIMING:
-        raise ValueError("The recording and Planner need the same timing profile")
+    if raw.get("ego_timing", "standard") != PREDICTOR_TIMING:
+        raise ValueError("The recording and predictor need the same timing profile")
     # Only the camera frames and synchronized body samples are retained.
     depth, body, arrived, delays = (raw[k] for k in ("depth", "body", "received", "delay"))
     del raw
@@ -34,15 +34,15 @@ def replay(checkpoint, calibration, recording, encoded=None):
     reference = None
     if encoded is not None:
         archive = torch.load(encoded, map_location="cpu", weights_only=True)
-        if archive.get("ego_timing", "standard") != EGO_TIMING:
-            raise ValueError("The encoded archive and Planner need the same timing profile")
+        if archive.get("ego_timing", "standard") != PREDICTOR_TIMING:
+            raise ValueError("The encoded archive and predictor need the same timing profile")
         reference = archive["x"]
     windows = []
     for lane in range(lanes):
         planner.reset(0., q=q[0, lane], tilt=tilt[0, lane])
         next_image = 0
         locked = False
-        for tick in range(1, frames * CONTROLS_PER_STEP + 1):
+        for tick in range(1, frames * CONTROLS_PER_CAPTURE + 1):
             now = tick / CONTROL_HZ
             while next_image < frames and next_image / EGO.hz + float(delays[lane]) <= now + 1e-8:
                 i = next_image
@@ -52,12 +52,14 @@ def replay(checkpoint, calibration, recording, encoded=None):
                                    q=q[i, lane], tilt=tilt[i, lane], dq=dq[i, lane], gyro=gyro[i, lane])
             # No 50 Hz controller trace was archived. Hold the latest body reading
             # and use a stance command to exercise the interface, never score skills.
-            j = min(tick // CONTROLS_PER_STEP, frames - 1)
+            j = min(tick // CONTROLS_PER_CAPTURE, frames - 1)
             action = planner.control(now, q=q[j, lane], tilt=tilt[j, lane], target=stance)
             if action is None:
                 continue
             decisions += 1
-            if reference is not None and 2 <= tick // CONTROLS_PER_STEP < frames:
+            # Archived inputs follow the exposure clock, even for 50 Hz decisions.
+            if (reference is not None and tick % CONTROLS_PER_CAPTURE == 0
+                    and 2 <= tick // CONTROLS_PER_CAPTURE < frames):
                 windows.append(planner._track.slots(now)[0])
             obs = planner.last_observation
             assert obs.shape == (205,) and action.shape == (14,)
@@ -70,7 +72,7 @@ def replay(checkpoint, calibration, recording, encoded=None):
                 commits += 1
             else:
                 assert not action[1:].any()
-    assert decisions == frames * lanes and valid > 0
+    assert decisions == frames * lanes * CONTROLS_PER_CAPTURE // CONTROLS_PER_STEP and valid > 0
     assert not set(sys.modules).intersection({"isaaclab", "isaaclab_tasks", "newton", "gymnasium", "warp"})
     comparison = None
     if reference is not None:

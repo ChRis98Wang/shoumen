@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 
-@pytest.mark.parametrize("timing", ["fast10", "fast"])
+@pytest.mark.parametrize("timing", ["fast10", "fast", "reactive"])
 def test_fast_data_in_fresh_process(tmp_path, timing):
     # The clock is selected once before anything registers the simulation tasks.
     root = Path(__file__).resolve().parents[1]
@@ -25,10 +25,10 @@ def exercise(work):
 
     from scripts.collect_ego_fusion import collect
     from scripts.encode_depth_cnn import delivered_windows, encode
-    from scripts.fit_ego_fusion import fit, windows
-    from scripts.prepare_ego_predictor_50hz import publish
-    from scripts.train_depth_cnn import load
-    from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ
+    from scripts.fit_ego_fusion import fit, load as load_gru, windows
+    from scripts.prepare_ego_predictor_50hz import publish, stages
+    from scripts.train_depth_cnn import fit as fit_cnn, load
+    from shoumen.ego_clock import EGO_TIMING, PREDICTOR_TIMING, CAMERA_HZ
     from shoumen.perception.depth_cnn import DepthCNN
     from shoumen.perception.relative_memory import front_toes
     from shoumen.perception.relative_track import RelativeTrack
@@ -37,7 +37,13 @@ def exercise(work):
     torch.manual_seed(41)
     mount = work / "head_camera.json"
     mount.write_text('{"translation_m":[0,0,0],"rotation_xyz_deg":[0,0,0]}')
-    args = SimpleNamespace(calibration=mount, output=work / "raw.pt", seed=1811, people=True, images=True)
+    walking = EGO_TIMING == "reactive"
+    args = SimpleNamespace(calibration=mount, output=work / "raw.pt", seed=1811, people=not walking,
+                           walking_people=walking, images=True)
+    if walking:
+        commands = list(stages(work, mount, walking_people=True))
+        assert all("--walking-people" in cmd for cmd in commands)
+        assert all("--people" in cmd for cmd in commands[:5])
     q, tilt = torch.zeros(2, 12), torch.zeros(2, 3)
     fb = SimpleNamespace(q=q, rpy=tilt, toe_positions=front_toes(q),
                          base_pose=torch.tensor([[0., 0., 0., 0., 0., 0., 1.]]).expand(2, -1))
@@ -50,8 +56,13 @@ def exercise(work):
                           ball_position=ball, robot_touch_tick=torch.zeros(2, dtype=torch.long))
     delay = torch.tensor([.08, .105], dtype=torch.float64)
     people = SimpleNamespace(active=torch.ones(2, dtype=torch.bool), occluded=torch.zeros(2, 190, 288, dtype=torch.bool))
+
+    def reset(*_):
+        if walking:
+            assert people.walking and people.mix_with_clear
+
     camera = SimpleNamespace(buffer=SimpleNamespace(sampled_delay_s=delay), people=people,
-                             enable_people=lambda *a: None, reset=lambda *a: None, generator=torch.Generator(),
+                             enable_people=lambda *a: None, reset=reset, generator=torch.Generator(),
                              translation=tilt, q=torch.tensor([[-.5, .5, -.5, .5]]).expand(2, -1))
 
     def capture(*_):
@@ -64,30 +75,42 @@ def exercise(work):
     with patch("shoumen.perception.ego_camera.EgoDepthCamera", return_value=camera):
         collect(env, args)
     data = torch.load(args.output, weights_only=True)
-    t = 31 if EGO_TIMING == "fast" else 13
+    t = 31 if PREDICTOR_TIMING == "fast" else 13
     assert data["depth"].shape[:2] == (t, 2) and data["no_ball"].tolist() == [True, False]
     assert data["forecast_steps"] == (17, 18, 20)
     end_x = 2.8 - 1.2 - torch.tensor([.34, .36, .4]) - fb.toe_positions[1, :, 0].mean()
     torch.testing.assert_close(data["y"][1, -1, :, 0], end_x)
-    assert load(args.output, device="cpu", require_people=True)[5].no_ball.sum() == t
+    assert data["walking_people"] is walking and data["people"]
+    cnn_data = load(args.output, device="cpu", require_people=not walking, walking_people=walking)
+    assert cnn_data[5].no_ball.sum() == t
+    with pytest.raises(ValueError, match="walking-people"):
+        load(args.output, device="cpu", walking_people=not walking)
 
     # Force the detector to propose every geometric candidate for this synthetic sequence.
-    cnn = DepthCNN().requires_grad_(False)
+    if walking:
+        cnn, losses = fit_cnn(cnn_data, SimpleNamespace(seed=41, native_resolution=False, batch=16, steps=2))
+        assert len(losses) == 2
+    else:
+        cnn = DepthCNN().requires_grad_(False)
     cnn.heatmap.weight.zero_()
     cnn.heatmap.bias.fill_(30.)
     detector, encoded = work / "cnn.pt", work / "encoded.pt"
     digest = data["calibration_sha256"]
     payload = dict(protocol=cnn.protocol, model=cnn.state_dict(), calibration_sha256=digest,
-                   threshold=.5, people=True, ego_timing=EGO_TIMING)
+                   threshold=.5, people=True, walking_people=walking, ego_timing=PREDICTOR_TIMING)
     # Both fast profiles share forecast offsets but have different capture intervals.
-    other = "fast" if EGO_TIMING == "fast10" else "fast10"
-    for wrong in (dict(payload, people=False), dict(payload, ego_timing=other)):
+    other = "fast" if PREDICTOR_TIMING == "fast10" else "fast10"
+    for wrong in (dict(payload, people=False), dict(payload, ego_timing=other),
+                  dict(payload, walking_people=not walking)):
         torch.save(wrong, detector)
         with pytest.raises(ValueError, match="timing and people"):
-            encode(args.output, detector, mount, encoded, device="cpu")
+            encode(args.output, detector, mount, encoded, device="cpu", walking_people=walking)
     torch.save(payload, detector)
-    encode(args.output, detector, mount, encoded, device="cpu")
-    ds = torch.load(encoded, weights_only=True)
+    encode(args.output, detector, mount, encoded, device="cpu", walking_people=walking)
+    ds = load_gru(encoded, device="cpu", walking_people=walking)
+    assert ds["walking_people"] is walking
+    with pytest.raises(ValueError, match="walking-people"):
+        load_gru(encoded, device="cpu", walking_people=not walking)
     x, prior, y, valid = windows(ds, False)
     assert not valid[:t-2].any() and valid[t-2:].any()
     fit_dir = work / "fit"
@@ -95,11 +118,12 @@ def exercise(work):
     checks = {}
     for name in ("base", "fused"):
         _, checks[name] = fit(name, (x, y - prior, valid), torch.arange(len(x)).repeat(4, 1),
-                              41, fit_dir, digest, ds["detector"])
+                              41, fit_dir, digest, ds["detector"], walking_people=walking)
 
     near = dict(valid=1, total=1, fused=dict(median_cm=1., p90_cm=2.))
     groups = dict(people_no_ball=dict(absent=1, false_alarm=0), people_shot=dict(visible=1, localized5=1))
-    metadata = dict(people=True, ego_timing=EGO_TIMING, detector_sha256=sha256(detector.read_bytes()).hexdigest())
+    metadata = dict(people=True, walking_people=walking, ego_timing=PREDICTOR_TIMING,
+                    detector_sha256=sha256(detector.read_bytes()).hexdigest())
     (work / "network").mkdir()
     seeds = (9311, 9312)
     (work / "network/report.json").write_text(json.dumps(dict(
@@ -108,16 +132,18 @@ def exercise(work):
         **metadata, checks=checks, heldout={s: dict(normal=dict(near=near)) for s in seeds})))
     with pytest.raises(ValueError, match="people"):
         publish(work, work / "assets")
-    publish(work, work / "assets", people=True)
+    with pytest.raises(ValueError, match="people"):
+        publish(work, work / "assets", people=True, walking_people=not walking)
+    publish(work, work / "assets", people=not walking, walking_people=walking)
     track = RelativeTrack(2, "cpu", work / "assets/predictor.pt")
-    assert track.people_trained
+    assert track.people_trained and track.walking_people_trained is walking
     # Include an exact deadline, one pending frame longer, and a dropped exposure.
     raw = torch.randn(t, 2, 49)
     seen = torch.ones(t, 2, dtype=torch.bool)
     seen[3, 1] = False
     offline = delivered_windows(raw, seen, delay)
     for frame in range(t):
-        now = frame / PLANNER_HZ
+        now = frame / CAMERA_HZ
         track.capture(raw[frame], seen[frame], now, delay)
         if frame >= 2:
             torch.testing.assert_close(offline[:, frame - 2], track.slots(now))

@@ -7,9 +7,10 @@ import time
 import numpy as np
 import torch
 
-from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.ego_clock import DECISIONS_PER_CAPTURE, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
 from shoumen.ego_score import (
-    FORECAST_STEPS as SCORING_STEPS, HORIZON_MS, N_ENVS, SEEDS, STEPS, TICK_MS, require, same_fields,
+    ALL_SEEDS, CAPTURE_MS, FORECAST_STEPS as SCORING_STEPS, HORIZON_MS, N_ENVS, STEPS, TICK_MS,
+    fixed_gap_action, require, same_fields, same_people_fixture,
 )
 from shoumen.learning.front_pair import decode_gap, decode_midpoint_curves, front_pair_geometry
 from shoumen.learning.planner import policy_observation
@@ -64,6 +65,8 @@ def _fixture(env, obs):
     if cam.people is not None:
         fixture["people_layout"] = cam.people.layout
     result = {key: _cpu(value) for key, value in fixture.items()}
+    if cam.people is not None and getattr(cam.people, "walking", False):
+        result["walking_people"] = np.array(True)
     if EGO_TIMING != "standard":
         result["ego_timing"] = np.array(EGO_TIMING)
     return result
@@ -86,22 +89,97 @@ def _reset_camera_profile(cam, state, profile):
     return steps
 
 
+def _play_action(proposed, live, eligible, fixed_gap_m):
+    """Override only the gap of a committing packet, leaving the archived sample intact."""
+    action = proposed.clone()
+    if fixed_gap_m is not None:
+        action[live & eligible & (proposed[:, 0] != 0), 13] = fixed_gap_action(fixed_gap_m)
+    action[~live] = 0
+    return action
+
+
+class _PairedExposures:
+    """Replay full camera batches so a reset elsewhere cannot shift a live lane's noise."""
+
+    def __init__(self, env, arm):
+        self.env, self.arm, self.cam = env, arm, env._camera
+        self.capture = env._capture
+        self.lanes = torch.arange(env.num_envs, device=env.device)
+        self.frames = []
+        if arm is None:
+            env._capture = self
+            return
+        self.render = self.cam.people.render
+        require(self.cam.record_depth is None and self.cam.training_chunk >= env.num_envs,
+                "People A/B needs one full detector batch per exposure")
+        if arm == "clear":
+            # Keep sampling exactly the same people and RNG stream without painting them.
+            self.cam.people.render = lambda *args: None
+        else:
+            self.cam.people.record_occlusion = True
+        env._capture = self
+
+    def __call__(self, ids=None):
+        ms = self.env._ticks * TICK_MS
+        if ids is not None and ms:
+            # First shots only. Ignore later episode resets, which take no simulated time.
+            return self.capture(ids)
+        if ids is None and DECISIONS_PER_CAPTURE > 1:
+            self.cam.advance_controls()
+            if ms % CAPTURE_MS:
+                return
+            ids = self.lanes
+        if self.arm is None:
+            return self.capture(ids)
+        if ids is not None:
+            require(torch.equal(ids, self.lanes), "Expected cameras in launch order")
+        streams = (self.cam.profile_rng, self.env._vision_rng, self.env._rates_rng)
+        state = torch.stack([g.get_state() for g in streams])
+
+        def record(depth, received):
+            pixels = torch.zeros_like(received, dtype=torch.int32)
+            if self.arm == "people":
+                pixels = (self.cam.people.occluded & (depth > 0)).sum((1, 2), dtype=torch.int32)
+            self.frames.append(dict(ms=ms, sensor_rng=state, received=received.clone(), pixels=pixels))
+
+        self.cam.record_depth = record
+        try:
+            self.capture(ids)
+        finally:
+            self.cam.record_depth = None
+
+    def close(self):
+        self.env._capture = self.capture
+        if self.arm is not None:
+            self.cam.people.render = self.render
+            self.cam.people.record_occlusion = False
+
+
 @torch.inference_mode()
 def play(env, app, args):
     """Play one paired seed in an initialized ToF environment."""
     import warp as wp
 
     n, device = env.num_envs, env.device
-    require(args.seed in SEEDS and n == N_ENVS, "Paired evaluation requires a fixed seed and 256 lanes")
+    require(args.seed in ALL_SEEDS and n == N_ENVS, "Paired evaluation requires a fixed seed and 256 lanes")
+    fixed_gap_m = getattr(args, "fixed_gap_m", None)
+    if fixed_gap_m is not None:
+        require(abs(decode_gap(fixed_gap_action(fixed_gap_m)) - fixed_gap_m) < 1e-7,
+                "Unexpected gap decoder for paired evaluation")
     require(CATCH.preparation_steps == PLANNER_PREPARATION_STEPS
             and ACTIVE_STEPS == 25 and FORECAST_STEPS == SCORING_STEPS,
             "Expected the 50 Hz Keeper preview and frozen forecast")
 
     out, reference = args.out_dir, args.reference
+    people_ab_arm = getattr(args, "people_ab_arm", None)
+    if people_ab_arm:
+        require(env._camera.people is not None and fixed_gap_m is None
+                and people_ab_arm == ("people" if reference is not None else "clear"),
+                "People A/B requires --people on both arms, a clear reference and no gap override")
     ckpt = _load_checkpoint(args.checkpoint)
     _verify_identity(ckpt["identity"], _environment_identity(env))
     _stamp(out, "checkpoint", update=ckpt["updates"], seed=args.seed, path=str(args.checkpoint),
-           tof_profile=args.tof_profile, ego_timing=EGO_TIMING)
+           tof_profile=args.tof_profile, ego_timing=EGO_TIMING, fixed_gap_m=fixed_gap_m, people_ab_arm=people_ab_arm)
     policy = make_env_policy(env, tuple(ckpt["identity"]["skills"])).eval()
     policy.load_state_dict(ckpt["policy"])
     cam, core, body = env._camera, env.core, env.body
@@ -152,6 +230,7 @@ def play(env, app, args):
     curves = torch.zeros(n, 5, 3, device=device)
     gaps = torch.zeros(n, device=device)
     viewer = None
+    exposure_log = _PairedExposures(env, people_ab_arm) if people_ab_arm or DECISIONS_PER_CAPTURE > 1 else None
     try:
         for arm in ("A",) if reference is not None else ("A", "empty"):
             _stamp(out, "reset", arm=arm)
@@ -166,7 +245,8 @@ def play(env, app, args):
             _archive(out, f"{arm}_initial", initial)
             if reference is not None:
                 with np.load(reference / "A_initial.npz", allow_pickle=False) as saved:
-                    same_fields(initial, dict(saved), "Candidate initial state")
+                    compare = same_people_fixture if people_ab_arm else same_fields
+                    compare(initial, dict(saved), "Candidate initial state")
             if base is None:
                 base = initial
                 origins = env.scene.env_origins
@@ -192,6 +272,8 @@ def play(env, app, args):
                 from shoumen.ego_gui import KeeperWindow
 
                 viewer = KeeperWindow(model, env.scene.env_origins.cpu().tolist(), args.gui_env, args.gui_speed)
+                if cam.people is not None and getattr(cam.people, "walking", False) and people_ab_arm != "clear":
+                    viewer.set_walkers(initial["people_layout"])
                 viewer.record(body.manager.get_state_0())
 
             history, controls, decisions = [], [], []
@@ -219,7 +301,7 @@ def play(env, app, args):
                     ready=env._track.ready[:, -1].clone(), seen=env._track.visible[:, -1].clone(),
                 ))
                 if viewer is not None and viewer.running:
-                    # Record before the 10 Hz step can reset a terminal world.
+                    # Record before the planner step can reset a terminal world.
                     # During empty-net collection only replay the recorded keeper.
                     if arm == "A":
                         viewer.record(body.manager.get_state_0(), controls[-1])
@@ -251,8 +333,11 @@ def play(env, app, args):
                 features, mask = env._track.features(now)
                 observation = policy_observation(obs, n)
                 proposed = policy.act(observation, deterministic=True)[0]
-                action = proposed.clone() if arm == "A" else torch.zeros_like(proposed)
-                action[~live] = 0
+                if arm == "A":
+                    eligible = mask[:, -1] & (observation[:, 186] > .5)
+                    action = _play_action(proposed, live, eligible, fixed_gap_m)
+                else:
+                    action = torch.zeros_like(proposed)
                 row = dict(
                     ms=env._ticks * TICK_MS, live=live.clone(), proposed=proposed,
                     action=action.clone(), features=features.clone(), valid=mask.clone(),
@@ -275,13 +360,21 @@ def play(env, app, args):
             _archive(out, f"{arm}_decisions", _pack(decisions))
             _archive(out, f"{arm}_physics", dict(zip(("ball", "toes", "contacts"), map(torch.stack, zip(*history)))))
             if arm == "A":
+                if people_ab_arm:
+                    _archive(out, "people_ab", dict(
+                        arm=people_ab_arm, checkpoint_sha256=sha256(args.checkpoint.read_bytes()).hexdigest(),
+                        predictor_sha256=env._track.sha256, **_pack(exposure_log.frames),
+                    ))
                 _, decoded = decode_midpoint_curves(
                     packets[:, 0].long(), packets[:, 1:13].reshape(n, 4, 3),
                     torch.as_tensor(initial["initial_feet"], device=device), tables=core._midpoint_tables,
                 )
                 require(torch.equal(decoded[fire >= 0], curves[fire >= 0]), "Curve packet mismatch")
                 require(torch.equal(decode_gap(packets[:, 13])[fire >= 0], gaps[fire >= 0]), "Gap mismatch")
-                _archive(out, "original_packet", dict(packet=packets, fire=fire, points=curves, gap=gaps))
+                packet = dict(packet=packets, fire=fire, points=curves, gap=gaps)
+                if fixed_gap_m is not None:
+                    packet["fixed_gap_m"] = fixed_gap_m
+                _archive(out, "original_packet", packet)
             _stamp(out, "finished", arm=arm, steps=j + 1, physics_ms=len(history) * TICK_MS, commits=fire.tolist())
             env._record_pitch_tick, env._run_control, env._submit = record_pitch_tick, run_control, submit
         _archive(out, "rng", dict(states=torch.stack([torch.stack(list(states)) for states in streams])))
@@ -289,6 +382,8 @@ def play(env, app, args):
             print(f"Trajectories saved to {out}. Close the Newton window to finish.", flush=True)
             viewer.review()
     finally:
+        if exposure_log is not None:
+            exposure_log.close()
         env.episode_seconds = episode_seconds
         env._record_pitch_tick, env._run_control, env._submit = record_pitch_tick, run_control, submit
         if viewer is not None:

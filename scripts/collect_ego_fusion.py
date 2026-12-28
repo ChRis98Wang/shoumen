@@ -11,7 +11,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
 from scripts.encode_depth_cnn import delivered_windows
 from scripts.train_depth_cnn import cap_pixels
-from shoumen.ego_clock import CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ
+from shoumen.ego_clock import CAMERA_HZ, CONTROLS_PER_CAPTURE, PREDICTOR_TIMING
 from shoumen.lab_runtime import open_ego_scene
 from shoumen.perception.head_camera import CameraMount, rotation_from_xyzw
 from shoumen.perception.relative_memory import level, front_toes
@@ -39,9 +39,12 @@ def collect(env, args):
     rates_rng = torch.Generator(device=device).manual_seed(args.seed ^ 0x7195)
     cam = EgoDepthCamera(env.body.model, args.calibration, randomize=True,
                          generator=torch.Generator(device=device).manual_seed(args.seed ^ 0x3713))
-    people = getattr(args, "people", False)
+    walking = getattr(args, "walking_people", False)
+    people = walking or getattr(args, "people", False)
     if people:
         cam.enable_people(env.scene.env_origins, args.seed)
+        if walking:
+            cam.people.walking = cam.people.mix_with_clear = True
         cam.people.record_occlusion = args.images
     cam.reset(0., ids)
     if args.images:
@@ -63,14 +66,14 @@ def collect(env, args):
     motion = stance.new_tensor([0., .11, -.22] * 2 + [0., -.11, .22] * 2)
     sensor, flags, labels, midpoints, tilt, rotation, fk_error = [], [], [], [], [], [], []
     # Keep exposures from 0 through 1.2 s and enough future labels for the last launch.
-    last_capture = round(1.2 * PLANNER_HZ) * CONTROLS_PER_STEP
+    last_capture = round(1.2 * CAMERA_HZ) * CONTROLS_PER_CAPTURE
     for tick in range(last_capture + max(FORECAST_STEPS) + 1):
         if tick:
             delta = (torch.sin(phase + tick * (9.0 / CONTROL_HZ)) * nod).unsqueeze(1)
             env.step_physics(stance + delta * motion, ticks=PHYSICS_STEPS_PER_CONTROL)
         # Simulator positions are used solely for rendering and scoring.
         labels.append(env.ball_position.clone())
-        if tick % CONTROLS_PER_STEP or tick > last_capture:
+        if tick % CONTROLS_PER_CAPTURE or tick > last_capture:
             continue
         sample = env.body.feedback()
         point, ok = cam.optical_detection(env.body.manager.get_state_0(), sample.base_pose)
@@ -101,7 +104,7 @@ def collect(env, args):
     sensor, flags = torch.stack(sensor), torch.stack(flags)
     Y, use, key, pitches = [], [], [], []
     for i in range(2, len(sensor)):
-        future = i * CONTROLS_PER_STEP + torch.tensor(FORECAST_STEPS, device=device)
+        future = i * CONTROLS_PER_CAPTURE + torch.tensor(FORECAST_STEPS, device=device)
         offset = labels[future].transpose(0, 1) - midpoints[i][:, None]
         target = level(offset @ rotation[i], tilt[i][:, None])
         touch = env.robot_touch_tick[:, None]
@@ -116,7 +119,8 @@ def collect(env, args):
     # Only relative features and relative labels leave the simulator.
     data = {name: torch.stack(rows, 1).cpu() for name, rows in
             dict(y=Y, use=use, key=key, pitch=pitches).items()}
-    data.update(x=delivered_windows(sensor, flags, delay).cpu(), ego_timing=EGO_TIMING, people=people,
+    data.update(x=delivered_windows(sensor, flags, delay).cpu(), ego_timing=PREDICTOR_TIMING, people=people,
+                walking_people=walking,
                 forecast_steps=FORECAST_STEPS, protocol=FUSED_PROTOCOL, layout=fusion_layout(),
                 calibration_sha256=sha256(args.calibration.read_bytes()).hexdigest(),
                 seed=args.seed, nod=nod.cpu(), rolling=shots.rolling.cpu(), delay=delay.cpu())
@@ -148,6 +152,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--images", action="store_true", help="Archive noisy depth and optical supervision for the CNN")
     parser.add_argument("--people", action="store_true", help="Add human distractors and populated no-ball scenes")
+    parser.add_argument("--walking-people", action="store_true", help="Include walking people, no-ball and clear scenes")
     parser.add_argument("--num-envs", type=int, default=2048)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)

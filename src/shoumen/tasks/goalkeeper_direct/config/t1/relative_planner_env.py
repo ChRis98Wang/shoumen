@@ -7,7 +7,9 @@ import torch
 
 from isaaclab.utils.configclass import configclass
 
+from shoumen.ego_clock import DECISIONS_PER_CAPTURE
 from shoumen.learning.keeper_interception import CaptureRewardMixin
+from shoumen.learning.keeper_save_env import SaveRewardMixin
 from shoumen.learning.shot_reward import CATCH_V2
 from shoumen.perception.ego_fusion import exposure
 from shoumen.perception.head_camera import CameraMount
@@ -28,7 +30,7 @@ class RelativePlannerEnvCfg(PlannerEnvCfg):
     planner_reward: str = CATCH_V2
 
 
-class RelativePlannerEnv(CaptureRewardMixin, KeeperPitchRuntime, PlannerEnv):
+class RelativePlannerEnv(SaveRewardMixin, CaptureRewardMixin, KeeperPitchRuntime, PlannerEnv):
     default_cfg_type = RelativePlannerEnvCfg
 
     def __init__(self, cfg=None, render_mode=None, **kwargs):
@@ -65,6 +67,15 @@ class RelativePlannerEnv(CaptureRewardMixin, KeeperPitchRuntime, PlannerEnv):
 
     @torch.no_grad()
     def _capture(self, ids=None):
+        # Explicit indices mean a time-zero reset exposure. During step(),
+        # the episode counter advances *after* this call, independently per lane.
+        if ids is None and DECISIONS_PER_CAPTURE > 1:
+            if hasattr(self._camera, "advance_controls"):
+                self._camera.advance_controls()
+            due = (self.episode_length_buf + 1).remainder(DECISIONS_PER_CAPTURE) == 0
+            ids = due.nonzero(as_tuple=True)[0]
+            if not ids.numel():
+                return
         rows = slice(None) if ids is None else ids
         fb = self.body.feedback()
         # The simulator generates local optical, IMU and encoder measurements.

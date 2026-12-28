@@ -101,7 +101,7 @@ def _check_predictor(predictor: Path, calibration: Path) -> dict:
         if track.calibration_sha256 != calibration_sha256:
             raise ValueError("SHA-256 differs from the head-camera JSON; use the original paired calibration bytes")
         return {"sha256": track.sha256, "protocol": track.protocol, "input_dim": track.input_dim,
-                "people_trained": track.people_trained,
+                "people_trained": track.people_trained, "walking_people_trained": track.walking_people_trained,
                 "forecast_steps": list(FORECAST_STEPS), "calibration_sha256": calibration_sha256}
     except (OSError, AttributeError, KeyError, TypeError, RuntimeError, UnpicklingError, EOFError, BadZipFile,
             ValueError) as exc:

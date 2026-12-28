@@ -12,24 +12,27 @@ from torch.nn import functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from shoumen.ego_clock import EGO_TIMING
+from shoumen.ego_clock import PREDICTOR_TIMING
 from shoumen.perception.depth_cnn import CNN_PROTOCOL, POOL32_PROTOCOL
 from shoumen.perception.ego_fusion import FORECAST_STEPS, FUSED_PROTOCOL, ProprioGRU, fusion_layout
 from shoumen.perception.relative_memory import RelativePredictor, physical_forecast
 from shoumen.perception.relative_track import PROTOCOL, RelativeTrack
 
 
-def load(path):
-    data = torch.load(path, map_location="cuda", weights_only=True)
+def load(path, *, device="cuda", walking_people=False):
+    data = torch.load(path, map_location=device, weights_only=True)
     cnn = data.get("protocol") == CNN_PROTOCOL
     pooled = cnn and (data.get("detector") or {}).get("protocol") == POOL32_PROTOCOL
     if (data.get("layout") != fusion_layout(cnn=cnn, pooled=pooled) or data.get("protocol") not in (FUSED_PROTOCOL, CNN_PROTOCOL)
-            or data.get("ego_timing", "standard") != EGO_TIMING
+            or data.get("ego_timing", "standard") != PREDICTOR_TIMING
             or data["forecast_steps"] != FORECAST_STEPS or data["x"].shape[-2:] != (4, 52 if cnn else 36)
             or (cnn and not data.get("detector"))):
         raise ValueError("Collect synchronized features and labels with collect_ego_fusion.py")
+    if data.get("walking_people", False) != walking_people or (walking_people and not data.get("people")):
+        raise ValueError("Use the same --walking-people setting for collection, encoding and GRU fitting")
     if cnn and (data["detector"].get("people", False) != data.get("people", False)
-                or data["detector"].get("ego_timing", "standard") != EGO_TIMING):
+                or data["detector"].get("walking_people", False) != walking_people
+                or data["detector"].get("ego_timing", "standard") != PREDICTOR_TIMING):
         raise ValueError("Detector and GRU data differ in timing or people augmentation")
     return data
 
@@ -54,7 +57,7 @@ def windows(data, miss):
     return x, prior, y, valid
 
 
-def fit(name, data, batches, seed, out, calibration, detector=None):
+def fit(name, data, batches, seed, out, calibration, detector=None, *, walking_people=False):
     torch.manual_seed(seed)
     x, residual, mask = data
     fused = name == "fused"
@@ -87,7 +90,8 @@ def fit(name, data, batches, seed, out, calibration, detector=None):
     pooled = with_cnn and detector["protocol"] == POOL32_PROTOCOL
     path = out / f"{name}.pt"
     torch.save(dict(model=model.state_dict(), optimizer=optim.state_dict(), variant="gru", seed=seed,
-                    ego_timing=EGO_TIMING, people=(detector or {}).get("people", False),
+                    ego_timing=PREDICTOR_TIMING, people=walking_people or (detector or {}).get("people", False),
+                    walking_people=walking_people,
                     updates=len(batches), forecast_steps=FORECAST_STEPS, calibration_sha256=calibration,
                     protocol=CNN_PROTOCOL if with_cnn else (FUSED_PROTOCOL if with_body else PROTOCOL),
                     layout=fusion_layout(cnn=with_cnn, pooled=pooled) if with_body else None,
@@ -135,7 +139,8 @@ def score(data, models, miss):
 
 
 def run(args):
-    data, *tests = [load(p) for p in [args.train, *args.test]]
+    walking = getattr(args, "walking_people", False)
+    data, *tests = [load(p, walking_people=walking) for p in [args.train, *args.test]]
     seeds = [d["seed"] for d in [data, *tests]]
     if len(set(seeds)) != len(seeds) or any(d["calibration_sha256"] != data["calibration_sha256"] for d in tests):
         raise ValueError("Use independent shot seeds with matching calibration")
@@ -158,13 +163,14 @@ def run(args):
                             generator=torch.Generator(device="cuda").manual_seed(args.seed))
     models, checks = {}, {}
     for name in ("base", "fused"):
-        models[name], checks[name] = fit(name, train, batches, args.seed, args.out, data["calibration_sha256"], data.get("detector"))
+        models[name], checks[name] = fit(name, train, batches, args.seed, args.out, data["calibration_sha256"],
+                                         data.get("detector"), walking_people=walking)
         print(name, checks[name]["parameters"], checks[name]["finish"], flush=True)
     heldout = {}
     for test in tests:
         heldout[test["seed"]] = {key: score(test, models, miss) for key, miss in (("normal", False), ("miss", True))}
         print(test["seed"], heldout[test["seed"]]["normal"]["near"], flush=True)
-    report = dict(ego_timing=EGO_TIMING, people=data.get("people", False),
+    report = dict(ego_timing=PREDICTOR_TIMING, people=data.get("people", False), walking_people=walking,
                   protocol=data["protocol"], detector_sha256=data.get("detector_sha256"), train_seed=seeds[0], heldout=heldout, steps=args.steps, batch=args.batch,
                   fit_seed=args.seed, training_windows=len(train[0]), checks=checks, command=sys.argv,
                   data_sha256={str(p): sha256(p.read_bytes()).hexdigest() for p in [args.train, *args.test]})
@@ -174,6 +180,7 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", type=Path, required=True)
+    parser.add_argument("--walking-people", action="store_true", help="Require matching walking people datasets")
     parser.add_argument("--test", type=Path, nargs="+", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=300)

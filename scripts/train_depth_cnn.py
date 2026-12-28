@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from shoumen.ego_clock import EGO_TIMING
+from shoumen.ego_clock import PREDICTOR_TIMING
 from shoumen.perception.depth_cnn import DepthCNN, NeuralBallDetector, STRIDE
 from shoumen.perception.ego_depth import EGO, DepthBallDetector
 from shoumen.soccer.shooting import BALL
@@ -24,10 +24,13 @@ class PeopleLabels(NamedTuple):
     cap_occluded: torch.Tensor
 
 
-def load(path, *, device="cuda", require_people=False):
+def load(path, *, device="cuda", require_people=False, walking_people=False):
     d = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
-    if d.get("ego_timing", "standard") != EGO_TIMING:
-        raise ValueError(f"Collect CNN frames using timing {EGO_TIMING}")
+    if d.get("ego_timing", "standard") != PREDICTOR_TIMING:
+        raise ValueError(f"Collect CNN frames using timing {PREDICTOR_TIMING}")
+    if d.get("walking_people", False) != walking_people or (walking_people and not d.get("people")):
+        raise ValueError("Use the same --walking-people setting for collection and CNN training on every split")
+    require_people = require_people or walking_people
     t, n = d["depth"].shape[:2]
     labels = None
     fields = ("people_active", "no_ball", "cap_occluded")
@@ -186,13 +189,15 @@ def score(data, model, thresholds, noise):
 
 def main(args):
     args.out.mkdir(parents=True, exist_ok=False)
-    data = load(args.train, require_people=args.people)
+    walking = getattr(args, "walking_people", False)
+    args.people = args.people or walking
+    data = load(args.train, require_people=args.people, walking_people=walking)
     if not args.people and len(data) > 5:
         raise ValueError("Use --people to train and validate a detector on human distractors")
     train_seed, calibration = data[3:5]
     model, curve = fit(data, args)
     del data
-    val = load(args.validation, require_people=args.people)
+    val = load(args.validation, require_people=args.people, walking_people=walking)
     if val[3] == train_seed or val[4] != calibration:
         raise ValueError("Choose independent validation shots with the training calibration")
     # With hard negatives the optimum may be above the legacy search ceiling.
@@ -203,7 +208,7 @@ def main(args):
         return sum(r[str(t)]["localized5"] - 3 * r[str(t)]["false_alarm"] for r in val_rows)
     best = max(thresholds, key=utility)
     path = args.out / "detector.pt"
-    metadata = dict(people=args.people, ego_timing=EGO_TIMING)
+    metadata = dict(people=args.people, walking_people=walking, ego_timing=PREDICTOR_TIMING)
     torch.save(dict(**metadata, protocol=model.protocol, model=model.state_dict(), threshold=best, seed=args.seed,
                     calibration_sha256=calibration, steps=args.steps), path)
     restored = DepthCNN(pooled=model.pooled).cuda().to(memory_format=torch.channels_last)
@@ -217,7 +222,7 @@ def main(args):
                    detector_sha256=sha256(path.read_bytes()).hexdigest())
     del val
     for file in args.test:
-        test = load(file, require_people=args.people)
+        test = load(file, require_people=args.people, walking_people=walking)
         if test[3] in (train_seed, summary["validation"], *summary["tests"]) or test[4] != calibration:
             raise ValueError("Invalid test split")
         summary["tests"][test[3]] = [score(test, restored, [best], noisy) for noisy in (False, True)]
@@ -235,6 +240,7 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--native-resolution", action="store_true", help="Reproduce the older native-resolution ablation")
     p.add_argument("--people", action="store_true", help="Require human distractor labels in all datasets")
+    p.add_argument("--walking-people", action="store_true", help="Require walking people labels in all datasets")
     p.add_argument("--steps", type=int, default=600)
     p.add_argument("--batch", type=int, default=64)
     p.add_argument("--seed", type=int, default=41)

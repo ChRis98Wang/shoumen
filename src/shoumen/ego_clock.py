@@ -10,13 +10,19 @@ from shoumen.timing import CONTROL_HZ, PLANNER_HZ as BASE_HZ, PREPARATION_STEPS
 
 EGO_TIMING = os.environ.get("SHOUMEN_EGO_TIMING", "standard")
 _PROFILES = {
-    "standard": (BASE_HZ, PREPARATION_STEPS),
-    "fast10": (BASE_HZ, CONTROL_HZ // 10),
-    "fast": (25, CONTROL_HZ // 10),
+    # Camera Hz, decision Hz, preparation in 50 Hz controls.
+    "standard": (BASE_HZ, BASE_HZ, PREPARATION_STEPS),
+    "fast10": (BASE_HZ, BASE_HZ, CONTROL_HZ // 10),
+    "fast": (25, 25, CONTROL_HZ // 10),
+    "reactive": (BASE_HZ, CONTROL_HZ, CONTROL_HZ // 10),
 }
 if EGO_TIMING not in _PROFILES:
     raise ValueError(f"Unknown SHOUMEN_EGO_TIMING={EGO_TIMING!r}. Choose from {tuple(_PROFILES)}.")
-PLANNER_HZ, PLANNER_PREPARATION_STEPS = _PROFILES[EGO_TIMING]
+CAMERA_HZ, PLANNER_HZ, PLANNER_PREPARATION_STEPS = _PROFILES[EGO_TIMING]
+# The 10 Hz training data and forecast offsets are identical to fast10.
+PREDICTOR_TIMING = "fast10" if EGO_TIMING == "reactive" else EGO_TIMING
+CONTROLS_PER_CAPTURE = CONTROL_HZ // CAMERA_HZ
+DECISIONS_PER_CAPTURE, _camera_remainder = divmod(PLANNER_HZ, CAMERA_HZ)
 CONTROLS_PER_STEP, _remainder = divmod(CONTROL_HZ, PLANNER_HZ)
-if _remainder or not 0 < PLANNER_PREPARATION_STEPS <= PREPARATION_STEPS:
+if _remainder or _camera_remainder or not 0 < PLANNER_PREPARATION_STEPS <= PREPARATION_STEPS:
     raise ValueError("Invalid Planner cadence or skill preview")

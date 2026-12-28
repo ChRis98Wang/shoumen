@@ -2,9 +2,11 @@
 # Isolate the kitless Lab 3.1 process from a previously activated 3.0 Kit environment.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+probe_steps=16
+if [[ "${SHOUMEN_EGO_TIMING:-}" = reactive ]]; then probe_steps=80; fi
 case "${1:-}" in
     train)   entry=(scripts/ego_planner.py train --prepare-if-missing) ;;
-    probe)   entry=(scripts/ego_planner.py train --num-envs 128 --tof-batch 128 --rollout-steps 16
+    probe)   entry=(scripts/ego_planner.py train --num-envs 128 --tof-batch 128 --rollout-steps "$probe_steps"
                     --out-dir "runs/planner/ego31-probe-$(date +%Y%m%d-%H%M%S)-$$") ;;
     smoke)   entry=(scripts/ego_planner.py train --smoke) ;;
     play)    entry=(scripts/ego_planner.py play --gui) ;;

@@ -11,7 +11,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from shoumen.ego_clock import EGO_TIMING
+from shoumen.ego_clock import EGO_TIMING, PREDICTOR_TIMING
 from shoumen.onboard import ACTOR_FORMAT, _load_actor
 from shoumen.perception.relative_track import RelativeTrack
 
@@ -38,7 +38,8 @@ def _inference_pair(saved, track, actor):
     # At load time it expects the two models in separate state dictionaries.
     gru = {k: v for k, v in track.predictor.state_dict().items() if not k.startswith("image_encoder.")}
     cnn = track.detector.model
-    metadata = dict(ego_timing=EGO_TIMING, people=track.people_trained)
+    metadata = dict(ego_timing=PREDICTOR_TIMING, people=track.people_trained,
+                    walking_people=track.walking_people_trained)
     predictor = _serialize(dict(
         **metadata,
         model=gru, variant="gru", forecast_steps=identity["forecast_steps"],

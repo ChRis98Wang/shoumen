@@ -15,7 +15,9 @@ from shoumen.learning.shot_reward import catch_identity
 from shoumen.perception import ego_camera
 from shoumen.perception.ego_tof import FmnCamera, PROFILE_SEED, RAMP_CONTROLS
 from shoumen.perception.ego_fusion import FORECAST_STEPS
-from shoumen.ego_clock import CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.ego_clock import (
+    CAMERA_HZ, CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS, PREDICTOR_TIMING,
+)
 from shoumen.timing import CONTROL_HZ, PHYSICS_HZ
 
 
@@ -25,20 +27,40 @@ if EGO_TIMING != "standard":
 
 
 def init_dot_actor(policy, path, expected_sha=None):
+    return _init_actor(policy, path, expected_sha, keeper=None)
+
+
+def init_keeper_actor(policy, path, low_level_sha256, calibration_sha256, expected_sha=None):
+    """Deliberate transfer, including across preview lengths. Never load old PPO state."""
+    return _init_actor(policy, path, expected_sha, keeper=dict(
+        low_level_sha256=low_level_sha256, calibration_sha256=calibration_sha256,
+        control_hz=CONTROL_HZ, physics_hz=PHYSICS_HZ,
+    ))
+
+
+def _init_actor(policy, path, expected_sha, *, keeper):
     """Transfer only the compatible mean policy. Keep all new-run state fresh."""
     raw = path.read_bytes()
     digest = sha256(raw).hexdigest()
     if expected_sha is not None and digest != expected_sha:
-        raise ValueError("Dot source changed after preflight. Use a frozen copy.")
+        raise ValueError("Actor source changed after preflight. Use a frozen copy.")
     ck = torch.load(BytesIO(raw), map_location="cpu", weights_only=True)
     if not isinstance(ck, dict) or ck.get("format") != runner.CHECKPOINT_FORMAT:
-        raise ValueError("Expected a full 30 Hz Dot V4 Planner training checkpoint")
+        raise ValueError("Expected a full V4 Planner training checkpoint")
+    if keeper is None:
+        source = dict(planner_hz=10, control_hz=30, forecast_steps=[13, 14, 15])
+    else:
+        prior = ck["identity"]
+        if prior.get("planner_hz") not in (10, 25, 50) or prior.get("forecast_steps") not in (
+                [22, 23, 25], [17, 18, 20]):
+            raise ValueError("Unrecognized source Keeper clock or forecast steps")
+        source = keeper
     runner._verify_identity(ck["identity"], dict(
         task=runner.planner_task("relative-depth"), vision_mode="relative-depth",
         observation_protocol="relative-depth-pool32-proprio-gru-v4",
         action_protocol="wait-for-relative-forecast-conditional-command-v1",
-        legacy_baseline=False, planner_reward="catch_v2", planner_hz=10, control_hz=30,
-        forecast_steps=[13, 14, 15], predictor_shape=[4, 52], skills=list(SKILLS["all"]),
+        legacy_baseline=False, planner_reward="catch_v2", **source,
+        predictor_shape=[4, 52], skills=list(SKILLS["all"]),
         obs_dim=205, action_dim=14, continuous_action_dim=13, gap_command_m=[0.2, 0.3],
         actor_widths=[256, 128], activation="ELU",
     ))
@@ -48,7 +70,7 @@ def init_dot_actor(policy, path, expected_sha=None):
         src = ck["policy"].get(key)
         if (not isinstance(src, torch.Tensor) or src.shape != target[key].shape
                 or src.dtype != target[key].dtype or not src.isfinite().all()):
-            raise ValueError(f"Invalid Dot actor parameter: {key}")
+            raise ValueError(f"Invalid actor parameter: {key}")
         target[key] = src
     policy.load_state_dict(target, strict=True)
     return dict(sha256=digest, update=ck["updates"], tensors=names)
@@ -138,7 +160,7 @@ def preflight(args):
         profile=PROFILE,
         profile_seed=PROFILE_SEED,
         clock_hz=[PLANNER_HZ, CONTROL_HZ, PHYSICS_HZ],
-        ego_timing=EGO_TIMING,
+        ego_timing=EGO_TIMING, camera_hz=CAMERA_HZ, predictor_timing=PREDICTOR_TIMING,
         preparation_steps=PLANNER_PREPARATION_STEPS,
         forecast_steps=list(FORECAST_STEPS),
         nominal_speed_budget=speed_budget(),
@@ -152,6 +174,13 @@ def preflight(args):
     if args.init_dot_actor:
         report["dot_actor"] = init_dot_actor(policy, args.init_dot_actor)
         args.dot_actor_sha = report["dot_actor"]["sha256"]
+    if args.init_keeper_actor:
+        report["keeper_actor"] = init_keeper_actor(
+            policy, args.init_keeper_actor,
+            {k: fingerprint(args.low_level_dir / f"{k}.pt") for k in ("sidestep", "dive", "jump")},
+            fingerprint(args.calibration),
+        )
+        args.keeper_actor_sha = report["keeper_actor"]["sha256"]
     if args.source:
         ck = runner._load_checkpoint(args.source)
         expected = dict(
@@ -197,6 +226,10 @@ def preflight(args):
                 if any(state[k].shape != param.shape for k in ("exp_avg", "exp_avg_sq")):
                     raise ValueError("Invalid Adam moment shape")
             rng = ck["generator_state"]
+            walking = ck["identity"].get("walking_people", False)
+            if args.walking_people is not None and args.walking_people != walking:
+                raise ValueError("Changing walking people on resume requires a fresh run using --warm-start")
+            args.walking_people = walking
             if ck["identity"].get("people"):
                 args.people = True
                 state = ck.get("people_rng_state")
@@ -214,10 +247,14 @@ def preflight(args):
     if args.mode == "train":
         from shoumen.learning.keeper_interception import interception_identity
         from shoumen.learning.selection import selection_identity
+        from shoumen.learning.save_objective import objective_identity
 
         report["selection_reward"] = selection_identity(args.selection_reward, ck if args.resume else None)
         report["interception_reward"] = interception_identity(
             args.interception_reward, report["selection_reward"], ck if args.resume else None
+        )
+        report["save_reward"] = objective_identity(
+            args.save_reward, report["interception_reward"], ck if args.resume else None
         )
         report.update(
             start_update=ck["updates"] if args.resume else 0,
@@ -228,6 +265,7 @@ def preflight(args):
     else:
         report["tof_profile"] = args.tof_profile
     report["people"] = args.people
+    report["walking_people"] = bool(args.walking_people)
     if args.smoke:
         from shoumen.ego_smoke import smoke
 
@@ -287,6 +325,8 @@ def launch(args, command):
             env._camera.training_chunk = args.tof_batch
             if args.people:
                 env._camera.enable_people(env.scene.env_origins, args.seed)
+                env._camera.people.walking = bool(args.walking_people)
+                env._camera.people.mix_with_clear = args.mode == "train"
             if args.mode == "train":
                 runner.train(env, app, args, command)
             else:

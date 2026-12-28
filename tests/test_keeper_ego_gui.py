@@ -12,8 +12,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+import torch
 
 from shoumen import ego_gui
+from shoumen.perception.walkers import parts
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -187,6 +189,53 @@ class ViewerTest(unittest.TestCase):
         self.gui._panel(ui)
         self.tick()
         self.assertEqual((self.gui.lane, self.gui.frame), (1, 0))
+
+    def test_walking_geometry_replay_and_lane_switch_have_no_physics_side_effects(self):
+        wp = self.gui.wp
+        wp.int32, wp.transform = int, tuple
+        wp.array = Mock(side_effect=lambda data, **kwargs: data)
+        mesh = SimpleNamespace(vertices=np.eye(3), normals=np.eye(3), indices=np.arange(3))
+        self.enterContext(patch.dict(sys.modules, {"newton": SimpleNamespace(
+            Mesh=SimpleNamespace(create_sphere=Mock(return_value=mesh)))}))
+        layout = np.array([[[2.5, .5, 1.45, .10, .9, .0], [4., -.5, 1.63, .09, -.8, .35]],
+                           [[3.2, .2, 1.53, .09, -.9, .7], [0., 0., 0., 0., 0., 0.]]], dtype=np.float32)
+        self.gui.set_walkers(layout.copy())
+
+        def check(lane, frame):
+            active = layout[lane, :, 0] > 0
+            expected = parts(torch.from_numpy(layout), frame / 50.)[lane].numpy()[active].reshape(-1, 10)
+            _, _, pose, scale, colors, _ = self.win.log_instances.call_args.args
+            np.testing.assert_allclose(pose[:, :3], expected[:, :3] + self.gui.origins[lane], atol=1e-6)
+            np.testing.assert_allclose(pose[:, 3:], expected[:, 6:])
+            np.testing.assert_allclose(scale, expected[:, 3:6])
+            self.assertEqual(colors.shape, scale.shape)
+            self.assertIs(wp.array.call_args.kwargs["device"], self.win.device)
+            return pose.copy()
+
+        self.tick()
+        first = check(0, 1)
+        self.tick()
+        self.assertFalse(np.array_equal(first, check(0, 2)))
+        self.win.should_step.return_value = False
+        self.gui.seek = 1
+        self.tick()
+        np.testing.assert_array_equal(check(0, 1), first)
+        self.gui.requested = 1
+        self.tick()
+        check(1, 0)
+        self.win.log_mesh.assert_called_once()
+        np.testing.assert_array_equal(self.live.body_q, 4)
+
+    def test_walkers_can_be_hidden_and_legacy_play_does_not_draw_them(self):
+        self.win.log_instances.assert_not_called()
+        self.win.log_mesh.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "walker layout"):
+            self.gui.set_walkers(np.zeros((1, 2, 6)))
+        self.gui.set_walkers(np.zeros((2, 2, 6)))
+        self.gui.walkers.ready = True
+        self.enterContext(patch.dict(sys.modules, {"newton": SimpleNamespace(Mesh=Mock())}))
+        self.tick()
+        self.assertTrue(self.win.log_instances.call_args.kwargs["hidden"])
 
     def test_review_exit_during_event_pump(self):
         self.gui.complete = True

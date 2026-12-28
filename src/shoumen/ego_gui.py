@@ -36,6 +36,61 @@ def _status(row):
                        dim=1).cpu().numpy()
 
 
+def _kit_colors(shirt, skin):
+    shorts, shoes = (.035, .052, .105), (.93, .93, .84)
+    return [skin, skin, shirt] + [shirt, skin, shorts, shorts, shoes] * 2
+
+
+class WalkerOverlay:
+    """Instance the same ellipsoids used by the ToF renderer on the visible pitch only."""
+
+    MESH = "/keeper/walker_unit_sphere"
+    BATCH = "/keeper/walkers"
+    COLORS = np.array([_kit_colors((.04, .34, .91), (.78, .44, .25)),
+                       _kit_colors((.95, .16, .055), (.50, .23, .14))], dtype=np.float32)
+
+    def __init__(self, layout, origins):
+        import torch
+
+        # The live scene re-samples individual lanes on reset. Keep this shot's
+        # layout and pitch translations independent of those mutable buffers.
+        values = np.array(layout, dtype=np.float32, copy=True)
+        if values.shape != (len(origins), 2, 6) or not np.isfinite(values).all():
+            raise ValueError("Expected finite walker layout [pitches,2,6]")
+        self.origins = np.array(origins, dtype=np.float32, copy=True)
+        self.layout = torch.from_numpy(values)
+        self.active = values[..., 0] > 0.
+        self.ready = False
+
+    def draw(self, win, wp, lane, frame):
+        from newton import Mesh
+        from shoumen.perception.walkers import parts
+
+        active = self.active[lane]
+        if not active.any():
+            # Out-of-model instances can persist when changing views.
+            if self.ready:
+                win.log_instances(self.BATCH, self.MESH, None, None, None, None, hidden=True)
+            return
+
+        def array(values, dtype):
+            return wp.array(np.ascontiguousarray(values), dtype=dtype, device=win.device)
+
+        if not self.ready:
+            sphere = Mesh.create_sphere(num_latitudes=18, num_longitudes=24,
+                                        compute_uvs=False, compute_inertia=False)
+            win.log_mesh(self.MESH, array(sphere.vertices, wp.vec3), array(sphere.indices, wp.int32),
+                         normals=array(sphere.normals, wp.vec3), hidden=True)
+            self.ready = True
+
+        # Seek, pause and replay use recorded simulation time, never wall time.
+        pose = parts(self.layout[lane:lane + 1], frame / CONTROL_HZ)[0].numpy()[active].reshape(-1, 10)
+        xyz = pose[:, :3] + self.origins[lane]
+        xforms = np.concatenate((xyz, pose[:, 6:]), axis=1)
+        win.log_instances(self.BATCH, self.MESH, array(xforms, wp.transform), array(pose[:, 3:6], wp.vec3),
+                          array(self.COLORS[active].reshape(-1, 3), wp.vec3), None)
+
+
 class KeeperWindow:
     """The viewer owns its state and playback clock. It never steps the solver or applies picks."""
 
@@ -57,6 +112,7 @@ class KeeperWindow:
         self.poses = []
         self.status = []
         self.last = np.full(len(origins), -1, dtype=int)
+        self.walkers = None
         self.display = model.state()
         try:
             # The display GPU may differ from the CUDA device running Isaac Lab.
@@ -84,6 +140,10 @@ class KeeperWindow:
     def close(self):
         self.window.close()
 
+    def set_walkers(self, layout):
+        self.walkers = WalkerOverlay(layout, self.origins)
+        self.reframe = True
+
     def record(self, state, row=None):
         # A_controls contains only the root, ball and feet. Snapshot all links
         # before Newton swaps/reuses the physics buffers, including at t = 0.
@@ -100,6 +160,8 @@ class KeeperWindow:
         ui.text(f"T1 Keeper   |   Pitch {self.lane:03d}   |   {self.frame / CONTROL_HZ:.2f} s")
         ui.text(f"{SKILLS[int(skill)].upper()}   |   {'Replay' if self.complete else 'Recording'}")
         ui.text(f"Front touch   L {'yes' if left else '-'}   R {'yes' if right else '-'}")
+        if self.walkers is not None:
+            ui.text(f"ToF walkers   {self.walkers.active[self.lane].sum()}   |   No collisions")
         if invalid or fell or goal or held:
             ui.text("Invalid frame" if invalid else "Fall" if fell else "Goal" if goal else "Held")
         if ui.button("Prev"):
@@ -131,6 +193,8 @@ class KeeperWindow:
         origin = self.wp.vec3(*self.origins[self.lane])
         eye, target = (((3.3, -4.6, 1.9), (1.75, 0.0, 0.52)) if self.wide
                        else ((2.45, -1.95, 1.1), (0.45, 0.0, 0.43)))
+        if self.wide and self.walkers is not None:
+            eye, target = (3.4, -7., 2.15), (2.35, 0., .7)
         self.window.set_camera(origin + self.wp.vec3(*eye))
         self.window.camera.look_at(origin + self.wp.vec3(*target))
         self.reframe = False
@@ -169,6 +233,8 @@ class KeeperWindow:
         self.wp.copy(self.display.body_q, self.poses[source])
         win.begin_frame(self.frame / CONTROL_HZ)
         win.log_state(self.display)
+        if self.walkers is not None:
+            self.walkers.draw(win, self.wp, self.lane, source)
         win.end_frame()  # also pumps input and close events while paused
         self.due = now + 1.0 / (CONTROL_HZ * self.speed if advance else CONTROL_HZ)
 

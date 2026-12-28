@@ -1,0 +1,93 @@
+<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>移动行人对球定位的影响 · T1</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0c141e;color:#eef4f8;font:15px/1.6 system-ui,"Noto Sans CJK SC",sans-serif}
+main{width:min(1350px,95%);margin:auto;padding:24px 0 50px}h1{font-size:clamp(23px,3vw,33px);font-weight:650;margin:4px 0}h2{font-size:17px;margin:0}
+header,.controls,.inline{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+p{margin:5px 0;color:#b4c5d4}small,.kicker{color:#a8c0d2}b{font-variant-numeric:tabular-nums}
+.kicker{letter-spacing:.12em;font-size:12px;color:#74e4cc}section{border-top:1px solid #293948;margin-top:22px;padding-top:19px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:13px;margin:14px 0}
+article{background:#142330;border-radius:10px;overflow:hidden;min-width:0}article div{padding:10px 14px}
+canvas{width:100%;height:auto;display:block}button,select{border:1px solid #435768;border-radius:6px;background:#182937;color:inherit;padding:7px 13px;font:inherit;cursor:pointer}
+button:hover{border-color:#62e0c6}button[aria-pressed=true],#play{color:#09212a;background:#74e4cc;border-color:transparent;font-weight:600}
+#seek{flex:1;min-width:90px;accent-color:#74e4cc}#time{font:16px ui-monospace,monospace;min-width:78px}
+.legend{display:flex;gap:18px;flex-wrap:wrap;color:#cbd6df}.good{color:#74e4cc}.bad{color:#ff9b73}.warn{color:#ffcf7a}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:15px;font-variant-numeric:tabular-nums}td,th{padding:10px 7px;border-bottom:1px solid #293948}th{color:#9fb5c5;font-weight:500}td:first-child,th:first-child{text-align:left}
+#tabs{display:flex;gap:6px;flex-wrap:wrap}code{font-size:13px;color:#c8d4da;overflow-wrap:anywhere}
+@media(max-width:760px){.grid{grid-template-columns:1fr}.grid article{max-width:580px}table{font-size:13px;white-space:nowrap}.table{overflow:auto}.controls{position:sticky;bottom:0;background:#0c141e;padding:8px 0}}
+</style></head><body>
+<main>
+<header><div><div class="kicker">T1　/　TOF　　感知对照</div><h1>行人走过时，模型还能找到球吗？</h1></div>
+<div id="meta"></div></header>
+<p>左图是原始深度帧，中、右图共用同一张加入行人的深度帧。选择案例可直接跳到两版检测器表现不同的时刻。</p>
+<section><div class="inline"><div id="tabs"></div><b id="lane"></b></div>
+<div class="grid">
+<article><div>空场 · 原检测器</div><canvas></canvas><div id="r0"></div></article>
+<article><div>行人走动 · 原检测器</div><canvas></canvas><div id="r1"></div></article>
+<article><div>行人走动 · 试训检测器</div><canvas></canvas><div id="r2"></div></article>
+</div>
+<div class="controls"><button id="play">播放</button><button id="prev" aria-label="上一帧">−1 帧</button><input id="seek" type="range" min="0" value="0" aria-label="曝光帧">
+<button id="next" aria-label="下一帧">+1 帧</button><b id="time"></b>
+<select id="rate" aria-label="播放速度"><option value="400">0.25×</option><option value="200">0.5×</option><option value="100">1×</option></select></div>
+<p class="legend"><span>○ 白圈为球心真值</span><span class="warn">◌ 虚线为人头</span><span class="good">＋ 定位在 5 cm 内</span><span class="bad">＋ 定位偏离</span><span>空格播放，方向键逐帧</span></p>
+</section>
+<section><h2>相同曝光帧的定位结果</h2><p id="context"></p>
+<div class="table"><table><thead><tr><th>检测器</th><th>空场定位率</th><th>行人场定位率</th><th>变化（百分点）</th><th>误选人头附近</th><th>漏检</th></tr></thead><tbody id="scores"></tbody></table></div>
+<p id="paired"></p></section>
+<section><h2>如何解读</h2>
+<p>这是检测器的离线试验。按标称站姿相机把随机行人叠加在已有噪声的深度存档上，逐像素保留较近的表面。此处未重新模拟相机噪声或闭环运动，不能推算出手率或扑救率。</p>
+<p>定位成功要求三维球心误差不超过 5 cm。失败且检测点距行人头部中心小于 15 cm 才计入“误选人头附近”。漏检指未输出有效点。人头、球心标记仅用于核对。上方案例按各类出现次数挑选，统计使用全部符合条件的帧。</p>
+<small id="sources"></small></section></main>
+<script>
+const {report:R,clips:C}=__DATA__;
+const $=id=>document.getElementById(id),fmt=n=>n.toLocaleString("zh-CN"),pct=x=>(100*x.localized5/x.frames).toFixed(1);
+$("meta").textContent=fmt(R.scenes)+" 条球路　·　288 × 190　·　"+R.hz+" Hz";
+$("context").textContent="共 "+fmt(R.clear[0].frames)+" 帧在两种场景中都收到且能看见球。加入行人后另有 "+R.blocked+" 帧因遮挡不再满足可见标准，单独保留。";
+$("paired").textContent="在有行人的相同帧里，试训版纠正了 "+R.gained+" 帧，同时使原本正确的 "+R.lost+" 帧定位失败。";
+$("sources").textContent="原始种子 "+R.seed+"　·　行人种子 "+R.walker_seed+"　·　检测器 SHA-256 前缀及阈值　"+R.sources.map(x=>x.sha256.slice(0,10)+" / "+x.threshold).join("　·　");
+R.walking.forEach((w,i)=>{
+ const c=R.clear[i],row=$("scores").insertRow(),pp=100*(w.localized5-c.localized5)/c.frames;
+ [i?"试训版":"原版",pct(c)+"%",pct(w)+"%  ("+w.localized5+"/"+w.frames+")",pp.toFixed(1),w.near_head,w.missed].forEach((v,k)=>{
+ const col=row.insertCell();col.textContent=v;if(k===2)col.className="good";});
+});
+let current=0,frame=0,timer;
+const view=[...document.querySelectorAll("canvas")];
+const pic=document.createElement("canvas");pic.width=288;pic.height=190;
+const cx=pic.getContext("2d"),buffer=cx.createImageData(288,190);
+const ramp=[[8,16,25],[221,253,200],[100,225,199],[44,160,186],[40,92,144],[40,57,99],[30,37,67]];
+function rgb(d){if(!d)return ramp[0];let a=1+4.99*d/255,k=Math.floor(a);return ramp[k].map((x,j)=>x+(a-k)*(ramp[k+1][j]-x))}
+const colors=Array.from({length:256},(_,d)=>rgb(d));
+function draw(canvas,raw,ball,heads,mark,live){
+ const z=atob(raw),p=buffer.data;
+ for(let i=0;i<z.length;i++){const c=colors[z.charCodeAt(i)];p[4*i]=c[0];p[4*i+1]=c[1];p[4*i+2]=c[2];p[4*i+3]=255}
+ cx.putImageData(buffer,0,0);
+ canvas.width=864;canvas.height=570;
+ const g=canvas.getContext("2d");g.scale(3,3);g.imageSmoothingEnabled=false;g.drawImage(pic,0,0);
+ function ring(q,r,color){if(!q)return;g.beginPath();g.arc(...q,r,0,Math.PI*2);g.strokeStyle="#092030";g.lineWidth=2.4;g.stroke();g.lineWidth=1.15;g.strokeStyle=color;g.stroke()}
+ g.setLineDash([2,2]);heads.forEach(h=>ring(h,10,"#ffcf7a"));g.setLineDash([]);ring(ball,8,"white");
+ if(!live||!mark.point)return;
+ const [x,y]=mark.point;g.beginPath();g.moveTo(x-5,y);g.lineTo(x+5,y);g.moveTo(x,y-5);g.lineTo(x,y+5);
+ g.lineWidth=3;g.strokeStyle="#0e1624";g.stroke();g.lineWidth=1.8;g.strokeStyle=mark.hit?"#74ffb3":"#ff8050";g.stroke();
+}
+function render(i){
+ const a=C[current];frame=(i+a.frames.length)%a.frames.length;
+ const v=a.frames[frame];$("seek").value=frame;$("time").textContent=(frame*1000/R.hz)+" ms";
+ $("lane").textContent="球路 "+a.lane+"　·　第 "+(frame+1)+" / "+a.frames.length+" 帧";
+ view.forEach((el,j)=>{
+  const m=v.markers[j],status=$("r"+j);
+  draw(el,j?v.mixed:v.clear,v.ball,j?v.heads:[],m,v.received);
+  const live=v.received&&v.visible[+!!j];
+  status.className=live?(m.hit?"good":"bad"):"warn";
+  status.textContent=!v.received?"该曝光丢帧":!live?(j&&v.visible[0]?"行人遮挡，单列":"球不可见，未计入"):(m.hit?"✓  球心误差 ≤ 5 cm":m.head?"误选人头附近":m.miss?"未检出球":"球心误差 > 5 cm");
+ });
+}
+function stop(){clearInterval(timer);timer=null;$("play").textContent="播放"}
+function play(){timer=setInterval(()=>render(frame+1),Number($("rate").value));$("play").textContent="暂停"}
+function select(i){stop();current=i;$("seek").max=C[i].frames.length-1;[...$("tabs").children].forEach((b,j)=>b.setAttribute("aria-pressed",i===j));render(C[i].start)}
+C.forEach((c,i)=>{let b=document.createElement("button");b.textContent=c.name;b.onclick=()=>select(i);$("tabs").append(b)});
+$("play").onclick=()=>timer?stop():play();$("prev").onclick=()=>{stop();render(frame-1)};$("next").onclick=()=>{stop();render(frame+1)};
+$("seek").oninput=e=>{stop();render(+e.target.value)};$("rate").onchange=()=>{if(timer){stop();play()}};
+document.onkeydown=e=>{if(e.target.matches("input,select,button"))return;if(e.key===" "){e.preventDefault();$("play").click()}if(e.key==="ArrowLeft")$("prev").click();if(e.key==="ArrowRight")$("next").click()};
+select(0);
+</script></body></html>

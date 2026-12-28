@@ -28,6 +28,9 @@ def _set_defaults(args):
             run = json.loads(record.read_text(encoding="utf-8"))
             launch = run["launches"][-1]
             defaults.update({k: run["training"][k] for k in ("seed", "num_envs", "rollout_steps", "tof_batch")})
+            if args.assets_from and run["training"].get("planner_hz", PLANNER_HZ) != PLANNER_HZ:
+                # Preserve elapsed rollout time when reusing e.g. fast10 sensors with reactive.
+                defaults["rollout_steps"] = round(defaults["rollout_steps"] * PLANNER_HZ / run["training"]["planner_hz"])
             defaults.update(low_level_dir=Path(launch["low_level_directory"]), predictor=root / "predictor.pt",
                             calibration=(root / launch["source_snapshot"]).with_name("calibration.json"))
     for key, value in defaults.items():
@@ -41,11 +44,14 @@ def parse_args(argv):
     train = modes.add_parser("train", help="Run the frozen sensor profile and high-level PPO")
     play = modes.add_parser("play", help="Record one paired evaluation arm")
     for mode in (train, play):
-        mode.add_argument("--people", action="store_true", help="Mix camera-only people into the ToF pitch")
+        mode.add_argument("--people", action=argparse.BooleanOptionalAction, default=None,
+                          help="Add visual distractors to the ToF pitch. --no-people selects a clear GUI replay.")
         mode.add_argument("--low-level-dir", type=Path)
         mode.add_argument("--predictor", type=Path)
         mode.add_argument("--calibration", type=Path)
         mode.add_argument("--smoke", action="store_true", help="CPU asset and network test, no Kit or output")
+    train.add_argument("--walking-people", action=argparse.BooleanOptionalAction, default=None,
+                       help="Mix 70%% walking pitches with 30%% clear pitches. Inherited on resume.")
     train.add_argument("--require-people-training", action="store_true",
                        help="Require both the detector and the predictor to have trained with people")
     train.add_argument("--prepare-if-missing", action="store_true",
@@ -63,26 +69,43 @@ def parse_args(argv):
                             "Use --selection-reward to opt in when resuming an older checkpoint.")
     train.add_argument("--interception-reward", action=argparse.BooleanOptionalAction, default=None,
                        help="Train timing, mirrored selection and bilateral capture. Inherited on resume.")
+    train.add_argument("--save-reward", choices=("timing", "clearance", "capture", "timing-clearance", "combined"),
+                       help="Add selected physical save objectives to catch_v2. Off for new runs, inherited on resume.")
     start = train.add_mutually_exclusive_group()
     start.add_argument("--assets-from", type=Path,
                        help="Reuse only the recorded frozen skills, sensors and sampling settings from a run directory")
     start.add_argument("--init-dot-actor", type=Path,
                        help="Initialize only the actor and action heads from a 30 Hz Dot V4 training checkpoint")
+    start.add_argument("--init-keeper-actor", type=Path,
+                       help="Transfer only actor and action heads across decision clocks with identical 50 Hz skills")
     start.add_argument("--warm-start", type=Path, help="Load local actor and critic only, reset Adam and counters")
     start.add_argument("--resume", type=Path, help="Restore PPO and use adjacent run.json defaults in a new directory")
+    play.add_argument("--walking-people", action=argparse.BooleanOptionalAction, default=None,
+                      help="One or two random walkers in both the viewer and ToF. Default for GUI playback.")
+    play.add_argument("--people-ab-arm", choices=("clear", "people"), help=argparse.SUPPRESS)
     play.add_argument("--out-dir", type=Path, required=True)
-    play.add_argument("--seed", type=int, required=True, choices=(202612220, 202612221))
+    play.add_argument("--seed", type=int, required=True, choices=range(202612220, 202612228))
     play.add_argument("--checkpoint", type=Path, required=True)
+    play.add_argument("--fixed-gap-m", type=float, help="Override the committed gap during evaluation only")
     play.add_argument("--reference", type=Path)
     play.add_argument("--gui", action=argparse.BooleanOptionalAction, default=False,
                       help="Show the 50 Hz first-shot replay in a Newton desktop window (Lab 3.1)")
     play.add_argument("--gui-env", type=int, default=0, help="Initial pitch in the GUI, 0 to 255")
     play.add_argument("--gui-speed", type=float, default=1.0, help="Initial playback rate, 0.1 to 1.0")
     play.add_argument("--tof-profile", choices=("light", "full"), default="light")
-    play.set_defaults(assets_from=None, init_dot_actor=None, num_envs=256, tof_batch=256,
+    play.set_defaults(assets_from=None, init_dot_actor=None, init_keeper_actor=None, num_envs=256, tof_batch=256,
                       steps=6 * PLANNER_HZ, warm_start=None, resume=None)
     args = parser.parse_args(argv)
     if args.mode == "play":
+        if args.walking_people is None:
+            args.walking_people = args.gui and args.people is not False
+        if args.walking_people and args.people is False:
+            parser.error("--walking-people cannot be used with --no-people")
+        args.people = bool(args.people or args.walking_people)
+        if args.people_ab_arm and not args.people:
+            parser.error("--people-ab-arm requires --people")
+        if args.fixed_gap_m is not None and not .20 <= args.fixed_gap_m <= .30:
+            parser.error("--fixed-gap-m must be in [0.20, 0.30]")
         if not 0 <= args.gui_env < args.num_envs:
             parser.error("--gui-env must be in 0..255")
         if not 0.1 <= args.gui_speed <= 1.0:
@@ -98,8 +121,13 @@ def parse_args(argv):
     if not 1 <= args.tof_batch <= args.num_envs or not 0 <= args.seed < 2**31:
         parser.error("Expected 1 <= tof-batch <= num-envs and 0 <= seed < 2^31")
     if args.mode == "train":
+        if args.walking_people and args.people is False:
+            parser.error("--walking-people cannot be used with --no-people")
+        args.people = bool(args.people or args.walking_people)
         if args.lab31_probe and (args.smoke or args.updates != 2):
             parser.error("--lab31-probe requires --updates 2 without --smoke")
+        if args.save_reward and args.interception_reward:
+            parser.error("Use only one of --save-reward and --interception-reward")
         if args.interception_reward and args.selection_reward is False:
             parser.error("--interception-reward requires the skill and direction reward")
         if min(args.rollout_steps, args.updates) < 1 or args.rollout_steps * args.num_envs < 4:
@@ -108,7 +136,7 @@ def parse_args(argv):
         if isinstance(path, Path):
             setattr(args, name, path.expanduser().resolve())
     args.source = args.warm_start or args.resume or getattr(args, "checkpoint", None)
-    if any(path and not path.is_file() for path in (args.source, args.init_dot_actor)):
+    if any(path and not path.is_file() for path in (args.source, args.init_dot_actor, args.init_keeper_actor)):
         parser.error("Expected an existing trusted local checkpoint file")
     args.skills, args.save_every, args.ego_profile = "all", 1, True
     return args
@@ -163,6 +191,8 @@ def main(argv=None):
                  "--output-dir", str(args.predictor.parent)]
         if args.people:
             build.append("--people")
+        if args.walking_people:
+            build.append("--walking-people")
         if args.calibration.is_file():
             build.extend(("--calibration", str(args.calibration)))
         elif args.calibration != DEFAULT_PREDICTOR.resolve().with_name("head_camera.json"):

@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from torch.nn.functional import one_hot
 
-from shoumen.ego_clock import EGO_TIMING
+from shoumen.ego_clock import CAMERA_HZ, PLANNER_HZ, PREDICTOR_TIMING
 from shoumen.perception.ego_depth import EGO
 from shoumen.learning.front_pair import append_gap_observation
 from shoumen.learning.observations import planner_observation
@@ -16,7 +16,9 @@ from shoumen.perception.depth_cnn import CHANNELS, CNN_PROTOCOL, POOL32_PROTOCOL
 from shoumen.perception.ego_fusion import (
     FORECAST_STEPS, FUSED_DIM, FUSED_PROTOCOL, RAW_DIM, ProprioGRU, fused_history, fusion_layout,
 )
-from shoumen.perception.relative_memory import RelativePredictor, front_toes, history, latest_pair
+from shoumen.perception.relative_memory import (
+    RelativePredictor, front_toes, history, latest_pair, physical_forecast,
+)
 
 
 PROTOCOL = "relative-grip-preview-v2"
@@ -37,9 +39,11 @@ class RelativeTrack:
             raise ValueError(f"Use a versioned relative GRU trained for {FORECAST_STEPS} controls at 50 Hz")
         detector = pt.get("detector") or {}
         self.people_trained = pt.get("people") is True and detector.get("people") is True
-        if (pt.get("ego_timing", "standard") != EGO_TIMING
-                or (self.cnn and detector.get("ego_timing", "standard") != EGO_TIMING)):
-            raise ValueError(f"Expected CNN and GRU trained with SHOUMEN_EGO_TIMING={EGO_TIMING}")
+        self.walking_people_trained = (self.people_trained and pt.get("walking_people") is True
+                                       and detector.get("walking_people") is True)
+        if (pt.get("ego_timing", "standard") != PREDICTOR_TIMING
+                or (self.cnn and detector.get("ego_timing", "standard") != PREDICTOR_TIMING)):
+            raise ValueError(f"Expected CNN and GRU trained with SHOUMEN_EGO_TIMING={PREDICTOR_TIMING}")
         self.pooled = self.cnn and (pt.get("detector") or {}).get("protocol") == POOL32_PROTOCOL
         if self.fused and pt.get("layout") != fusion_layout(cnn=self.cnn, pooled=self.pooled):
             raise ValueError("Unexpected synchronized GRU feature layout")
@@ -64,6 +68,11 @@ class RelativeTrack:
         self.stamp = torch.full((count, capacity), -torch.inf, dtype=torch.float64, device=device)
         self.ready = torch.full_like(self.stamp, torch.inf)
         self.last_read = self.stamp[:, 0].clone()
+        # Diagnostic read() calls must never consume a GRU update before the
+        # actor builds its observation. Keep the two timestamps independent.
+        if PLANNER_HZ > CAMERA_HZ:
+            self._encoded_stamp = self.last_read.clone()
+            self._residual = self.samples.new_zeros(count, len(FORECAST_STEPS), 3)
         self._slots = torch.arange(-3, 1, device=device)
         self._cache = None
 
@@ -73,6 +82,9 @@ class RelativeTrack:
         self.stamp[ids] = -torch.inf
         self.ready[ids] = torch.inf
         self.last_read[ids] = -torch.inf
+        if PLANNER_HZ > CAMERA_HZ:
+            self._encoded_stamp[ids] = -torch.inf
+            self._residual[ids] = 0.
         self._cache = None
 
     @torch.no_grad()
@@ -102,7 +114,10 @@ class RelativeTrack:
         return torch.where(fresh[:, None], point, 0.), fresh
 
     def slots(self, now):
-        _, index = self.stamp.masked_fill(self.ready > now + 1e-8, -torch.inf).max(1)
+        return self._window(now)[0]
+
+    def _window(self, now):
+        stamp, index = self.stamp.masked_fill(self.ready > now + 1e-8, -torch.inf).max(1)
         ids = (index[:, None] + self._slots).clamp_min(0)
         stamps = self.stamp.gather(1, ids)
         samples = self.samples.gather(1, ids[..., None].expand(-1, -1, self.samples.shape[-1]))
@@ -110,16 +125,31 @@ class RelativeTrack:
         valid = self.visible.gather(1, ids) & delivered
         ages = (now - stamps).float()
         if self.fused:
-            return fused_history(samples, ages.masked_fill(~delivered, -1.), valid)
-        return history(samples, ages, valid)
+            return fused_history(samples, ages.masked_fill(~delivered, -1.), valid), stamp
+        return history(samples, ages, valid), stamp
+
+    def _forecast(self, x, stamp):
+        if PLANNER_HZ == CAMERA_HZ:
+            return self.predictor(x)
+
+        # Recompute drag / gravity at the current decision time from the real
+        # exposure ages. Only the learned correction is constant between frames.
+        # The physical gate rechecks both hits and expiry even with no arrivals.
+        prior, valid = physical_forecast(x[..., :8], FORECAST_STEPS)
+        ids = ((stamp > self._encoded_stamp) & valid).nonzero(as_tuple=True)[0]
+        if ids.numel():
+            self._residual[ids] = self.predictor.residual(x[ids])
+            self._encoded_stamp[ids] = stamp[ids]
+        # A diagnostic query about an older frame must not see newer corrections.
+        return prior + self._residual, valid & (stamp == self._encoded_stamp)
 
     @torch.no_grad()
     def features(self, now):
         if self._cache is not None and self._cache[0] == now:
             return self._cache[1:]
-        x = self.slots(now)
+        x, stamp = self._window(now)
         prior, last = latest_pair(x[..., :8]).unbind(1)
-        forecast, ok = self.predictor(x)
+        forecast, ok = self._forecast(x, stamp)
         timing = torch.stack((prior[:, 6], last[:, 6], last[:, 5]), -1)
         observed = torch.stack((prior[:, :3], last[:, :3], timing), 1)
         seen = (last[:, 7] > 0) & (last[:, 6] <= EGO.max_age_s + 1e-6)

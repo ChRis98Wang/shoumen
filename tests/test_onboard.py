@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from shoumen.assets.t1_joints import STANDING
-from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.ego_clock import PREDICTOR_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
 from shoumen.learning.front_pair import GAP_DEFAULT_M, append_gap_observation, decode_gap
 from shoumen.learning.observations import planner_observation
 from shoumen.learning.planner import INTERCEPT_VALID, LAST_SKILL, make_policy
@@ -35,9 +35,9 @@ def make_bundle(tmp_path, *, calibration_sha256="c"*64):
         layout = fusion_layout(cnn=True, pooled=True)
         predictor = dict(model=ProprioGRU(cnn=True).state_dict(), detector=detector, variant="gru",
                          layout=layout, protocol=CNN_PROTOCOL, forecast_steps=FORECAST_STEPS, calibration_sha256=calibration_sha256)
-        if EGO_TIMING != "standard":
+        if PREDICTOR_TIMING != "standard":
             for stage in (predictor, detector):
-                stage.update(ego_timing=EGO_TIMING, people=True)
+                stage.update(ego_timing=PREDICTOR_TIMING, people=True)
         path = tmp_path / "predictor.pt"
         torch.save(predictor, path)
         policy = make_policy((0, 1, 3), ego_depth=True)

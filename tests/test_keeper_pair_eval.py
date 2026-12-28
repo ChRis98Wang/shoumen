@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from scripts import eval_ego_pair
-from shoumen.ego_paired import _reset_camera_profile
+from shoumen.ego_paired import _PairedExposures, _play_action, _reset_camera_profile
 from shoumen.ego_score import bilateral_evidence, counts, pair_shots
 from shoumen.perception.ego_tof import RAMP_CONTROLS
 
@@ -56,9 +56,72 @@ def test_direction_and_timing_use_unblocked_ball_at_commit_plane():
     assert summary["timing"]["key_minus_empty_ms"]["median"] == 2
     assert summary["timing"]["arrival_minus_empty_ms"]["median"] == -1
     assert summary["timing"]["estimate_minus_empty_ms"]["n"] == 3
+    assert summary["timing"]["abs_estimate_minus_empty_ms"]["p90"] == 1
+    assert rows[0]["target_minus_empty_yz_m"].tolist() == [-.3, 0.]
 
 
-@pytest.mark.parametrize("extra,expected", [([], "light"), (["--tof-profile", "full"], "full")])
+def test_unresolved_diagnostics_preserve_outcomes_and_censor_early_resets():
+    row = dict(target_m=[.5, 0., 0.], submit_ms=0, submission_estimate_ms=2., key_ms=4.,
+               first_within_10cm_ms=1, commit_mid_m=[0., 0., 0.], commit_yaw_rad=0.,
+               command_direction="left", touch_before_goal=True, non_goal_evidence=None,
+               goal=False, fall=False, invalid=False)
+    rows = [dict(row, observation_stop_ms=stop, tail_min_x_m=x) for stop, x in [(2, .05), (4, .3), (4, 2.)]]
+    empty = [dict(observation_stop_ms=4, goal=True, goal_ms=4, goal_line_cross_xyz_m=None) for _ in rows]
+    pos = np.array([[2., 0., 0.]] * 3)
+    ball = np.stack((pos - [1, 0, 0], pos - [2, 0, 0]))
+    toes = np.zeros((2, 3, 2, 7))
+    toes[0, :, 0, 1], toes[1, :, 0, 1] = .2, .3
+    toes[..., 6] = 1.
+    pair_shots(rows, empty, dict(pos=pos, world_origin=pos*0, toe_offsets=np.zeros((2, 3))),
+               dict(ball=ball), dict(toes=toes))
+    assert rows[0]["actual_gap_at_empty_m"] is None and rows[1]["actual_gap_at_empty_m"] == pytest.approx(.25)
+    assert counts(rows)["conservative_save"] == 0 and counts(rows)["unresolved"] == 3
+    assert counts(rows)["unresolved_reasons"] == dict(near_or_behind_goal_line=1, inside_one_metre=1,
+                                                       not_continuously_outbound=1)
+
+
+def test_fixed_gap_only_changes_the_executed_command():
+    proposed = torch.full((4, 14), .8)
+    proposed[:, 0] = torch.tensor([1., 2., 0., 3.])
+    original = proposed.clone()
+    live = torch.tensor([True, True, True, False])
+    eligible = torch.tensor([True, False, True, True])
+    actual = _play_action(proposed, live, eligible, .22)
+    assert torch.equal(original, proposed)
+    assert actual[0, 13].item() == pytest.approx(-.6)
+    assert torch.equal(actual[1:3], proposed[1:3]) and not actual[3].any()
+
+
+def test_people_recorder_preserves_draws_and_counts_only_surviving_pixels():
+    def run(arm):
+        people = SimpleNamespace(render=lambda x: x.fill_(True), record_occlusion=False)
+        cam = SimpleNamespace(profile_rng=torch.Generator(), record_depth=None, training_chunk=2, people=people)
+
+        def capture(ids):
+            people.occluded = torch.zeros(2, 2, 2, dtype=torch.bool)
+            people.render(people.occluded)
+            if cam.record_depth is not None:
+                cam.record_depth(torch.eye(2).repeat(2, 1, 1), torch.tensor([True, False]))
+
+        env = SimpleNamespace(_capture=capture, _camera=cam, _ticks=0, num_envs=2, device="cpu",
+                              _vision_rng=torch.Generator(), _rates_rng=torch.Generator())
+        log = _PairedExposures(env, arm)
+        env._capture(torch.arange(2))
+        env._ticks = 50
+        env._capture(None)
+        env._capture(torch.tensor([1]))
+        log.close()
+        assert env._capture is capture and cam.record_depth is None
+        assert [f["ms"] for f in log.frames] == [0, 100]
+        return log.frames[0]
+
+    clear, people = run("clear"), run("people")
+    assert torch.equal(clear["sensor_rng"], people["sensor_rng"])
+    assert not clear["pixels"].any() and people["pixels"].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("extra,expected", [([], "light"), (["--tof-profile", "full"], "full"),
+                                            (["--candidate-gap-m", ".22", "--all-seeds"], "light")])
 def test_pair_cli_forwards_camera_profile_to_each_arm(tmp_path, monkeypatch, extra, expected):
     asset = tmp_path / "asset"
     asset.touch()
@@ -69,6 +132,7 @@ def test_pair_cli_forwards_camera_profile_to_each_arm(tmp_path, monkeypatch, ext
     captures = []
 
     def capture(seed_dir, seed, arm, checkpoint, assets, reference=None):
+        assert ("--fixed-gap-m" in assets) == (arm == "candidate" and "--candidate-gap-m" in extra)
         captures.append((seed, arm, assets[assets.index("--tof-profile") + 1]))
         row = dict.fromkeys(eval_ego_pair.SCORE_FIELDS, False)
         row.update(empty_on_target=True, empty_goal_ms=900, target_yz_m=[.2, .3], shot_side="left",
@@ -79,9 +143,47 @@ def test_pair_cli_forwards_camera_profile_to_each_arm(tmp_path, monkeypatch, ext
 
     monkeypatch.setattr(eval_ego_pair, "_capture", capture)
     eval_ego_pair.main()
-    assert captures == [(s, a, expected) for s in eval_ego_pair.SEEDS for a in ("baseline", "candidate")]
+    seeds = eval_ego_pair.ALL_SEEDS if "--all-seeds" in extra else eval_ego_pair.SEEDS
+    assert captures == [(s, a, expected) for s in seeds for a in ("baseline", "candidate")]
     result = json.loads((out / "comparison.json").read_text())
     assert result["tof_profile"] == expected
-    assert result["empty_on_target"]["on_target_delta"]["bilateral_100ms"]["delta"] == 512
+    assert result["empty_on_target"]["on_target_delta"]["bilateral_100ms"]["delta"] == 256 * len(seeds)
     assert result["empty_on_target"]["candidate"]["longest_bilateral_ms_when_present"]["median"] == 104
     assert result["empty_on_target"]["baseline"]["longest_bilateral_ms_when_present"]["n"] == 0
+
+
+def test_people_ab_cli_replays_one_model_and_counts_paired_regressions(tmp_path, monkeypatch):
+    asset = tmp_path / "asset"
+    asset.touch()
+    out = tmp_path / "eval"
+    monkeypatch.setattr(sys, "argv", ["eval_ego_pair.py", "--baseline", str(asset), "--people-ab",
+                                     "--seeds", "202612227", "--predictor", str(asset), "--calibration", str(asset),
+                                     "--low-level-dir", str(tmp_path), "--out-dir", str(out), "--tof-profile", "full"])
+
+    def capture(seed_dir, seed, arm, checkpoint, assets, reference=None):
+        assert seed == 202612227 and checkpoint == asset
+        assert "--people" in assets and "--walking-people" in assets
+        baseline = arm == "baseline"
+        assert assets[-2:] == ["--people-ab-arm", "clear" if baseline else "people"]
+        row = dict.fromkeys(eval_ego_pair.SCORE_FIELDS, False)
+        row.update(empty_on_target=True, empty_goal_ms=900, target_yz_m=[.2, .3], shot_side="left",
+                   high=False, outcome="save", conservative_save=True, then_goal=False, gate="accepted",
+                   submit_ms=200, command_direction="left", skill_name="dive", first_ready_ms=180, end_decision_ms=900,
+                   key_minus_empty_ms=5., direction_correct=True, target_to_empty_yz_m=.03,
+                   people_count=0 if baseline else 1, people_frames=[])
+        rows = [dict(row, lane=i + 1) for i in range(256)]
+        if not baseline:
+            rows[0].update(outcome="goal", conservative_save=False, goal=True, command_direction="right",
+                           direction_correct=False, submit_ms=300, people_frames=[dict(available_ms=200)])
+            rows[1].update(submit_ms=None, command_direction=None, people_frames=[dict(available_ms=300)])
+        return rows
+
+    monkeypatch.setattr(eval_ego_pair, "_capture", capture)
+    eval_ego_pair.main()
+    result = json.loads((out / "comparison.json").read_text())["people_ab"]
+    exposed = result["exposed"]
+    assert exposed["n"] == exposed["goal_added"] == exposed["save_lost"] == exposed["direction_changed"] == 1
+    assert exposed["submit_delta_ms"]["median"] == 100
+    assert result["unexposed"]["n"] == 255 and result["unexposed"]["commit_lost"] == 1
+    pairs = json.loads((out / "people_pairs.json").read_text())
+    assert pairs[0]["exposed"] and not pairs[1]["exposed"] and pairs[1]["direction_changed"] is None

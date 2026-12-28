@@ -361,8 +361,9 @@ def _train(env, app, args, command):
         if checkpoint["identity"].get("ego_profile") != expected.get("ego_profile"):
             raise ValueError("Resume with the same Planner training entry and ToF profile")
         _verify_identity(checkpoint["identity"], expected)
-    selection = None
+    selection = save_profile = save_timing = None
     if ego:
+        from shoumen.learning.save_objective import SaveTiming, objective_identity
         from shoumen.learning.keeper_interception import InterceptionObjective, interception_identity
         from shoumen.learning.selection import SelectionObjective, selection_identity
 
@@ -370,10 +371,18 @@ def _train(env, app, args, command):
         # with and without people for the same frozen checkpoint.
         if getattr(args, "people", False):
             identity["people"] = True
+            if getattr(args, "walking_people", False):
+                identity["walking_people"] = True
         # Check the execution interface and frozen assets above independently
         # of this training-only objective. An older run may opt in once.
         profile = selection_identity(args.selection_reward, checkpoint)
         interception = interception_identity(args.interception_reward, profile, checkpoint)
+        save_profile = objective_identity(getattr(args, "save_reward", None), interception, checkpoint)
+        if save_profile is not None:
+            identity["save_reward"] = save_profile
+            env.enable_save_reward(save_profile["mode"])
+            if "aim" in save_profile:
+                save_timing = SaveTiming(env.device)
         if profile is not None:
             identity["selection_reward"] = profile
             if interception is not None:
@@ -403,6 +412,11 @@ def _train(env, app, args, command):
     optimizer = torch.optim.Adam(policy.parameters(), lr=config.lr)
     if ego and args.init_dot_actor:
         init_dot_actor(policy, args.init_dot_actor, expected_sha=args.dot_actor_sha)
+    if ego and getattr(args, "init_keeper_actor", None):
+        from shoumen.ego_training import init_keeper_actor
+
+        init_keeper_actor(policy, args.init_keeper_actor, identity["low_level_sha256"],
+                          identity["calibration_sha256"], expected_sha=args.keeper_actor_sha)
     if getattr(args, "warm_start", None) is not None:
         warm = _load_checkpoint(args.warm_start)
         _verify_identity(warm["identity"], _environment_identity(env) | {"skills": list(allowed_skills)})
@@ -463,6 +477,9 @@ def _train(env, app, args, command):
                 steps = min(steps, (remaining + env.num_envs - 1) // env.num_envs)
             elif updates >= target_updates:
                 break
+            if save_profile is not None:
+                # Match the DR clock per lane, even after a change in batch size.
+                env.set_save_progress(updates * args.rollout_steps * CONTROLS_PER_STEP)
             if lab31:
                 physics_before = env.sim.get_physics_step_count()
                 started = perf_counter()
@@ -481,6 +498,8 @@ def _train(env, app, args, command):
                     verify_replay(policy, rollout[0], rollout[-1], diagnostics)
             if selection is not None:
                 selection.shape_rollout(rollout, diagnostics)
+            if save_timing is not None:
+                save_timing.shape_rollout(rollout, diagnostics)
             stats = update_policy(policy, optimizer, rollout, config, generator)
             if lab31:
                 diagnostics["lab31"]["ppo_ms"] = round((perf_counter() - update_start) * 1000, 2)

@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from shoumen.ego_clock import EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS
+from shoumen.ego_clock import CAMERA_HZ, PLANNER_PREPARATION_STEPS, PREDICTOR_TIMING
 from shoumen.timing import CONTROL_HZ, KEY_STEPS, PHYSICS_HZ
 
 # Approximate mount published in experiment/ego-planner/docs/EGO_ASSETS.md.
@@ -21,8 +21,9 @@ SIM_MOUNT = dict(translation_m=[0.230649, 0.000900, 0.083382], rotation_xyz_deg=
 SPLITS = ((1811, 1024), (1812, 384), (9311, 512), (9312, 512))
 
 
-def stages(work, mount, *, people=False):
-    flags = ["--people"] if people else []
+def stages(work, mount, *, people=False, walking_people=False):
+    walk = ["--walking-people"] if walking_people else []
+    flags = ["--people", *walk] if people or walking_people else []
     images = [work / f"depth_{seed}.pt" for seed, _ in SPLITS]
     for (seed, count), image in zip(SPLITS, images, strict=True):
         yield ["collect_ego_fusion.py", "--images", "--seed", seed, "--num-envs", count,
@@ -33,18 +34,19 @@ def stages(work, mount, *, people=False):
     # The validation seed selects the CNN threshold only. It never trains the GRU.
     inputs = [images[0], *images[2:]]
     yield ["encode_depth_cnn.py", "--detector", network / "detector.pt", "--calibration", mount,
-           "--sources", *inputs, "--out", encoded]
+           "--sources", *inputs, "--out", encoded, *walk]
     yield ["fit_ego_fusion.py", "--train", encoded / images[0].name, "--test",
            *(encoded / p.name for p in images[2:]), "--seed", 41, "--batch", 256, "--steps", 300,
-           "--out", work / "fit"]
+           "--out", work / "fit", *walk]
 
 
-def publish(work, destination, *, people=False):
+def publish(work, destination, *, people=False, walking_people=False):
     """Verify the actual saved bundle against the rollout loader before exposing it."""
     import torch
 
     from shoumen.perception.relative_track import RelativeTrack
 
+    people = people or walking_people
     mount = work / "head_camera.json"
     model = work / "fit/fused.pt"
     report = json.loads((work / "fit/result.json").read_text())
@@ -54,11 +56,13 @@ def publish(work, destination, *, people=False):
         raise ValueError("Expected a matched pool32 CNN and 4x52 GRU")
     bundle = torch.load(model, map_location="cpu", weights_only=True)
     for stage in (bundle, bundle["detector"], report):
-        if stage.get("ego_timing", "standard") != EGO_TIMING or stage.get("people", False) != people:
+        if (stage.get("ego_timing", "standard") != PREDICTOR_TIMING or stage.get("people", False) != people
+                or stage.get("walking_people", False) != walking_people):
             raise ValueError("Wrong timing or people augmentation in predictor, detector or GRU report")
     if people:
         detector = json.loads((work / "network/report.json").read_text())
-        if (not detector.get("people") or detector.get("ego_timing") != EGO_TIMING
+        if (not detector.get("people") or detector.get("ego_timing") != PREDICTOR_TIMING
+                or detector.get("walking_people", False) != walking_people
                 or detector["detector_sha256"] != report["detector_sha256"]
                 or detector["threshold"] != bundle["detector"]["threshold"]):
             raise ValueError("Mismatched people detector and GRU reports")
@@ -96,7 +100,9 @@ def main(argv=None):
                    help="New directory for datasets and reports. Allow 5 GiB at 10 Hz, 10 GiB at 25 Hz.")
     p.add_argument("--dry-run", action="store_true", help="Print all commands without writing or using a GPU")
     p.add_argument("--people", action="store_true", help="Collect people and no-ball scenes for the depth detector")
+    p.add_argument("--walking-people", action="store_true", help="Train with walking people, no-ball and clear scenes")
     args = p.parse_args(argv)
+    args.people |= args.walking_people
     work, output = args.work_dir, args.output_dir
     existing = output / "head_camera.json"
     source = args.calibration or next((f for f in (existing, Path("runs/calibration/head_camera.json"))
@@ -121,15 +127,16 @@ def main(argv=None):
     # A command preview must also work with a bare Python installation.
     expected = tuple(PLANNER_PREPARATION_STEPS + KEY_STEPS[i] for i in (3, 1, 2))
     offsets = "/".join(map(str, expected))
-    print(f"Building pool32, 4x52 GRU, control steps {offsets}, timing {EGO_TIMING} "
-          f"({PLANNER_HZ}/{CONTROL_HZ}/{PHYSICS_HZ} Hz), people={args.people}. Reports and raw data in {work}")
+    print(f"Building pool32, 4x52 GRU, control steps {offsets}, timing {PREDICTOR_TIMING} "
+          f"({CAMERA_HZ}/{CONTROL_HZ}/{PHYSICS_HZ} Hz), people={args.people}, "
+          f"walking_people={args.walking_people}. Reports and raw data in {work}")
     mount = work / "head_camera.json"
     if not args.dry_run:
         from shoumen.ego_assets import check_robot
         from shoumen.perception.ego_depth import EGO
         from shoumen.perception.ego_fusion import FORECAST_STEPS
 
-        if (CONTROL_HZ, PHYSICS_HZ) != (50, 500) or EGO.hz != PLANNER_HZ or FORECAST_STEPS != expected:
+        if (CONTROL_HZ, PHYSICS_HZ) != (50, 500) or EGO.hz != CAMERA_HZ or FORECAST_STEPS != expected:
             p.error("Requires synchronized camera/Planner and prepared Keeper offsets at 50/500 Hz")
         from shoumen.lab_runtime import runtime_info
 
@@ -137,14 +144,14 @@ def main(argv=None):
         check_robot()
         work.mkdir(parents=True, exist_ok=False)
         mount.write_bytes(data)
-    for script, *options in stages(work, mount, people=args.people):
+    for script, *options in stages(work, mount, people=args.people, walking_people=args.walking_people):
         command = [sys.executable, "-B", "-u", f"scripts/{script}", *map(str, options)]
-        prefix = f"SHOUMEN_EGO_TIMING={EGO_TIMING} " if EGO_TIMING != "standard" else ""
+        prefix = f"SHOUMEN_EGO_TIMING={PREDICTOR_TIMING} " if PREDICTOR_TIMING != "standard" else ""
         print(prefix + shlex.join(command), flush=True)
         if not args.dry_run:
             subprocess.run(command, check=True)
     if not args.dry_run:
-        publish(work, output, people=args.people)
+        publish(work, output, people=args.people, walking_people=args.walking_people)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,58 @@
 
 使用 `50-recovery` 的三技能和 `catch_v2`，移植自 `experiment/ego-planner` 的 ToF 随机化、分批检测、PPO 检查和配对评估。默认从零初始化高层。底层权重、相机标定、预测器和训练记录均留在运行机器上。
 
+## 看行人走动与抗干扰
+
+桌面入口 `bash scripts/ego_lab31.sh play` 默认让每个场地出现一到两位行人。原来的命令和权重仍可用。加 `--no-people` 看空场。直接运行无界面的 `scripts/ego_planner.py play` 要显式加 `--walking-people`。原来的 `--people --no-walking-people` 仅合成静止或横移的 ToF 人形。
+
+行人按独立随机种子沿有界曲线转向、迈步和摆臂。种子相同则运动可复现。GUI 与相机读取相同的 13 个椭球，曝光前按最近深度合成，随后加 ToF 噪声。行人能遮住球，不能碰球或碰机器人。人头标注只用于离线诊断。若识别变化让机器人改了动作，触球后的球路仍可能不同。
+
+在仓库根目录设置 `RUN` 指向冻结的 Planner 目录，`LOW` 指向实际配套的三技能目录，`CAL` 指向配套标定。复核用户报告的组合时使用 20,000 轮高层、35,000 轮底层，并确认 `SHOUMEN_EGO_TIMING` 与原训练一致。默认底层目录名称中的 30,000 不代表该组合。
+
+```bash
+: "${RUN:?请设置已冻结的 Planner 目录}" "${LOW:?请设置配套的底层目录}" "${CAL:?请设置相机标定}"
+inputs=(--predictor "$RUN/predictor.pt" --calibration "$CAL" --low-level-dir "$LOW")
+tag=$(date +%Y%m%d-%H%M%S)
+bash scripts/ego_lab31.sh play "${inputs[@]}" --checkpoint "$RUN/latest.pt" \
+  --seed 202612220 --tof-profile full --gui-speed 0.5 --out-dir "runs/play-$tag"
+bash scripts/ego_lab31.sh eval "${inputs[@]}" --baseline "$RUN/latest.pt" --people-ab \
+  --seeds 202612220 --tof-profile full --out-dir "runs/people-ab-$tag"
+"$SHOUMEN_LAB31_PYTHON" -B scripts/probe_people.py --weights "$RUN/predictor.pt" \
+  --calibration "$CAL" --checkpoint "$RUN/latest.pt" --walking-people --paired \
+  --seed 8402 --scenes 256 --output "runs/no-ball-$tag.json"
+```
+
+- `--people-ab` 在同一份模型上配对清场和随机行人，默认完整 ToF。报告 `comparison.json` 的 `people_ab.all_on_target` 为全体射正，`people_ab.exposed` 只统计出手前实际收到行人像素的球。查看 `people_pairs.json` 中的曝光时间、方向变化、出手时差、新丢球及新增扑救。无球探针中 `paired.false_forecast_scenes` 与 `paired.false_commit_scenes` 分别统计错误预测和实际误出手。未加载 Planner 时只报告前者。
+- 原配对评估默认两个种子，`--all-seeds` 覆盖 202612220 至 202612227，每个 256 球。用 `--candidate "$RUN/latest.pt" --candidate-gap-m 0.22` 代替 `--people-ab`，在同一策略上单独检查强制 22 cm 指令。它只改回放出手时的足距，不保证实测足距恰为 22 cm。
+- 逐球查看 `submit_wait_ms`、`eligible_wait_ms`、`earliest_key_minus_empty_ms`、`abs_estimate_minus_empty_ms` 及 `unresolved_reason`。最早关键时刻是假设技能与目标不变，扣除首次可提交到实际出手之间的等待时间。真实收益仍要闭环评估。
+- 只有干净的 10 Hz 深度存档和两份同标定 CNN 时，可用 `python scripts/inspect_walkers.py --frames depth_9311.pt --baseline old.pt --candidate new.pt --calibration "$CAL" --out-dir "runs/inspect-$tag"`。打开生成的 `Walkers.html` 对照目标与误检。行人叠加在旧深度帧上，此项只测检测器。
+
+## 可选的 50 Hz 出手与训练奖励
+
+`reactive` 在 10 Hz 相机曝光之间根据当前帧龄推进预测，50 Hz 检查是否该出手。仍需两帧独立有效观测。与 `fast10` 共用预测器，使用 100 ms 准备时间。每轮默认 80 次决策，保持 1.6 秒仿真时间，折扣和 GAE 按秒换算。标称相机延迟 105 ms、发球点距门线 4 m 时，侧移、侧扑、跳跃的轴向匀速预算约为 6.19、5.72、6.13 m/s。这是最早可出手的时序估算。
+
+`--walking-people` 可用于采集和训练，约 70% 场地有行人，其余留空。已有 `fast10` 人形预测器可用于决策频率对照。若要新训行人版感知，放入独立目录，使用相同标定。下例先检查命令，正式采集时移除 `--dry-run`。更换感知模型后要重新验证同一底层下的高层策略。
+
+```bash
+P=private/keeper-walk-fast10
+bash scripts/ego_fast.sh reactive prepare --walking-people --output-dir "$P" --calibration "$CAL" --dry-run
+trial=(--low-level-dir "$LOW" --predictor "$P/predictor.pt" --calibration "$P/head_camera.json"
+       --walking-people --init-keeper-actor "$RUN/latest.pt" --save-reward combined)
+bash scripts/ego_fast.sh reactive smoke "${trial[@]}"
+bash scripts/ego_fast.sh reactive probe "${trial[@]}"
+```
+
+`--init-keeper-actor` 要求匹配标定、三份低层哈希和 V4 输入输出。只复制策略均值网络与技能头。需从零训练时省略它。同一时钟和资产下更换奖励可用 `--warm-start`。严格续训使用 `--resume`，继承原奖励和行人配置。检查两轮 GPU 探测训练后再决定正式预算。
+
+| `--save-reward` | 增量训练信号 |
+| --- | --- |
+| `timing` | 计划关键帧以提前 20 ms 为中心，σ 40 ms，峰值 0.50。提前和可避免的延迟成本上限为 0.12、0.40。实际前足中点另按 500 Hz 过面或首次触球的时间与空间误差评分，空间尺度 6 cm。 |
+| `clearance` | 首次前足触球从 0.55 调至 0.30。首次触球 150 ms 后，减速最多 0.5，向前反弹 1，脱离门前危险区 1.5。后续失球或摔倒回扣。进球成本 4，摔倒成本 3.5。 |
+| `capture` | 同一物理步检查双足几何、接触与相对速度。每环境每 30,000 控制步将持续时间目标从 4 ms 提高到 10、20、50、100 ms。 |
+| `timing-clearance`、`combined` | 前两项组合，或三项全启用。 |
+
+省略该参数保留原训练目标。旧 `--interception-reward` 单独使用。所有新奖励均在网络外计算。终场抱稳、100 ms 连续双足接触和确认扑救沿用原评分条件。设计理由见 [决策记录](adr/ego-reactive.md)。
+
 ## 人形干扰与快球训练入口
 
 原入口保留旧配置。新入口 `scripts/ego_fast.sh` 默认启用人形干扰，按配置分开保存感知权重和 PPO 记录，拒绝在训练时误用未经人形训练的 CNN 或 GRU。低层仍是冻结的三技能，控制 50 Hz，物理 500 Hz。按相机实际能给出的**独立曝光**选择配置。
@@ -10,6 +62,7 @@
 | --- | --- | --- | --- | --- |
 | `standard` | 10 Hz | 200 ms | 440、460、500 ms | 200 或 300 ms |
 | `fast10` | 10 Hz | 100 ms | 340、360、400 ms | 200 或 300 ms |
+| `reactive` | 10 Hz / 50 Hz | 100 ms | 340、360、400 ms | 180、200 或 220 ms |
 | `fast` | 25 Hz | 100 ms | 340、360、400 ms | 120 或 160 ms |
 
 假定发球与第一帧同时，前两帧有效。相机延迟仍为 80–105 ms。25 Hz 下只有延迟恰好 80 ms 才能赶上 120 ms 的决策点，其余通常为 160 ms。四槽 GRU 只读取已交付帧，队列另外容纳 2 或 3 张在途图像。25 Hz 默认每轮采样 40 次决策，保持 1.6 秒，并按时间等效换算 PPO 折扣和 GAE 衰减。训练后仍要验证缩短准备期对低层跟踪和落地的影响。
@@ -36,7 +89,7 @@ bash scripts/ego_fast.sh "$mode" no-ball --seed 91467 --scenes 256 \
   --checkpoint "runs/planner/ego-50hz-people-$mode/latest.pt"
 ```
 
-采集、训练和评估的 Python 入口也可在启动前设置 `SHOUMEN_EGO_TIMING`。未设置时使用 `standard`。新入口的配套模型目录为 `private/ego-50hz-people-$mode`，不会自动覆盖旧模型。配对评估仅比较同配置和同预测器的两份策略，跨配置试验按相同留出种子分别评估。人形比例、无球负样本和留出指标见本文末尾。
+采集、训练和评估的 Python 入口也可在启动前设置 `SHOUMEN_EGO_TIMING`。未设置时使用 `standard`。新入口的配套模型目录为 `private/ego-50hz-people-$mode`（`reactive` 使用 `fast10` 目录），不会自动覆盖旧模型。配对评估仅比较同配置和同预测器的两份策略，跨配置试验按相同留出种子分别评估。人形比例、无球负样本和留出指标见本文末尾。
 
 ## Isaac Lab 3.1 服务器启动
 
@@ -246,7 +299,7 @@ python scripts/eval_ego_pair.py --baseline "$OLD/latest.pt" --candidate "$NEW/la
 
 ## 人形干扰与无球误报
 
-在 `50-recovery` 可用 `--people` 开启。默认关闭。按回合抽取空场 30%、单人 45%、双人 25%。人形由头、颈、躯干和四肢的椭球组成，头宽 16–22 cm，高位或低位，半数静止，半数横移。在场地坐标中采样，随实际相机外参、机器人位姿重投影。合成时逐像素取最近轴向 Z，然后加传感器噪声、空洞和丢帧，最后做 32×32 池化。人形只出现在 ToF 内，不参与球路、碰撞和计分，外部第三人称画面不会显示它们。人形位置和遮挡标签不进 Actor、Critic 或预测器。
+以下为旧版 `--people` 模式。桌面回放需加 `--no-walking-people` 选择旧版。按回合抽取空场 30%、单人 45%、双人 25%。人形由头、颈、躯干和四肢的椭球组成，头宽 16–22 cm，高位或低位，半数静止，半数横移。在场地坐标中采样，随实际相机外参、机器人位姿重投影。合成时逐像素取最近轴向 Z，然后加传感器噪声、空洞和丢帧，最后做 32×32 池化。人形只出现在 ToF 内，不参与球路、碰撞和计分，外部第三人称画面不会显示它们。人形位置和遮挡标签不进 Actor、Critic 或预测器。
 
 感知采集时额外将约四分之一的有人场景设为无球，真球静置在镜头后方。无球帧使用全零热图，并屏蔽 GRU 回归。有人遮住球时，只统计未被占据且与球面深度相符的中心采样点。不足 4/9 个支持点的模糊遮挡帧不作正例。正常 PPO 和配对评估保留原发球分布。
 
