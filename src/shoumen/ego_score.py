@@ -12,6 +12,7 @@ import numpy as np
 from shoumen.ego_clock import (
     CAMERA_HZ, CONTROLS_PER_CAPTURE, CONTROLS_PER_STEP, EGO_TIMING, PLANNER_HZ, PLANNER_PREPARATION_STEPS,
 )
+from shoumen.ego_motion import MOTION_FIELDS, motion_summary, motion_trace, print_motion
 from shoumen.soccer.goal_regions import BALL_RADIUS_M, LEGACY_GOAL, goal_region
 from shoumen.timing import ACTIVE_STEPS, CONTROL_HZ, KEY_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL
 
@@ -177,6 +178,8 @@ class Archives:
                 return None
             with np.load(path, allow_pickle=False) as archive:
                 keys = archive.files if fields is None else fields.split()
+                if name == "A_controls" and fields is not None and set(MOTION_FIELDS).intersection(archive.files):
+                    keys += list(MOTION_FIELDS)
                 require(set(keys) <= set(archive.files), f"{path} missing fields {set(keys) - set(archive.files)}")
                 self.data[path] = {key: archive[key] for key in keys}
         return self.data[path]
@@ -362,6 +365,11 @@ def trace_arm(label, fixture, draw, c, d, p, packet=None):
     count = len(fixture["pos"])
     fixed_gap_m = float(packet["fixed_gap_m"]) if packet is not None and "fixed_gap_m" in packet else None
     validate_timeline(label, c, d, p, count, fixed_gap_m=fixed_gap_m)
+    if "support" in c:
+        size = (len(c["tick"]), count)
+        require(c["support"].shape == size and c["support"].dtype.kind in "iu"
+                and np.all((c["support"] >= 0) & (c["support"] < 32)), "Invalid keeper ground support")
+        require(all(c[k].shape == (*size, 6) for k in ("front_q", "front_target")), "Invalid front joint shape")
     rows, toe_error = [], 0.0
     for i in range(count):
         lane = f"{label} lane {i + 1}"
@@ -412,6 +420,7 @@ def trace_arm(label, fixture, draw, c, d, p, packet=None):
         if label == "A":
             diagnostics, error = diagnose_action(i, fixture, c, d, p, j, end, stop, ball, packet, invalid)
             row.update(diagnostics)
+            row.update(motion_trace(c, i, row))
             toe_error = max(toe_error, error)
         rows.append(row)
     return rows, toe_error
@@ -586,6 +595,10 @@ def pair_shots(rows, empty, fixture, empty_physics, physics=None):
                    empty_intercept_side=empty_side,
                    direction_correct=row["command_direction"] == empty_side if empty_side is not None else None,
                    submit_wait_ms=wait, key_minus_empty_ms=key_error,
+                   first_air_minus_submit_ms=difference(row.get("first_air_ms"), row["submit_ms"]),
+                   first_air_minus_empty_ms=difference(row.get("first_air_ms"), empty_cross),
+                   front_z_minus_target_at_key_m=difference(row.get("front_z_at_key_m"),
+                                                           target[2] if target is not None else None),
                    earliest_key_minus_empty_ms=difference(key_error, wait),
                    arrival_minus_empty_ms=difference(row["first_within_10cm_ms"], empty_cross),
                    nearest_minus_empty_ms=difference(row.get("nearest_mid_ms"), empty_cross),
@@ -671,6 +684,7 @@ def summarize(rows, empty, toe_error):
     timing["uncensored_nearest_minus_ball_ms"] = stats(x["nearest_minus_ball_ms"] for x in rows if x["active_window_censored"] is False)
     return dict(
         A=cohorts(rows), empty=cohorts(empty), toe_reconstruction_max_m=toe_error,
+        motion=motion_summary(rows, stats),
         by_launch_axial_m_s={name: cohorts(group) for name, group in axial_speed_groups(rows).items()},
         by_shot=dict(left=selected(lambda x: x["shot_side"] == "left"), right=selected(lambda x: x["shot_side"] == "right"),
                      center=selected(lambda x: x["shot_side"] == "center"), high=selected(lambda x: x["high"]),
@@ -693,6 +707,10 @@ def summarize(rows, empty, toe_error):
             save="On-target, robot touch, no goal/fall/invalidity, 6 s follow-up with stable hold, stopped in front, or moving away.",
             stopped="Final 0.5 s of controls had x > ball radius and speed < 0.02 m/s.",
             moving_away="Final 0.5 s of controls had x > 1 m and vx > 0.",
+            flight_by_key="Two consecutive 50 Hz controls with no foot or body ground support by the key. Null if the key or support was not observed.",
+            first_air_ms="First of two consecutive unsupported samples after submission through the observed active window.",
+            rear_loaded_through_key="At least one rear foot supported at every 50 Hz sample from submission through key.",
+            rolling_reversal_rad="Peak of three alternating 20 or 40 ms joint increments, using the smallest excursion. Excludes windows overlapping first impact and 20 ms of recoil.",
             contact_clock="Native 500 Hz. Contact at or after the exact goal tick is not pre-goal contact.",
             bilateral="Simultaneous FL and FR ball contact before goal. The 100 ms threshold requires consecutive ticks. Held at end is scored separately.",
             directions=f"Empty ball crossing after commit, relative to front midpoint and yaw at commit for |Y| > {SIDE_DEADBAND_M} m.",
@@ -803,6 +821,7 @@ def main():
     print(f"{results['n']} balls, {results['empty_on_target_n']} empty on target, "
           f"{results['conservative_save']} conservative saves, {results['goal']} goals, "
           f"{results['fall']} falls, {results['unresolved']} unresolved")
+    print_motion(summary["motion"])
     print(output)
 
 

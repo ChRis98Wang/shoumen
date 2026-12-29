@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from shoumen.ego_assets import DEFAULT_CALIBRATION, DEFAULT_LOW_LEVEL, DEFAULT_PREDICTOR
 from shoumen.ego_clock import EGO_TIMING
+from shoumen.ego_motion import motion_summary, print_motion
 from shoumen.ego_score import (
     ALL_SEEDS, N_ENVS, SEEDS, STEPS, axial_speed_groups, counts, difference,
     fixed_gap_action, goal_dimensions, require, score, stats,
@@ -338,6 +339,7 @@ def main():
         baseline_sha256=hashes[baseline], candidate_sha256=hashes[candidate], walking_people=args.walking_people,
         per_seed=per_seed,
         all=total,
+        motion=dict(baseline=motion_summary(old_shots, stats), candidate=motion_summary(new_shots, stats)),
         empty_on_target=_on_target(old_shots, new_shots, lambda row: True),
         fixed200=dict(
             cohort=f"First 200 lanes of seed {args.seeds[0]}, in launch order",
@@ -377,6 +379,7 @@ def main():
               f"{row['touch_before_goal']} touches before goal, {row['held_at_end']} holds at end, "
               f"{row['bilateral_before_goal']} bilateral contacts ({row['bilateral_100ms']} sustained for >=100 ms), "
               f"{row['fall']} falls, {row['unresolved']} unresolved")
+        print_motion(report["motion"][arm])
     for name, region in report["on_target_by_goal_region"].items():
         a, b = region["baseline"], region["candidate"]
         if a["n"]:

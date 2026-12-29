@@ -264,6 +264,7 @@ def preflight(args, *, skills=None):
     if args.mode == "train":
         from shoumen.learning.keeper_interception import interception_identity
         from shoumen.learning.goal_aim import aim_identity
+        from shoumen.learning.keeper_execution import execution_identity
         from shoumen.learning.selection import selection_identity
         from shoumen.learning.save_objective import objective_identity
 
@@ -274,6 +275,9 @@ def preflight(args, *, skills=None):
         report["goal_aim"] = aim_identity(
             getattr(args, "goal_aim", None), report["selection_reward"], report["interception_reward"],
             ck if args.resume else None,
+        )
+        report["keeper_execution"] = execution_identity(
+            args, report["goal_aim"], ck if args.resume else None
         )
         report["save_reward"] = objective_identity(
             args.save_reward, report["interception_reward"], ck if args.resume else None

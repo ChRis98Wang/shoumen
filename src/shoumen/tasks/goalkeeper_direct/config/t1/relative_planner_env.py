@@ -8,6 +8,7 @@ import torch
 from isaaclab.utils.configclass import configclass
 
 from shoumen.ego_clock import DECISIONS_PER_CAPTURE
+from shoumen.learning.keeper_execution import ExecutionRewardMixin
 from shoumen.learning.keeper_interception import CaptureRewardMixin
 from shoumen.learning.keeper_save_env import SaveRewardMixin
 from shoumen.learning.shot_reward import CATCH_V2
@@ -30,7 +31,7 @@ class RelativePlannerEnvCfg(PlannerEnvCfg):
     planner_reward: str = CATCH_V2
 
 
-class RelativePlannerEnv(SaveRewardMixin, CaptureRewardMixin, KeeperPitchRuntime, PlannerEnv):
+class RelativePlannerEnv(ExecutionRewardMixin, SaveRewardMixin, CaptureRewardMixin, KeeperPitchRuntime, PlannerEnv):
     default_cfg_type = RelativePlannerEnvCfg
 
     def __init__(self, cfg=None, render_mode=None, **kwargs):

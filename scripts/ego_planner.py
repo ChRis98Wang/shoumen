@@ -69,6 +69,10 @@ def parse_args(argv):
                             "Use --selection-reward to opt in when resuming an older checkpoint.")
     train.add_argument("--goal-aim", action=argparse.BooleanOptionalAction, default=None,
                        help="Train key Y/Z against reliable forecasts. On for new goal180 selection runs.")
+    train.add_argument("--jump-timing", action=argparse.BooleanOptionalAction, default=None,
+                       help="Train 50 Hz high-ball WAIT/JUMP timing, reach and measured airborne interception.")
+    train.add_argument("--steady-roll", action=argparse.BooleanOptionalAction, default=None,
+                       help="Penalize rapid repeated front-leg reversals on rolling shots.")
     train.add_argument("--interception-reward", action=argparse.BooleanOptionalAction, default=None,
                        help="Train timing, mirrored selection and bilateral capture. Inherited on resume.")
     train.add_argument("--save-reward", choices=("timing", "clearance", "capture", "timing-clearance", "combined"),
@@ -230,6 +234,16 @@ def main(argv=None):
     command = [sys.executable, str(Path(__file__).resolve()), *argv]
     sys.argv[:] = sys.argv[:1]
     launch(args, command)
+    if args.mode == "play" and args.gui:
+        # Score once the viewer and simulator have released their resources.
+        # Headless paired evaluation manages its own analysis directory.
+        from shoumen.ego_motion import print_motion
+        from shoumen.ego_score import score
+
+        output = args.out_dir / "analysis"
+        summary = score(args.out_dir, args.reference, output)
+        print_motion(summary["motion"])
+        print(output / "summary.json", flush=True)
     if args.mode == "train" and args.lab31_probe:
         from shoumen.lab_runtime import verify_probe
 

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 probe_steps=16
-if [[ "${SHOUMEN_EGO_TIMING:-}" = reactive ]]; then probe_steps=80; fi
+case "${SHOUMEN_EGO_TIMING:-}" in reactive|reactive200) probe_steps=80 ;; esac
 case "${1:-}" in
     train)   entry=(scripts/ego_planner.py train --prepare-if-missing) ;;
     probe)   entry=(scripts/ego_planner.py train --num-envs 128 --tof-batch 128 --rollout-steps "$probe_steps"

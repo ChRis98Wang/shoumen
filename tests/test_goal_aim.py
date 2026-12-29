@@ -123,3 +123,22 @@ def test_combined_launcher_has_no_legacy_fallback(tmp_path):
     env.update(SHOUMEN_LAB31_PYTHON=sys.executable)
     lines = subprocess.check_output([*cmd, "prepare", "--dry-run"], cwd=root, env=env, text=True)
     assert "timing fast10" in lines and lines.count("--walking-people") == 7
+
+
+@pytest.mark.parametrize("preset,timing,offsets", [
+    ("goal180", "reactive", "17/18/20"), ("goal180-full", "reactive200", "22/23/25"),
+])
+def test_execution_presets_use_distinct_assets_and_keep_50hz_probe(tmp_path, preset, timing, offsets):
+    root = Path(__file__).resolve().parents[1]
+    kit = tmp_path / "python"
+    kit.write_text('#!/bin/bash\nif [[ "$2" != "-c" ]]; then echo "$SHOUMEN_KEEPER_CURVE $SHOUMEN_EGO_TIMING $*"; fi\n')
+    kit.chmod(0o755)
+    cmd = ["bash", "scripts/ego_fast.sh", preset]
+    env = dict(os.environ, SHOUMEN_LAB31_PYTHON=str(kit))
+    line = subprocess.check_output([*cmd, "probe"], cwd=root, env=env, text=True)
+    assert f"goal180 {timing} " in line and f"people-{preset}/predictor.pt" in line
+    assert "--jump-timing --steady-roll" in line and "--rollout-steps 80" in line
+    assert "--lab31-probe --updates 2" in line
+    env.update(SHOUMEN_LAB31_PYTHON=sys.executable)
+    lines = subprocess.check_output([*cmd, "prepare", "--dry-run"], cwd=root, env=env, text=True)
+    assert f"control steps {offsets}" in lines and lines.count("--walking-people") == 7

@@ -15,12 +15,13 @@ _PROFILES = {
     "fast10": (BASE_HZ, BASE_HZ, CONTROL_HZ // 10),
     "fast": (25, 25, CONTROL_HZ // 10),
     "reactive": (BASE_HZ, CONTROL_HZ, CONTROL_HZ // 10),
+    "reactive200": (BASE_HZ, CONTROL_HZ, PREPARATION_STEPS),
 }
 if EGO_TIMING not in _PROFILES:
     raise ValueError(f"Unknown SHOUMEN_EGO_TIMING={EGO_TIMING!r}. Choose from {tuple(_PROFILES)}.")
 CAMERA_HZ, PLANNER_HZ, PLANNER_PREPARATION_STEPS = _PROFILES[EGO_TIMING]
-# The 10 Hz training data and forecast offsets are identical to fast10.
-PREDICTOR_TIMING = "fast10" if EGO_TIMING == "reactive" else EGO_TIMING
+# Match the 10 Hz training data by preparation length, independently of PPO cadence.
+PREDICTOR_TIMING = {"reactive": "fast10", "reactive200": "standard"}.get(EGO_TIMING, EGO_TIMING)
 CONTROLS_PER_CAPTURE = CONTROL_HZ // CAMERA_HZ
 DECISIONS_PER_CAPTURE, _camera_remainder = divmod(PLANNER_HZ, CAMERA_HZ)
 CONTROLS_PER_STEP, _remainder = divmod(CONTROL_HZ, PLANNER_HZ)

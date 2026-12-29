@@ -371,6 +371,8 @@ def _train(env, app, args, command):
     selection = save_profile = save_timing = None
     if ego:
         from shoumen.learning.goal_aim import GoalAimObjective, aim_identity
+        from shoumen.learning.jump_timing import JumpTimingObjective
+        from shoumen.learning.keeper_execution import execution_identity
         from shoumen.learning.save_objective import SaveTiming, objective_identity
         from shoumen.learning.keeper_interception import InterceptionObjective, interception_identity
         from shoumen.learning.selection import SelectionObjective, selection_identity
@@ -386,6 +388,10 @@ def _train(env, app, args, command):
         profile = selection_identity(args.selection_reward, checkpoint)
         interception = interception_identity(args.interception_reward, profile, checkpoint)
         aim = aim_identity(getattr(args, "goal_aim", None), profile, interception, checkpoint)
+        execution = execution_identity(args, aim, checkpoint)
+        if execution is not None:
+            identity["keeper_execution"] = execution
+            env.enable_execution_reward(execution)
         save_profile = objective_identity(getattr(args, "save_reward", None), interception, checkpoint)
         if save_profile is not None:
             identity["save_reward"] = save_profile
@@ -400,7 +406,8 @@ def _train(env, app, args, command):
                 env.enable_capture_reward()
             elif aim is not None:
                 identity["goal_aim"] = aim
-                selection = GoalAimObjective(env.device)
+                objective = JumpTimingObjective if execution and execution["jump_timing"] else GoalAimObjective
+                selection = objective(env.device)
             else:
                 selection = SelectionObjective(env.device)
     if latest.exists() and args.resume != latest:
@@ -511,7 +518,9 @@ def _train(env, app, args, command):
                 check_rollout(rollout, diagnostics)
                 if verifier is not None:
                     verify_replay(policy, rollout[0], rollout[-1], diagnostics)
-            if selection is not None:
+            if ego and isinstance(selection, JumpTimingObjective):
+                selection.shape_rollout(rollout, diagnostics, policy=policy)
+            elif selection is not None:
                 selection.shape_rollout(rollout, diagnostics)
             if save_timing is not None:
                 save_timing.shape_rollout(rollout, diagnostics)

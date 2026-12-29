@@ -14,12 +14,13 @@ from shoumen.ego_score import (
 )
 from shoumen.learning.front_pair import decode_gap, decode_midpoint_curves, front_pair_geometry
 from shoumen.learning.goal_curve import CURVE_PROFILE
+from shoumen.learning.keeper_execution import ground_mask
 from shoumen.learning.planner import policy_observation
 from shoumen.learning.shot_reward import CATCH
 from shoumen.planner_run import _environment_identity, _load_checkpoint, _verify_identity, make_env_policy
 from shoumen.perception.ego_fusion import FORECAST_STEPS
 from shoumen.perception.ego_tof import RAMP_CONTROLS
-from shoumen.timing import ACTIVE_STEPS, PHYSICS_HZ
+from shoumen.timing import ACTIVE_STEPS, KEY_STEPS, PHYSICS_HZ
 from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH, sample_shots
 
 
@@ -276,6 +277,7 @@ def play(env, app, args):
             if arm == "A" and getattr(args, "gui", False):
                 from shoumen.ego_gui import KeeperWindow
 
+                key_steps = torch.tensor(KEY_STEPS, device=device)
                 viewer = KeeperWindow(model, env.scene.env_origins.cpu().tolist(), args.gui_env, args.gui_speed)
                 if cam.people is not None and getattr(cam.people, "walking", False) and people_ab_arm != "clear":
                     viewer.set_walkers(initial["people_layout"])
@@ -305,11 +307,18 @@ def play(env, app, args):
                     visible=env._visible_history[:, -1].clone(), capture=env._track.stamp[:, -1].clone(),
                     ready=env._track.ready[:, -1].clone(), seen=env._track.visible[:, -1].clone(),
                 ))
+                if arm == "A":
+                    # Copy before another control or an autoreset mutates the buffers.
+                    controls[-1].update(support=ground_mask(body), front_q=core._previous_q[:, :6].clone(),
+                                        front_target=core._targets[:, -1, :6].clone())
                 if viewer is not None and viewer.running:
                     # Record before the planner step can reset a terminal world.
                     # During empty-net collection only replay the recorded keeper.
                     if arm == "A":
-                        viewer.record(body.manager.get_state_0(), controls[-1])
+                        weights = core._weights[key_steps[core.skill_ids], 0, None]
+                        target = (weights @ core._points).squeeze(1)
+                        key_z = (body.axes[:, 2] * target).sum(1) + (body.origin - env.scene.env_origins)[:, 2]
+                        viewer.record(body.manager.get_state_0(), dict(controls[-1], key_z=key_z))
                     else:
                         viewer.pump()
                 return result

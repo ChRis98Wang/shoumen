@@ -10,7 +10,7 @@ import numpy as np
 from shoumen.ego_score import SKILLS
 from shoumen.learning.goal_curve import CURVE_PROFILE
 from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH
-from shoumen.timing import CONTROL_HZ
+from shoumen.timing import CONTROL_HZ, KEY_STEPS
 
 
 def check_desktop():
@@ -34,7 +34,10 @@ def _status(row):
     import torch
 
     left, right = row["front"].unbind(dim=1)
-    return torch.stack((row["skill"], left, right, row["goal"], row["fell"], row["invalid"], row["held"]),
+    return torch.stack((row["skill"], left, right, row["goal"], row["fell"], row["invalid"], row["held"],
+                        row["support"], row["frame"] + 1 - row["start"],
+                        (row["feet"][:, :, 2].mean(1) * 1000).round().long(),
+                        (row["key_z"] * 1000).round().long()),
                        dim=1).cpu().numpy()
 
 
@@ -158,10 +161,19 @@ class KeeperWindow:
         self.pump()
 
     def _panel(self, ui):
-        skill, left, right, goal, fell, invalid, held = self.status[self.frame][self.lane]
+        status = self.status[self.frame][self.lane]
+        skill, left, right, goal, fell, invalid, held = status[:7]
         ui.text(f"T1 Keeper   |   Pitch {self.lane:03d}   |   {self.frame / CONTROL_HZ:.2f} s")
         ui.text(f"Opening {GOAL_WIDTH:.2f} x {GOAL_HEIGHT:.2f} m   |   {CURVE_PROFILE}")
         ui.text(f"{SKILLS[int(skill)].upper()}   |   {'Replay' if self.complete else 'Recording'}")
+        if len(status) >= 11 and not invalid:
+            support, age, front_mm, target_mm = status[7:11]
+            rear = ("none", "left", "right", "both")[(int(support) >> 2) & 3]
+            ui.text(f"Rear support   {rear}   |   {'Airborne' if not support else 'Grounded'}")
+            ui.text(f"Front midpoint   {front_mm / 1000:.3f} m")
+            if skill:
+                key = (int(age) - KEY_STEPS[int(skill)]) * 1000 // CONTROL_HZ
+                ui.text(f"Key target   {target_mm / 1000:.3f} m   |   Time from key {key:+d} ms")
         ui.text(f"Front touch   L {'yes' if left else '-'}   R {'yes' if right else '-'}")
         if self.walkers is not None:
             ui.text(f"ToF walkers   {self.walkers.active[self.lane].sum()}   |   No collisions")

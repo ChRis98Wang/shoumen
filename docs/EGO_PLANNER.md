@@ -18,9 +18,34 @@ bash scripts/ego_fast.sh goal180 probe "${trial[@]}"
 
 正式训练用 `bash scripts/ego_fast.sh goal180 train "${trial[@]}" --updates "$UPDATES" --out-dir "$OUT"`，设定新的输出目录和训练轮数。导入第 20,000 轮 Actor 时，程序核对相机标定、底层权重或三份迁移来源，只加载 Actor 和动作头，重新初始化 Critic、探索方差和 PPO 优化器。省略 `--init-keeper-actor` 会从零训练 Planner。使用其他感知目录时把 `--predictor` 和 `--calibration` 一起传给后续命令。手动使用其他入口时先设置 `export SHOUMEN_KEEPER_CURVE=goal180` 和 `export SHOUMEN_EGO_TIMING=reactive`。
 
+### 高球出手、实际离地与地滚球抖动
+
+两种入口都冻结底层和感知，按 50 Hz 决策，独立 ToF 曝光仍为 10 Hz。旧权重回放可用新增诊断。要让策略学到新动作，需在独立输出目录训练 Planner。已有匹配的感知时跳过 `prepare`。独立从零训练的三技能若与旧 Planner 没有可验证的迁移关系，去掉 `--init-keeper-actor`，保留新底层。
+
+| 入口 | 准备时间 | 出手到 Jump 关键帧 | GRU 预测步 | 4 m 正向匀速预算 |
+| --- | ---: | ---: | --- | ---: |
+| `goal180` 默认 | 100 ms | 340 ms | 17 / 18 / 20 | 6.13–6.60 m/s |
+| `goal180-full` 对照 | 200 ms | 440 ms | 22 / 23 / 25 | 5.20–5.53 m/s |
+
+预算按标称 Jump 曲线、机身距门线 0.2 m、发球同时曝光、相机延迟 80–105 ms、前两帧命中并立即出手计算，未预留额外提前量。用 `bash scripts/ego_fast.sh goal180 budget` 复算。长准备对齐底层训练的 10 步，每个阶段都需使用 `goal180-full` 和匹配的感知，默认目录为 `private/ego-50hz-people-goal180-full`。两档的预测时刻不同，分开训练评估，禁止混用感知或直接换时钟回放。
+
+- `--jump-timing` 用当前 Actor 的 Jump 均值曲线求拦截面 X，再用已补偿帧龄的三档预测估计过面时刻和 Y/Z。对高出侧扑上界至少 4 cm、仍在 Jump 范围内的可靠来球，在预计过面比关键帧晚 100 ms 至早 40 ms 的窗口监督 WAIT 或 Jump。目标是关键帧提前 20 ms，半个决策周期为边界。错选或等待时也能学习，部署时仍由 Actor 一次出手。训练日志 `jump_timing.due_waits` 与 `due_jumps` 的分母是 `due_frames`，按决策帧计数。
+- 额外的高球奖励要求连续两次控制采样均无足部或其他部位触地，机身升高至少 6 cm，前足中点接近即将到达的高球。每球只给峰值增量，最高 0.25，失球或摔倒时撤回。仿真接触、球状态和关节真值仅用于奖励与评估。
+- `--steady-roll` 在地滚球出手后分别检查两条前腿共六个关节的实测角和滤波前目标。20 或 40 ms 间隔的三个增量连续变向才计入，忽略 0.005 rad 以内的波动和首次触球冲击附近的窗口。各回合累计扣分不超过 0.15。底层关节控制和增益保持原值。
+- 两项默认开启。固定随机种子、父权重、场景、训练预算和 ToF 随机化。先用 `--no-jump-timing --no-steady-roll` 作基线，再只开启一项做对照。保持旧的 `goal_aim` 与组合奖励一致。
+
+带窗口回放会显示后足支撑、双前足中点高度、目标高度与关键帧时差。关闭窗口后自动生成 `analysis/summary.json` 和 `analysis/shots.json`。下面的 `OUT` 指向与该时钟、感知和底层匹配的 Planner 目录。
+
+```bash
+bash scripts/ego_fast.sh goal180 play --low-level-dir "$LOW" --checkpoint "$OUT/latest.pt" \
+  --seed 202612220 --gui-speed 0.5 --out-dir "runs/goal180-play-$(date +%Y%m%d-%H%M%S)"
+```
+
+读 `summary.json` 的 `motion` 或配对评估 `comparison.json` 的 `motion.baseline` 和 `motion.candidate`。高球按空门进球时门线球心高度 ≥0.75 m 分组，与原来按发球目标高度 ≥0.40 m 的 `by_shot.high` 分开。先查 `high_skills`，再查已选 Jump 的 `rear_loaded_through_key`、`flight_by_key`、`jump.first_air_minus_empty_ms` 与 `jump.key_minus_empty_ms`。负值表示提前。离地须连续两次 50 Hz 采样没有支撑，目标时刻前记录截断或旧存档缺接地数据计入未知。地滚球对比 `rolling_q_reversal_rad` 与 `rolling_target_reversal_rad` 的 P90 和样本量，同时看出手、触球、进球和摔倒。
+
 ### 关注训练和评估中的三个问题
 
-- **出手方向正确，落点仍有偏差。** 保留 205 维观测和 14 维动作。出手时按技能选择对应的预测时刻，将相对双前足中点的 Y、Z 反解为目标动作系数。仅对有效、接近拦截范围且无明显方向冲突的预测，给 Actor 均值头加入权重 0.01 的平滑 L1 损失。目标系数限幅至 ±0.99 后取反双曲正切。等待、锁定、无效和超出技能范围的目标不参与该项。训练日志 `goal_aim.usable` 是有效样本数，`command_vs_forecast_mae_cm` 依次记录横向与高度的指令误差，实际到位看回放。新曲线下启用技能选择的新训练默认加此项，消融可用 `--no-goal-aim`。同时启用下文的 `--save-reward combined` 处理时序、解围和持续双足接触。
+- **出手方向正确，落点仍有偏差。** 保留 205 维观测和 14 维动作。出手时按技能选择对应的预测时刻，将相对双前足中点的 Y、Z 反解为目标动作系数。仅对有效、接近拦截范围且无明显方向冲突的预测，给 Actor 均值头加入权重 0.01 的平滑 L1 损失。目标系数限幅至 ±0.99 后取反双曲正切。等待、锁定、无效和超出技能范围的目标不参与该项。训练日志 `goal_aim.usable` 是有效样本数，`command_vs_forecast_mae_cm` 依次记录横向与高度的指令误差，实际到位看回放。新曲线下启用技能选择的新训练默认加此项，在大球门入口关闭基础落点监督时同时传 `--no-goal-aim --no-jump-timing --no-steady-roll`。同时启用下文的 `--save-reward combined` 处理时序、解围和持续双足接触。
 - **人头误检和遮挡。** 新走动行人数据使用完整 ToF 随机化。CNN 对可见人头附近最强的背景响应追加负样本损失，排除真球邻域。部分遮挡且仍有深度支持的球正样本加倍。GRU 对已交付的四帧历史中有行人遮挡的有效窗口加倍。人头和遮挡真值只用于离线监督和诊断。检查感知工作目录 `network/report.json` 中的 `people_no_ball.near_head`、`head_visible`、`people_partial_shot.recall5`，以及 `fit/result.json` 的 `near_occluded` 与 `near_unoccluded`。新入口核验 CNN 和 GRU 的训练标记、球门尺寸和时钟。
 - **行人导致失救的具体环节。** 旧存档可用下方第一条命令复核。新门需重新运行同模型、同球路的无人和有人对照，再单独测有人无球误出手。把 `PAIRS` 指向原 `people_pairs.json`，`OUT` 指向已训练的新 Planner 目录。
 
