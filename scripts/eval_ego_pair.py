@@ -1,7 +1,8 @@
 """Run and score paired frozen EGO first-shot fixtures under one timing profile."""
 
 from argparse import ArgumentParser
-from hashlib import file_digest
+from collections import Counter
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import subprocess
@@ -110,6 +111,12 @@ def _on_target(baseline, candidate, predicate):
     )
 
 
+PAIRED_METRICS = (
+    "first_ready_ms", "submit_wait_ms", "key_minus_empty_ms", "abs_estimate_minus_empty_ms",
+    "arrival_minus_empty_ms", "target_to_empty_yz_m", "mid_to_empty_at_cross_m",
+)
+
+
 def people_pair(seed, clear, people):
     """Only frames delivered by the earlier decision can explain a change of first action."""
     cutoff = min(r["submit_ms"] if r["submit_ms"] is not None else r["end_decision_ms"] for r in (clear, people))
@@ -117,14 +124,17 @@ def people_pair(seed, clear, people):
     a, b = clear["submit_ms"], people["submit_ms"]
     both = a is not None and b is not None
     fields = ("outcome", "conservative_save", "goal", "touch_before_goal", "then_goal", "unresolved",
-              "submit_ms", "command_direction", "skill_name", "first_ready_ms", "key_minus_empty_ms",
-              "direction_correct", "target_to_empty_yz_m", "gate")
+              "submit_ms", "command_direction", "skill_name", "direction_correct", "gate")
+
+    def arm(row):
+        return {k: row[k] for k in fields} | {k: row.get(k) for k in PAIRED_METRICS}
+
     return dict(
         seed=seed, lane=clear["lane"], empty_on_target=clear["empty_on_target"], people_count=people["people_count"],
         **goal_dimensions(clear), curve_profile=clear.get("curve_profile", "legacy"),
         empty_goal_region=clear.get("empty_goal_region"),
         cutoff_ms=cutoff, eligible_people_frames=len(frames), exposed=bool(frames), frames=frames,
-        clear={k: clear[k] for k in fields}, people={k: people[k] for k in fields},
+        clear=arm(clear), people=arm(people),
         submit_delta_ms=difference(b, a),
         direction_changed=(clear["command_direction"] != people["command_direction"]) if both else None,
         skill_changed=(clear["skill_name"] != people["skill_name"]) if both else None,
@@ -133,6 +143,20 @@ def people_pair(seed, clear, people):
         goal_added=people["goal"] and not clear["goal"], goal_avoided=clear["goal"] and not people["goal"],
         commit_lost=a is not None and b is None, commit_gained=b is not None and a is None,
     )
+
+
+def _paired_stats(committed, metric):
+    """Use the same observable shots in both arms, even for censored arrival times."""
+    def value(arm):
+        # Original people_pairs.json did not store this directly.
+        if metric == "submit_wait_ms":
+            return difference(arm["submit_ms"], arm["first_ready_ms"])
+        return arm.get(metric)
+
+    observed = ((value(p["clear"]), value(p["people"])) for p in committed)
+    matched = [(a, b) for a, b in observed if a is not None and b is not None]
+    return dict(clear=stats(a for a, b in matched), people=stats(b for a, b in matched),
+                delta=stats(b - a for a, b in matched))
 
 
 def people_summary(pairs):
@@ -144,22 +168,79 @@ def people_summary(pairs):
             result[arm] = {k: sum(bool(p[arm][k]) for p in group)
                            for k in ("conservative_save", "goal", "touch_before_goal", "then_goal", "unresolved")}
             result[arm]["committed"] = sum(p[arm]["submit_ms"] is not None for p in group)
-        delta = [p["submit_delta_ms"] for p in group if p["submit_delta_ms"] is not None]
+            result[arm]["outcomes"] = dict(Counter(p[arm]["outcome"] for p in group))
+        committed = [p for p in group if p["submit_delta_ms"] is not None]
+        delta = [p["submit_delta_ms"] for p in committed]
+        touches = [(p["clear"]["touch_before_goal"], p["people"]["touch_before_goal"]) for p in group]
         return dict(n=len(group), both_committed=len(delta), submit_delta_ms=stats(delta),
-                    abs_submit_delta_ms=stats(abs(d) for d in delta), **result)
+                    abs_submit_delta_ms=stats(abs(d) for d in delta),
+                    touch_lost=sum(a is True and b is False for a, b in touches),
+                    touch_gained=sum(a is False and b is True for a, b in touches),
+                    commit_lost_by_gate=dict(Counter(p["people"]["gate"] for p in group if p["commit_lost"])),
+                    paired={key: _paired_stats(committed, key) for key in PAIRED_METRICS}, **result)
 
     on = [p for p in pairs if p["empty_on_target"] is True]
+    lost = [p for p in on if p["save_lost"]]
     return dict(all_on_target=summarize(on), exposed=summarize([p for p in on if p["exposed"]]),
+                lost_saves=summarize(lost), exposed_lost_saves=summarize([p for p in lost if p["exposed"]]),
+                by_goal_region={k: summarize([p for p in on if (p.get("empty_goal_region") or "unknown") == k])
+                                for k in GOAL_REGIONS},
                 unexposed=summarize([p for p in on if not p["exposed"]]),
                 by_people_count={str(k): summarize([p for p in on if p["people_count"] == k])
                                  for k in sorted({p["people_count"] for p in on})},
                 exposure="At least one valid human pixel after ToF holes and packet loss, delivered by the earlier "
                          "commit or final decision. Direction and time changes use shots with both commits.",
-                submit_delta="People minus clear in milliseconds. Positive means later with people.")
+                submit_delta="People minus clear in milliseconds. Positive means later with people.",
+                paired_metrics="Both committed and both values observed for each metric. Delta is people minus "
+                               "clear per shot. Key and actual arrival offsets use each arm's own interception "
+                               "plane on the unblocked path. Positive offsets mean late. Arrival requires the "
+                               "front midpoint to reach within 10 cm of its target.",
+                lost_save_rule="Clear saved, people did not confirm a save. Includes unresolved shots. "
+                               "See people.outcomes for the exact breakdown.")
+
+
+def _print_people(summary):
+    for name in ("exposed", "exposed_lost_saves"):
+        group = summary[name]
+        key = group["paired"]["key_minus_empty_ms"]["delta"]
+        print(f"{name} ({group['n']} on target)  commits lost/gained {group['commit_lost']}/{group['commit_gained']}, "
+              f"touches lost/gained {group['touch_lost']}/{group['touch_gained']}, "
+              f"people outcomes {group['people']['outcomes']}")
+        if group["commit_lost"]:
+            print(f"  Lost commits by gate {group['commit_lost_by_gate']}")
+        if key["n"]:
+            print(f"  Paired change in key offset (people minus clear)  median {key['median']} ms, "
+                  f"P90 {key['p90']} ms, n={key['n']}")
+        else:
+            print("  No matched key offsets")
+
+
+def _summarize_archive():
+    parser = ArgumentParser(description="Review an existing people A/B archive without a GPU or checkpoints.")
+    parser.add_argument("--summarize-people", required=True, type=Path, metavar="people_pairs.json")
+    parser.add_argument("--output", type=Path, help="Optional new JSON file")
+    args = parser.parse_args()
+    raw = args.summarize_people.read_bytes()
+    pairs = json.loads(raw)
+    require(isinstance(pairs, list) and pairs, "Expected a non-empty people_pairs.json")
+    geometry, profile = goal_dimensions(pairs[0]), pairs[0].get("curve_profile", "legacy")
+    require(all(goal_dimensions(p) == geometry and p.get("curve_profile", "legacy") == profile for p in pairs),
+            "Mixed goal dimensions or curve profiles in people archive")
+    require(len({(p["seed"], p["lane"]) for p in pairs}) == len(pairs), "Duplicate seed/lane in people archive")
+    summary = people_summary(pairs)
+    print(f"Archived opening {geometry['goal_width_m']:.2f} x {geometry['goal_height_m']:.2f} m, {profile} curves")
+    _print_people(summary)
+    if args.output:
+        _write(args.output, dict(**geometry, curve_profile=profile, source_sha256=sha256(raw).hexdigest(),
+                                people_ab=summary))
+        print(args.output)
 
 
 def main():
-    parser = ArgumentParser(description=__doc__)
+    if any(arg.partition("=")[0] == "--summarize-people" for arg in sys.argv[1:]):
+        return _summarize_archive()
+    parser = ArgumentParser(description=__doc__, epilog="Offline review: --summarize-people people_pairs.json "
+                                                         "[--output review.json]")
     people = parser.add_mutually_exclusive_group()
     people.add_argument("--people", action="store_true", help="Use identical mixed human distractors for both arms")
     people.add_argument("--people-ab", action="store_true",
@@ -308,6 +389,7 @@ def main():
               f"gained {exposed['save_gained']}, goals added {exposed['goal_added']}, "
               f"avoided {exposed['goal_avoided']}, direction changes "
               f"{exposed['direction_changed']}/{exposed['both_committed']}")
+        _print_people(report["people_ab"])
         print(out / "people_pairs.json")
 
 

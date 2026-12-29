@@ -206,3 +206,84 @@ def test_people_ab_cli_replays_one_model_and_counts_paired_regressions(tmp_path,
     pairs = json.loads((out / "people_pairs.json").read_text())
     assert pairs[0]["goal_width_m"] == 1.80 and pairs[0]["empty_goal_region"] == "legacy_opening"
     assert pairs[0]["exposed"] and not pairs[1]["exposed"] and pairs[1]["direction_changed"] is None
+
+
+def _people_row(lane, **updates):
+    row = dict(lane=lane, empty_on_target=True, empty_goal_region="right_top_corner", **eval_ego_pair.GOAL,
+               curve_profile="goal180", people_count=1, people_frames=[dict(available_ms=200)],
+               outcome="save", conservative_save=True, goal=False, touch_before_goal=True,
+               then_goal=False, unresolved=False, submit_ms=200, command_direction="right", skill_name="jump",
+               first_ready_ms=180, end_decision_ms=900, key_minus_empty_ms=-10., direction_correct=True,
+               target_to_empty_yz_m=.03, gate="accepted", arrival_minus_empty_ms=-2.)
+    row.update(updates)
+    return row
+
+
+def test_people_pair_splits_timing_from_lost_commits_and_preserves_censoring():
+    cases = [
+        (_people_row(1),
+         _people_row(1, outcome="goal", conservative_save=False, goal=True, touch_before_goal=False,
+                     first_ready_ms=220, submit_ms=260, key_minus_empty_ms=60., target_to_empty_yz_m=.12,
+                     arrival_minus_empty_ms=None)),
+        (_people_row(2),
+         _people_row(2, outcome="unresolved", conservative_save=False, unresolved=True,
+                     gate="no_valid_forecast", first_ready_ms=None, submit_ms=None, key_minus_empty_ms=None,
+                     command_direction=None, skill_name=None, direction_correct=None, target_to_empty_yz_m=None,
+                     arrival_minus_empty_ms=None)),
+        (_people_row(3, key_minus_empty_ms=800., arrival_minus_empty_ms=100., empty_goal_region="top_extension",
+                     conservative_save=False, outcome="goal", goal=True, touch_before_goal=False),
+         _people_row(3, key_minus_empty_ms=None, arrival_minus_empty_ms=25., empty_goal_region="top_extension")),
+        (_people_row(4, empty_on_target=None), _people_row(4, empty_on_target=None)),
+        (_people_row(5, empty_on_target=False), _people_row(5, empty_on_target=False)),
+    ]
+    rows = [eval_ego_pair.people_pair(202612220, a, b) for a, b in cases]
+    result = eval_ego_pair.people_summary(rows)
+    all_shots = result["all_on_target"]
+    assert all_shots["n"] == 3 and all_shots["both_committed"] == 2
+    assert all_shots["touch_lost"] == all_shots["touch_gained"] == 1
+    assert all_shots["commit_lost_by_gate"] == {"no_valid_forecast": 1}
+    key = all_shots["paired"]["key_minus_empty_ms"]
+    assert key["delta"]["n"] == 1 and key["delta"]["median"] == 70.
+    assert key["clear"]["median"] == -10. and key["people"]["median"] == 60.
+    arrival = all_shots["paired"]["arrival_minus_empty_ms"]
+    assert arrival["delta"]["n"] == 1 and arrival["delta"]["median"] == -75.
+    lost = result["exposed_lost_saves"]
+    assert lost["n"] == 2 and lost["save_lost"] == 2 and lost["goal_added"] == 1
+    assert lost["people"]["outcomes"] == {"goal": 1, "unresolved": 1}
+    assert lost["paired"]["target_to_empty_yz_m"]["delta"]["median"] == .09
+    assert lost["paired"]["first_ready_ms"]["delta"]["median"] == 40
+    assert lost["paired"]["submit_wait_ms"]["delta"]["median"] == 20
+    assert lost["paired"]["arrival_minus_empty_ms"]["delta"]["median"] is None
+    assert result["by_goal_region"]["right_top_corner"] == lost
+    assert result["by_goal_region"]["top_extension"]["touch_gained"] == 1
+    assert sum(r["n"] for r in result["by_goal_region"].values()) == 3
+
+
+def test_offline_people_review_reads_legacy_without_relabelling_or_overwriting(tmp_path, monkeypatch):
+    archive = tmp_path / "people_pairs.json"
+    output = tmp_path / "review.json"
+    pair = eval_ego_pair.people_pair(42, _people_row(1), _people_row(1, key_minus_empty_ms=100.))
+    for k in ("goal_width_m", "goal_height_m", "curve_profile", "empty_goal_region"):
+        del pair[k]
+    for arm in ("people", "clear"):
+        for k in ("arrival_minus_empty_ms", "mid_to_empty_at_cross_m", "submit_wait_ms", "abs_estimate_minus_empty_ms"):
+            del pair[arm][k]
+    original = json.dumps([pair])
+    archive.write_text(original)
+    monkeypatch.setattr(sys, "argv", ["eval_ego_pair.py", "--summarize-people", str(archive), "--output", str(output)])
+    eval_ego_pair.main()
+    report = json.loads(output.read_text())
+    assert archive.read_text() == original and report["source_sha256"] == eval_ego_pair._digest(archive)
+    assert (report["goal_width_m"], report["goal_height_m"], report["curve_profile"]) == (1.5, .9, "legacy")
+    stats = report["people_ab"]["by_goal_region"]["unknown"]["paired"]
+    assert stats["key_minus_empty_ms"]["delta"]["median"] == 110.
+    assert stats["arrival_minus_empty_ms"]["delta"]["n"] == 0
+    assert stats["submit_wait_ms"]["clear"]["median"] == 20
+    with pytest.raises(FileExistsError):
+        eval_ego_pair.main()
+    archive.write_text(json.dumps([pair, pair]))
+    with pytest.raises(ValueError, match="Duplicate"):
+        eval_ego_pair.main()
+    archive.write_text(json.dumps([pair, dict(pair, lane=2, **eval_ego_pair.GOAL)]))
+    with pytest.raises(ValueError, match="Mixed goal dimensions"):
+        eval_ego_pair.main()

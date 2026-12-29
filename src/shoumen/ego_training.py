@@ -263,12 +263,17 @@ def preflight(args, *, skills=None):
             report.update(adam_states=len(opt.state), generator_bytes=ck["generator_state"].numel())
     if args.mode == "train":
         from shoumen.learning.keeper_interception import interception_identity
+        from shoumen.learning.goal_aim import aim_identity
         from shoumen.learning.selection import selection_identity
         from shoumen.learning.save_objective import objective_identity
 
         report["selection_reward"] = selection_identity(args.selection_reward, ck if args.resume else None)
         report["interception_reward"] = interception_identity(
             args.interception_reward, report["selection_reward"], ck if args.resume else None
+        )
+        report["goal_aim"] = aim_identity(
+            getattr(args, "goal_aim", None), report["selection_reward"], report["interception_reward"],
+            ck if args.resume else None,
         )
         report["save_reward"] = objective_identity(
             args.save_reward, report["interception_reward"], ck if args.resume else None

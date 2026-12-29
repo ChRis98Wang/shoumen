@@ -100,12 +100,25 @@ def _check_predictor(predictor: Path, calibration: Path) -> dict:
             raise ValueError("expected a relative-grip-cnn-v4 GRU with the 32×32 depth CNN")
         if track.calibration_sha256 != calibration_sha256:
             raise ValueError("SHA-256 differs from the head-camera JSON; use the original paired calibration bytes")
-        return {"sha256": track.sha256, "protocol": track.protocol, "input_dim": track.input_dim,
+        return {**track.walker_metadata, "sha256": track.sha256, "protocol": track.protocol, "input_dim": track.input_dim,
                 "people_trained": track.people_trained, "walking_people_trained": track.walking_people_trained,
                 "forecast_steps": list(FORECAST_STEPS), "calibration_sha256": calibration_sha256}
     except (OSError, AttributeError, KeyError, TypeError, RuntimeError, UnpicklingError, EOFError, BadZipFile,
             ValueError) as exc:
         raise ValueError(f"Frozen predictor at {predictor}: {exc}") from exc
+
+
+def check_training_sensor(predictor, *, walking, curve_profile):
+    """Keep archived sensors for replay, require matched training in the people presets."""
+    if not predictor["people_trained"]:
+        raise ValueError("Run prepare --people for the selected clock before using this training profile")
+    if walking:
+        if not predictor["walking_people_trained"]:
+            raise ValueError("Run prepare --walking-people for both the CNN and the GRU")
+        if curve_profile == "goal180":
+            from shoumen.perception.depth_cnn import walker_metadata
+
+            walker_metadata(predictor)
 
 
 def check_assets(low_level_dir: Path, predictor: Path, calibration: Path) -> dict:

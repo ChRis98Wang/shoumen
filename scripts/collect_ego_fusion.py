@@ -13,6 +13,8 @@ from scripts.encode_depth_cnn import delivered_windows
 from scripts.train_depth_cnn import cap_pixels
 from shoumen.ego_clock import CAMERA_HZ, CONTROLS_PER_CAPTURE, PREDICTOR_TIMING
 from shoumen.lab_runtime import open_ego_scene
+from shoumen.perception.depth_cnn import walker_metadata
+from shoumen.perception.ego_depth import EGO
 from shoumen.perception.head_camera import CameraMount, rotation_from_xyzw
 from shoumen.perception.relative_memory import level, front_toes
 from shoumen.perception.ego_fusion import (
@@ -28,27 +30,43 @@ def people_negatives(active, seed):
     return active & (torch.rand(active.shape, device=active.device, generator=rng) < .25)
 
 
+def optical_heads(heads, position, origins, rotation, cam):
+    """Keep only projected centres with visible person pixels on this exposure."""
+    delta = heads + (origins - position)[:, None]
+    optical = (delta @ rotation - cam.translation[:, None]) @ rotation_from_xyzw(cam.q)
+    u, v, _, index = cap_pixels(optical.flatten(0, 1))
+    changed = cam.people.occluded.flatten(1).gather(1, index.reshape(len(heads), -1))
+    in_view = (u >= 0) & (v >= 0) & (u < EGO.width) & (v < EGO.height)
+    keep = (cam.people.layout[..., 0] > 0) & in_view.view_as(heads[..., 0]) & (optical[..., 2] > .35)
+    keep &= changed.view(*keep.shape, 9).sum(-1) >= 4
+    return optical.masked_fill(~keep[..., None], 0.)
+
+
 @torch.no_grad()
 def collect(env, args):
-    from shoumen.perception.ego_camera import EgoDepthCamera
-
     n, device = env.num_envs, env.device
     ids = torch.arange(n, device=device)
     rng = torch.Generator(device=device).manual_seed(args.seed)
     mount = CameraMount.from_json(args.calibration)
     rates_rng = torch.Generator(device=device).manual_seed(args.seed ^ 0x7195)
-    cam = EgoDepthCamera(env.body.model, args.calibration, randomize=True,
-                         generator=torch.Generator(device=device).manual_seed(args.seed ^ 0x3713))
     walking = getattr(args, "walking_people", False)
     people = walking or getattr(args, "people", False)
+    if walking:
+        from shoumen.perception.ego_tof import FmnCamera as Camera, PROFILE_SEED, RAMP_CONTROLS
+    else:
+        from shoumen.perception.ego_camera import EgoDepthCamera as Camera
+    cam = Camera(env.body.model, args.calibration, randomize=True,
+                 generator=torch.Generator(device=device).manual_seed(args.seed ^ 0x3713))
     if people:
         cam.enable_people(env.scene.env_origins, args.seed)
         if walking:
+            cam.profile_rng.manual_seed(PROFILE_SEED ^ args.seed)
+            cam.steps.fill_(RAMP_CONTROLS)
             cam.people.walking = cam.people.mix_with_clear = True
         cam.people.record_occlusion = args.images
     cam.reset(0., ids)
     if args.images:
-        images, received, optical_truth, occlusion = [], [], [], []
+        images, received, optical_truth, occlusion, heads = [], [], [], [], []
         def save_frame(depth, arrived):
             images.append(depth.half().cpu())
             received.append(arrived.cpu())
@@ -76,6 +94,9 @@ def collect(env, args):
         if tick % CONTROLS_PER_CAPTURE or tick > last_capture:
             continue
         sample = env.body.feedback()
+        if walking and args.images:
+            # render() advances the pose by one exposure.
+            centers = cam.people.head_centers()[..., :3]
         point, ok = cam.optical_detection(env.body.manager.get_state_0(), sample.base_pose)
         jitter = torch.randn(n, 14, device=device, generator=cam.generator) * .005
         enc = sample.q + jitter[:, :12]
@@ -96,6 +117,8 @@ def collect(env, args):
                 # Store only the nine supervision pixels, never the full segmentation mask.
                 index = cap_pixels(xyz)[-1]
                 occlusion.append(cam.people.occluded.flatten(1).gather(1, index))
+                if walking:
+                    heads.append(optical_heads(centers, sample.base_pose[:, :3], env.scene.env_origins, R, cam))
             optical_truth.append(xyz)
         midpoints.append(env.front_foot_positions.mean(1))
         actual = (sample.toe_positions - sample.base_pose[:, None, :3]) @ R
@@ -142,6 +165,8 @@ def collect(env, args):
         data["optical_label"] = torch.stack(optical_truth).cpu()
         if people:
             data["cap_occluded"] = torch.stack(occlusion).cpu()
+        if walking:
+            data.update(head_optical=torch.stack(heads).cpu(), **walker_metadata())
         # Body-only channels. Never substitute the baseline ball positions for the CNN.
         data["body"] = sensor[..., 3:].cpu()
         data["stance"] = env.body.stance.cpu()

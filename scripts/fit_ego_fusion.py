@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from shoumen.ego_clock import PREDICTOR_TIMING
-from shoumen.perception.depth_cnn import CNN_PROTOCOL, POOL32_PROTOCOL
+from shoumen.perception.depth_cnn import CNN_PROTOCOL, POOL32_PROTOCOL, walker_metadata
 from shoumen.perception.ego_fusion import FORECAST_STEPS, FUSED_PROTOCOL, ProprioGRU, fusion_layout
 from shoumen.perception.relative_memory import RelativePredictor, physical_forecast
 from shoumen.perception.relative_track import PROTOCOL, RelativeTrack
@@ -34,6 +34,11 @@ def load(path, *, device="cuda", walking_people=False):
                 or data["detector"].get("walking_people", False) != walking_people
                 or data["detector"].get("ego_timing", "standard") != PREDICTOR_TIMING):
         raise ValueError("Detector and GRU data differ in timing or people augmentation")
+    if walking_people:
+        walker_metadata(data, data.get("detector") or {})
+        if ("walker_occluded" not in data or data["walker_occluded"].dtype != torch.bool
+                or data["walker_occluded"].shape != data["x"].shape[:2]):
+            raise ValueError("Re-encode walking shots with matching occlusion windows")
     return data
 
 
@@ -57,9 +62,12 @@ def windows(data, miss):
     return x, prior, y, valid
 
 
-def fit(name, data, batches, seed, out, calibration, detector=None, *, walking_people=False):
+def fit(name, data, batches, seed, out, calibration, detector=None, *, walking_people=False, occluded=None):
     torch.manual_seed(seed)
     x, residual, mask = data
+    recipe = walker_metadata(detector or {}) if walking_people and name == "fused" else {}
+    if walking_people and (occluded is None or occluded.shape != x.shape[:1]):
+        raise ValueError("Require one occlusion label per training window")
     fused = name == "fused"
     if not fused:
         x = old_features(x)
@@ -72,7 +80,10 @@ def fit(name, data, batches, seed, out, calibration, detector=None, *, walking_p
         predicted = model.residual(x[indices])
         error = F.smooth_l1_loss(predicted, residual[indices], beta=.03, reduction="none").mean(-1)
         eligible = mask[indices]
-        loss = error.masked_fill(~eligible, 0.).sum() / eligible.sum().clamp_min(1)
+        weight = eligible.float()
+        if walking_people:
+            weight = weight * (1. + occluded[indices, None].float())
+        loss = (error.masked_fill(~eligible, 0.) * weight).sum() / weight.sum().clamp_min(1)
         optim.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
@@ -95,7 +106,7 @@ def fit(name, data, batches, seed, out, calibration, detector=None, *, walking_p
                     updates=len(batches), forecast_steps=FORECAST_STEPS, calibration_sha256=calibration,
                     protocol=CNN_PROTOCOL if with_cnn else (FUSED_PROTOCOL if with_body else PROTOCOL),
                     layout=fusion_layout(cnn=with_cnn, pooled=pooled) if with_body else None,
-                    detector=detector if with_cnn else None), path)
+                    detector=detector if with_cnn else None, **recipe), path)
     restored = RelativeTrack(1, x.device, path).predictor
     with torch.no_grad():
         torch.testing.assert_close(restored(x[:256])[0], model(x[:256])[0], rtol=0, atol=0)
@@ -117,7 +128,11 @@ def score(data, models, miss):
         preds[name] = torch.cat([model(b)[0] for b in feats.split(2048)])
     errors = {name: (pred - y).norm(dim=-1) * 100 for name, pred in preds.items()}
     groups = {}
-    for name, group in {"near": keys, "motion": keys & moving, "still": keys & ~moving}.items():
+    masks = {"near": keys, "motion": keys & moving, "still": keys & ~moving}
+    if data.get("walking_people"):
+        covered = data["walker_occluded"].reshape(-1, 1)
+        masks.update(near_occluded=keys & covered, near_unoccluded=keys & ~covered)
+    for name, group in masks.items():
         keep = group & valid
         count = keep.reshape(n, -1).sum(1)
         row = {"valid": int(keep.sum()), "total": int(group.sum()), "shots": int((count > 0).sum())}
@@ -148,14 +163,17 @@ def run(args):
            or d.get("people", False) != data.get("people", False)
            for d in tests):
         raise ValueError("Train and test require identical sensor protocols and CNN weights")
-    blocks = []
+    blocks, occlusion = [], []
     for miss in (False, True):
         x, prior, y, ok = windows(data, miss)
         keep = ok.any(-1)
         if miss:
             keep &= data["x"][:, :, -1, 7].flatten().bool()
         blocks.append((x[keep], (y - prior)[keep], ok[keep]))
+        if walking:
+            occlusion.append(data["walker_occluded"].flatten()[keep])
     train = tuple(torch.cat(t) for t in zip(*blocks))
+    occluded = torch.cat(occlusion) if walking else None
     if not len(train[0]):
         raise ValueError("No usable training windows")
     args.out.mkdir(parents=True, exist_ok=False)
@@ -164,7 +182,7 @@ def run(args):
     models, checks = {}, {}
     for name in ("base", "fused"):
         models[name], checks[name] = fit(name, train, batches, args.seed, args.out, data["calibration_sha256"],
-                                         data.get("detector"), walking_people=walking)
+                                         data.get("detector"), walking_people=walking, occluded=occluded)
         print(name, checks[name]["parameters"], checks[name]["finish"], flush=True)
     heldout = {}
     for test in tests:
@@ -174,6 +192,8 @@ def run(args):
                   protocol=data["protocol"], detector_sha256=data.get("detector_sha256"), train_seed=seeds[0], heldout=heldout, steps=args.steps, batch=args.batch,
                   fit_seed=args.seed, training_windows=len(train[0]), checks=checks, command=sys.argv,
                   data_sha256={str(p): sha256(p.read_bytes()).hexdigest() for p in [args.train, *args.test]})
+    if walking:
+        report.update(training_occluded_windows=int(occluded.sum()), **walker_metadata(data))
     (args.out / "result.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 

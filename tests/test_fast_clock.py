@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize("profile", ["standard", "fast10", "fast", "reactive"])
 def test_profile(profile, tmp_path):
     env = dict(os.environ, SHOUMEN_EGO_TIMING=profile, OMP_NUM_THREADS="1")
+    if profile == "reactive":
+        env["SHOUMEN_KEEPER_CURVE"] = "goal180"
     env["PYTHONPATH"] = os.pathsep.join((str(ROOT), str(ROOT / "src"), env.get("PYTHONPATH", "")))
     subprocess.run([sys.executable, "-B", __file__, str(tmp_path)], cwd=ROOT, check=True, env=env)
 
@@ -123,6 +125,8 @@ def check(root):
         identity = ck["identity"]
         if reactive:
             assert identity["save_reward"]["mode"] == "combined"
+            assert identity["goal_aim"]["name"] == "goal180-aim-v1" and "goal_aim" in ck["last_metric"]
+            assert identity["curve_profile"] == "goal180"
             env.enable_save_reward.assert_called_with("combined")
             env.set_save_progress.assert_called_with(4 * (update-1))
             assert "save_timing" in ck["last_metric"]

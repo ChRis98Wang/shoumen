@@ -66,6 +66,10 @@ def publish(work, destination, *, people=False, walking_people=False):
                 or detector["detector_sha256"] != report["detector_sha256"]
                 or detector["threshold"] != bundle["detector"]["threshold"]):
             raise ValueError("Mismatched people detector and GRU reports")
+    if walking_people:
+        from shoumen.perception.depth_cnn import walker_metadata
+
+        walker_metadata(track.walker_metadata, report, detector)
     for seed, _ in SPLITS[2:]:
         if people:
             groups = detector["tests"][str(seed)][0][str(detector["threshold"])]["by_scene"]
@@ -74,7 +78,14 @@ def publish(work, destination, *, people=False, walking_people=False):
                 raise ValueError(f"No usable held-out people examples for seed {seed}")
             print(f"Seed {seed}, people: no-ball false detections {empty['false_alarm']}/{empty['absent']}, "
                   f"ball localized within 5 cm {shot['localized5']}/{shot['visible']}")
-        near = report["heldout"][str(seed)]["normal"]["near"]
+        normal = report["heldout"][str(seed)]["normal"]
+        if walking_people:
+            partial = groups["people_partial_shot"]
+            covered = normal["near_occluded"]
+            print(f"Seed {seed}, no-ball frames detected near a head {empty['near_head']}/{empty['head_visible']}, "
+                  f"partially visible ball within 5 cm {partial['localized5']}/{partial['visible']}, "
+                  f"valid forecasts after occlusion {covered['valid']}/{covered['total']}")
+        near = normal["near"]
         if not near["valid"]:
             raise ValueError(f"No valid held-out near-ball predictions for seed {seed}")
         print(f"Seed {seed}, near-ball forecasts {near['valid']}/{near['total']}, "

@@ -12,7 +12,7 @@ from shoumen.ego_clock import CAMERA_HZ, PLANNER_HZ, PREDICTOR_TIMING
 from shoumen.perception.ego_depth import EGO
 from shoumen.learning.front_pair import append_gap_observation
 from shoumen.learning.observations import planner_observation
-from shoumen.perception.depth_cnn import CHANNELS, CNN_PROTOCOL, POOL32_PROTOCOL, load_detector
+from shoumen.perception.depth_cnn import CHANNELS, CNN_PROTOCOL, POOL32_PROTOCOL, load_detector, walker_metadata
 from shoumen.perception.ego_fusion import (
     FORECAST_STEPS, FUSED_DIM, FUSED_PROTOCOL, RAW_DIM, ProprioGRU, fused_history, fusion_layout,
 )
@@ -41,6 +41,13 @@ class RelativeTrack:
         self.people_trained = pt.get("people") is True and detector.get("people") is True
         self.walking_people_trained = (self.people_trained and pt.get("walking_people") is True
                                        and detector.get("walking_people") is True)
+        # Historical predictors remain replayable, but a new training recipe
+        # must agree across the CNN and GRU, including the actual shot opening.
+        self.walker_metadata = {}
+        if "walker_supervision" in pt or "walker_supervision" in detector:
+            if not self.walking_people_trained:
+                raise ValueError("Walker supervision requires walking people in both CNN and GRU")
+            self.walker_metadata = walker_metadata(pt, detector)
         if (pt.get("ego_timing", "standard") != PREDICTOR_TIMING
                 or (self.cnn and detector.get("ego_timing", "standard") != PREDICTOR_TIMING)):
             raise ValueError(f"Expected CNN and GRU trained with SHOUMEN_EGO_TIMING={PREDICTOR_TIMING}")

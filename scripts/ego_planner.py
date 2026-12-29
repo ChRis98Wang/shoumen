@@ -67,6 +67,8 @@ def parse_args(argv):
     train.add_argument("--selection-reward", action=argparse.BooleanOptionalAction, default=None,
                        help="Reward matching the forecast to skill and side. On for new runs. "
                             "Use --selection-reward to opt in when resuming an older checkpoint.")
+    train.add_argument("--goal-aim", action=argparse.BooleanOptionalAction, default=None,
+                       help="Train key Y/Z against reliable forecasts. On for new goal180 selection runs.")
     train.add_argument("--interception-reward", action=argparse.BooleanOptionalAction, default=None,
                        help="Train timing, mirrored selection and bilateral capture. Inherited on resume.")
     train.add_argument("--save-reward", choices=("timing", "clearance", "capture", "timing-clearance", "combined"),
@@ -77,7 +79,7 @@ def parse_args(argv):
     start.add_argument("--init-dot-actor", type=Path,
                        help="Initialize only the actor and action heads from a 30 Hz Dot V4 training checkpoint")
     start.add_argument("--init-keeper-actor", type=Path,
-                       help="Transfer only actor and action heads across decision clocks with identical 50 Hz skills")
+                       help="Transfer only actor and action heads across decision clocks with matching or verified goal180 child skills")
     start.add_argument("--warm-start", type=Path, help="Load local actor and critic only, reset Adam and counters")
     start.add_argument("--resume", type=Path, help="Restore PPO and use adjacent run.json defaults in a new directory")
     play.add_argument("--walking-people", action=argparse.BooleanOptionalAction, default=None,
@@ -159,7 +161,7 @@ def main(argv=None):
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[key] = "1"
-    from shoumen.ego_assets import DEFAULT_PREDICTOR, check_assets, check_robot, check_skills
+    from shoumen.ego_assets import DEFAULT_PREDICTOR, check_assets, check_robot, check_skills, check_training_sensor
     from shoumen.ego_training import launch, preflight
     from shoumen.lab_runtime import runtime_info
 
@@ -206,13 +208,16 @@ def main(argv=None):
                                         for skill in assets["low_level"].values()):
             raise ValueError("Evaluate the old skills with scripts/eval.py, then fine-tune a matching "
                              "goal180 milestone before starting Planner PPO")
-        if getattr(args, "require_people_training", False) and not assets["predictor"]["people_trained"]:
-            raise ValueError("Run prepare --people for the selected clock before using this training profile")
         if args.assets_from:
             _verify_assets(args.assets_from, assets)
     except ValueError as exc:
         raise SystemExit(f"Planner preflight failed: {exc}") from exc
     report = preflight(args, skills=assets["low_level"])
+    if getattr(args, "require_people_training", False):
+        try:
+            check_training_sensor(assets["predictor"], walking=args.walking_people, curve_profile=CURVE_PROFILE)
+        except ValueError as exc:
+            raise SystemExit(f"Planner sensor preflight failed: {exc}") from exc
     print(json.dumps(dict(assets=assets, **report), ensure_ascii=False, allow_nan=False), flush=True)
     if args.smoke:
         return

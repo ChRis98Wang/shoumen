@@ -13,7 +13,7 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from shoumen.ego_clock import PREDICTOR_TIMING
-from shoumen.perception.depth_cnn import DepthCNN, NeuralBallDetector, STRIDE
+from shoumen.perception.depth_cnn import DepthCNN, NeuralBallDetector, STRIDE, map_pixel, walker_metadata
 from shoumen.perception.ego_depth import EGO, DepthBallDetector
 from shoumen.soccer.shooting import BALL
 
@@ -22,6 +22,7 @@ class PeopleLabels(NamedTuple):
     active: torch.Tensor
     no_ball: torch.Tensor
     cap_occluded: torch.Tensor
+    heads: torch.Tensor | None = None
 
 
 def load(path, *, device="cuda", require_people=False, walking_people=False):
@@ -41,10 +42,27 @@ def load(path, *, device="cuda", require_people=False, walking_people=False):
         if require_people and (not d["no_ball"].any() or (d["no_ball"] & ~d["people_active"]).any()
                                or not (d["people_active"] & ~d["no_ball"]).any()):
             raise ValueError("--people requires populated scenes both with a ball and without one")
+        heads = None
+        if walking_people:
+            walker_metadata(d)
+            if ("head_optical" not in d or d["head_optical"].shape != (t, n, 2, 3)
+                    or not d["head_optical"].isfinite().all()):
+                raise ValueError("Recollect walking frames with two optical head labels per pitch")
+            heads = d["head_optical"].flatten(0, 1).to(device)
         labels = PeopleLabels(d["people_active"].repeat(t).to(device), d["no_ball"].repeat(t).to(device),
-                              d["cap_occluded"].flatten(0, 1).to(device))
+                              d["cap_occluded"].flatten(0, 1).to(device), heads)
     frames = (d["depth"].flatten(0, 1).to(device), d["optical_label"].reshape(-1, 3).to(device),
               d["received"].flatten().to(device), d["seed"], d["calibration_sha256"])
+    if walking_people:
+        # A foreground person may be another walker occluding the projected head.
+        # Require measured depth support at this head's range before mining it.
+        heads = labels.heads
+        points = heads.flatten(0, 1)
+        index = cap_pixels(points)[-1].reshape(len(heads), -1)
+        patch = frames[0].flatten(1).gather(1, index).view(*heads.shape[:2], 9).float()
+        face = heads[..., 2] * (1 - BALL.radius / heads.norm(dim=-1).clamp_min(.1))
+        visible = ((patch - face[..., None]).abs() < .080).sum(-1) >= 4
+        labels = labels._replace(heads=heads.masked_fill(~visible[..., None], 0.))
     return frames if labels is None else (*frames, labels)
 
 
@@ -107,12 +125,31 @@ def corrupted(depth, gen, factor):
     return torch.where((depth > 0.) & keep, (depth + factor*sigma*err).clamp(.25, 6.), 0.)
 
 
+def heatmap_loss(logits, gt, pooled, heads=None, occluded=None):
+    prob = logits.sigmoid()
+    positive = gt * (1-prob).square() * F.softplus(-logits)
+    negative = (1-gt).pow(4) * prob.square() * F.softplus(logits)
+    if heads is None:
+        return (24 * positive + negative).mean()
+    # Only visible balls generate a positive target. Preserve their peak and
+    # neighbourhood even if a walking head is adjacent on the pooled grid.
+    positive = positive * (1. + occluded[:, None, None].float())
+    eligible = negative.masked_fill(gt >= .01, 0.)
+    hardest = F.max_pool2d(eligible[:, None], 3, 1, 1).flatten(1)
+    u, v = cap_pixels(heads.flatten(0, 1))[:2]
+    col, row = map_pixel(u.round().long().clamp(0, EGO.width-1), v.round().long().clamp(0, EGO.height-1), pooled)
+    index = (row * logits.shape[-1] + col).view(*heads.shape[:2])
+    peaks = hardest.gather(1, index).masked_fill(heads[..., 2] <= 0., 0.)
+    return (24 * positive + negative).mean() + 2. * peaks.sum() / logits.numel()
+
+
 def fit(data, args):
     depth = data[0]
     torch.manual_seed(args.seed)
     gen = torch.Generator(device=depth.device).manual_seed(args.seed)
     model = DepthCNN(pooled=not args.native_resolution).to(device=depth.device, memory_format=torch.channels_last)
     target, rows = supervision(data, model)
+    people = data[5] if len(data) > 5 else None
     opt = torch.optim.AdamW(model.parameters(), lr=.002, weight_decay=.0001)
     initial = [p.detach().clone() for p in model.parameters()]
     losses = []
@@ -124,11 +161,10 @@ def fit(data, args):
         gt = target[idx].float()
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=depth.is_cuda):
             logits, _ = model(model.prepare(images[:, None]).contiguous(memory_format=torch.channels_last))
-        logits = logits.float()
-        prob = logits.sigmoid()
-        positive = gt * (1-prob).square() * F.softplus(-logits)
-        negative = (1-gt).pow(4) * prob.square() * F.softplus(logits)
-        loss = (24 * positive + negative).mean()
+        if people is not None and people.heads is not None:
+            loss = heatmap_loss(logits.float(), gt, model.pooled, people.heads[idx], people.cap_occluded[idx].any(-1))
+        else:
+            loss = heatmap_loss(logits.float(), gt, model.pooled)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
@@ -173,16 +209,25 @@ def score(data, model, thresholds, noise):
                             p90_cm=float(100*err[ok].quantile(.9)) if ok.any() else None)
         if people is not None:
             groups = {}
-            for who, active in (("people", people.active), ("clear", ~people.active)):
-                for kind, lanes in (("no_ball", people.no_ball), ("shot", ~people.no_ball)):
-                    mask = active & lanes & received
-                    positives, negatives = int((mask & visible).sum()), int((mask & absent).sum())
-                    localized = int((mask & hits).sum())
-                    false = int((mask & absent & valid).sum())
-                    groups[f"{who}_{kind}"] = dict(
-                        received=int(mask.sum()), visible=positives, absent=negatives,
-                        localized5=localized, recall5=localized / positives if positives else None,
-                        false_alarm=false, false_alarm_rate=false / negatives if negatives else None)
+            masks = {f"{who}_{kind}": active & lanes & received
+                     for who, active in (("people", people.active), ("clear", ~people.active))
+                     for kind, lanes in (("no_ball", people.no_ball), ("shot", ~people.no_ball))}
+            if people.heads is not None:
+                masks["people_partial_shot"] = masks["people_shot"] & visible & people.cap_occluded.any(-1)
+                seen = people.heads[..., 2] > 0.
+                near = ((pos[:, None] - people.heads).norm(dim=-1) < .15) & seen
+                head_error = valid & (err > .05) & near.any(1)
+            for scene, mask in masks.items():
+                positives, negatives = int((mask & visible).sum()), int((mask & absent).sum())
+                localized = int((mask & hits).sum())
+                false = int((mask & absent & valid).sum())
+                groups[scene] = dict(
+                    received=int(mask.sum()), visible=positives, absent=negatives,
+                    localized5=localized, recall5=localized / positives if positives else None,
+                    false_alarm=false, false_alarm_rate=false / negatives if negatives else None)
+                if people.heads is not None:
+                    groups[scene].update(head_visible=int((mask & seen.any(1)).sum()),
+                                         near_head=int((mask & head_error).sum()))
             report[name]["by_scene"] = groups
     return report
 
@@ -209,6 +254,9 @@ def main(args):
     best = max(thresholds, key=utility)
     path = args.out / "detector.pt"
     metadata = dict(people=args.people, walking_people=walking, ego_timing=PREDICTOR_TIMING)
+    if walking:
+        # Both datasets have already passed the recipe and geometry checks in load().
+        metadata.update(walker_metadata())
     torch.save(dict(**metadata, protocol=model.protocol, model=model.state_dict(), threshold=best, seed=args.seed,
                     calibration_sha256=calibration, steps=args.steps), path)
     restored = DepthCNN(pooled=model.pooled).cuda().to(memory_format=torch.channels_last)

@@ -266,6 +266,8 @@ def _record_launch(path, run_id, identity, checkpoint, env, launch_seed, command
     replay_command = shlex.join(command)
     if EGO_TIMING != "standard":
         replay_command = f"SHOUMEN_EGO_TIMING={EGO_TIMING} {replay_command}"
+    if CURVE_PROFILE != "legacy":
+        replay_command = f"SHOUMEN_KEEPER_CURVE={CURVE_PROFILE} {replay_command}"
     launches.append({
         "utc": datetime.now(timezone.utc).isoformat(), "command": replay_command,
         "git_commit": revision, "git_worktree": has_worktree,
@@ -368,6 +370,7 @@ def _train(env, app, args, command):
         _verify_identity(checkpoint["identity"], expected)
     selection = save_profile = save_timing = None
     if ego:
+        from shoumen.learning.goal_aim import GoalAimObjective, aim_identity
         from shoumen.learning.save_objective import SaveTiming, objective_identity
         from shoumen.learning.keeper_interception import InterceptionObjective, interception_identity
         from shoumen.learning.selection import SelectionObjective, selection_identity
@@ -382,6 +385,7 @@ def _train(env, app, args, command):
         # of this training-only objective. An older run may opt in once.
         profile = selection_identity(args.selection_reward, checkpoint)
         interception = interception_identity(args.interception_reward, profile, checkpoint)
+        aim = aim_identity(getattr(args, "goal_aim", None), profile, interception, checkpoint)
         save_profile = objective_identity(getattr(args, "save_reward", None), interception, checkpoint)
         if save_profile is not None:
             identity["save_reward"] = save_profile
@@ -394,6 +398,9 @@ def _train(env, app, args, command):
                 identity["interception_reward"] = interception
                 selection = InterceptionObjective(env.device)
                 env.enable_capture_reward()
+            elif aim is not None:
+                identity["goal_aim"] = aim
+                selection = GoalAimObjective(env.device)
             else:
                 selection = SelectionObjective(env.device)
     if latest.exists() and args.resume != latest:

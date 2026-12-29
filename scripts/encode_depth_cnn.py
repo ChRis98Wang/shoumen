@@ -10,24 +10,42 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from shoumen.ego_clock import CAMERA_HZ, PREDICTOR_TIMING
-from shoumen.perception.depth_cnn import CNN_PROTOCOL, load_detector
+from shoumen.perception.depth_cnn import CNN_PROTOCOL, load_detector, walker_metadata
+from shoumen.perception.ego_depth import EGO
 from shoumen.perception.ego_fusion import FORECAST_STEPS, fusion_layout, fused_history
 from shoumen.perception.head_camera import CameraMount
 from shoumen.perception.relative_memory import relative_measurement
 
 
-def delivered_windows(samples, valid, delay):
-    """Build the frozen predictor dataset at exposure cadence, starting at frame two."""
-    t, n = samples.shape[:2]
-    device = samples.device
+def delivery_slots(t, delay):
+    device = delay.device
     # The online queue accepts a frame due exactly on the tick (+10 ns tolerance).
     lag = ((delay.double() - 1e-8) * CAMERA_HZ).ceil().long()
     decision = torch.arange(2, t, device=device)[None, :, None]
     slot = decision - lag[:, None, None] + torch.arange(-3, 1, device=device)
+    return slot, decision
+
+
+def delivered_windows(samples, valid, delay):
+    """Build the frozen predictor dataset at exposure cadence, starting at frame two."""
+    t, n = samples.shape[:2]
+    slot, decision = delivery_slots(t, delay)
     index = slot.clamp_min(0)
-    rows = torch.arange(n, device=device)[:, None, None]
+    rows = torch.arange(n, device=samples.device)[:, None, None]
     ages = ((decision - index) / CAMERA_HZ).masked_fill(slot < 0, -1.)
     return fused_history(samples[index, rows], ages, valid[index, rows] & (slot >= 0))
+
+
+def occluded_windows(data):
+    """Training weights only. Count person occlusion on received in-view exposures."""
+    x, y, z = data["optical_label"].unbind(-1)
+    fx, fy, cx, cy = EGO.intrinsics
+    u, v = x * fx / z.clamp_min(.1) + cx, y * fy / z.clamp_min(.1) + cy
+    in_view = (z > .35) & (z < 5.1) & (u >= 0) & (u < EGO.width) & (v >= 0) & (v < EGO.height)
+    covered = data["received"] & in_view & data["cap_occluded"].any(-1) & ~data["no_ball"]
+    slot, _ = delivery_slots(len(covered), data["delay"])
+    rows = torch.arange(len(data["delay"]), device=slot.device)[:, None, None]
+    return (covered[slot.clamp_min(0), rows] & (slot >= 0)).any(-1)
 
 
 @torch.no_grad()
@@ -45,6 +63,7 @@ def encode(source, detector, calibration, out, *, device="cuda", walking_people=
         raise ValueError("CNN and source must match the requested timing and people augmentation")
     if people and (d["use"][d["no_ball"]].any() or d["key"][d["no_ball"]].any()):
         raise ValueError("No-ball scenes must never supervise the GRU")
+    recipe = walker_metadata(d, payload) if walking_people else {}
     cnn = load_detector(payload, device, d["calibration_sha256"])
     mount = CameraMount.from_json(calibration)
     t, n = d["depth"].shape[:2]
@@ -65,6 +84,8 @@ def encode(source, detector, calibration, out, *, device="cuda", walking_people=
     subset.update(x=x, people=people, walking_people=walking_people, ego_timing=PREDICTOR_TIMING,
                   protocol=CNN_PROTOCOL, layout=fusion_layout(cnn=True, pooled=cnn.model.pooled), detector=payload,
                   detector_sha256=sha256(detector.read_bytes()).hexdigest())
+    if walking_people:
+        subset.update(walker_occluded=occluded_windows(d), **recipe)
     out.parent.mkdir(exist_ok=True, parents=True)
     if out.exists():
         raise FileExistsError(out)

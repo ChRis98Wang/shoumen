@@ -4,13 +4,42 @@
 
 ## 实机门框与旧权重迁移
 
-按 [实机球门检查](../README.md) 验证并微调三技能。手动运行新曲线时先执行 `export SHOUMEN_KEEPER_CURVE=goal180`，切换到验收过的新三技能目录。按新门框和走动行人重新生成感知数据、训练 CNN 和 GRU，再冻结感知和底层。迁移旧 Planner 时使用 `--init-keeper-actor`，重新初始化 Critic 和 PPO 优化器。门框或曲线变化后重新采集对照。
+针对 1.80 × 1.20 m 球门，`bash scripts/ego_fast.sh goal180` 自动选用新曲线、10 Hz 独立 ToF 曝光、50 Hz 决策和 500 Hz 物理。准备时间 100 ms，跳跃、侧移和侧扑分别看 340、360 和 400 ms 后的相对位置。新感知默认存入独立目录 `private/ego-50hz-people-goal180`。旧权重可通过原来的入口做对照。
+
+先按 [实机球门检查](../README.md) 验收三技能。两轮底层短训只检查迁移。把 `LOW` 设为实际验收后的新三技能里程碑目录，把 `RUN` 设为旧 Planner 的目录，`CAL` 设为与原权重匹配的相机标定。以下命令使用 Isaac Lab 3.1 环境，依次训练感知、检查资产、试跑两轮 PPO。
+
+```bash
+: "${RUN:?旧 Planner 目录}" "${CAL:?原标定 JSON}" "${LOW:?已验收的 goal180 三技能目录}"
+bash scripts/ego_fast.sh goal180 prepare --calibration "$CAL" &&
+trial=(--low-level-dir "$LOW" --init-keeper-actor "$RUN/latest.pt") &&
+bash scripts/ego_fast.sh goal180 smoke "${trial[@]}" &&
+bash scripts/ego_fast.sh goal180 probe "${trial[@]}"
+```
+
+正式训练用 `bash scripts/ego_fast.sh goal180 train "${trial[@]}" --updates "$UPDATES" --out-dir "$OUT"`，设定新的输出目录和训练轮数。导入第 20,000 轮 Actor 时，程序核对相机标定、底层权重或三份迁移来源，只加载 Actor 和动作头，重新初始化 Critic、探索方差和 PPO 优化器。省略 `--init-keeper-actor` 会从零训练 Planner。使用其他感知目录时把 `--predictor` 和 `--calibration` 一起传给后续命令。手动使用其他入口时先设置 `export SHOUMEN_KEEPER_CURVE=goal180` 和 `export SHOUMEN_EGO_TIMING=reactive`。
+
+### 关注训练和评估中的三个问题
+
+- **出手方向正确，落点仍有偏差。** 保留 205 维观测和 14 维动作。出手时按技能选择对应的预测时刻，将相对双前足中点的 Y、Z 反解为目标动作系数。仅对有效、接近拦截范围且无明显方向冲突的预测，给 Actor 均值头加入权重 0.01 的平滑 L1 损失。目标系数限幅至 ±0.99 后取反双曲正切。等待、锁定、无效和超出技能范围的目标不参与该项。训练日志 `goal_aim.usable` 是有效样本数，`command_vs_forecast_mae_cm` 依次记录横向与高度的指令误差，实际到位看回放。新曲线下启用技能选择的新训练默认加此项，消融可用 `--no-goal-aim`。同时启用下文的 `--save-reward combined` 处理时序、解围和持续双足接触。
+- **人头误检和遮挡。** 新走动行人数据使用完整 ToF 随机化。CNN 对可见人头附近最强的背景响应追加负样本损失，排除真球邻域。部分遮挡且仍有深度支持的球正样本加倍。GRU 对已交付的四帧历史中有行人遮挡的有效窗口加倍。人头和遮挡真值只用于离线监督和诊断。检查感知工作目录 `network/report.json` 中的 `people_no_ball.near_head`、`head_visible`、`people_partial_shot.recall5`，以及 `fit/result.json` 的 `near_occluded` 与 `near_unoccluded`。新入口核验 CNN 和 GRU 的训练标记、球门尺寸和时钟。
+- **行人导致失救的具体环节。** 旧存档可用下方第一条命令复核。新门需重新运行同模型、同球路的无人和有人对照，再单独测有人无球误出手。把 `PAIRS` 指向原 `people_pairs.json`，`OUT` 指向已训练的新 Planner 目录。
+
+```bash
+"$SHOUMEN_LAB31_PYTHON" -B scripts/eval_ego_pair.py --summarize-people "$PAIRS"
+tag=$(date +%Y%m%d-%H%M%S)
+bash scripts/ego_fast.sh goal180 eval --low-level-dir "$LOW" --baseline "$OUT/latest.pt" \
+  --people-ab --seeds 202612220 --out-dir "runs/goal180-ab-$tag"
+bash scripts/ego_fast.sh goal180 no-ball --checkpoint "$OUT/latest.pt" --seed 8402 \
+  --scenes 256 --output "runs/goal180-empty-$tag.json"
+```
+
+`comparison.json` 的 `people_ab.exposed_lost_saves` 只看出手前收到行人像素且失去确认扑救的球。用 `people.outcomes` 区分进球与未决，用 `commit_lost_by_gate`、`touch_lost` 和 `paired` 追查时差与空间偏差。配对差值按有人减无人计算，逐项报告双方都有测量的样本数。新门额外查看 `by_goal_region` 的两个上角。旧门 78 与 53 次确认扑救仅供历史参考。
 
 ## 看行人走动与抗干扰
 
 桌面入口 `bash scripts/ego_lab31.sh play` 默认让每个场地出现一到两位行人。原来的命令和权重仍可用。加 `--no-people` 看空场。直接运行无界面的 `scripts/ego_planner.py play` 要显式加 `--walking-people`。原来的 `--people --no-walking-people` 仅合成静止或横移的 ToF 人形。
 
-行人按独立随机种子沿有界曲线转向、迈步和摆臂。种子相同则运动可复现。GUI 与相机读取相同的 13 个椭球，曝光前按最近深度合成，随后加 ToF 噪声。行人能遮住球，不能碰球或碰机器人。人头标注只用于离线诊断。若识别变化让机器人改了动作，触球后的球路仍可能不同。
+行人按独立随机种子沿有界曲线转向、迈步和摆臂。种子相同则运动可复现。GUI 与相机读取相同的 13 个椭球，曝光前按最近深度合成，随后加 ToF 噪声。行人能遮住球，不能碰球或碰机器人。人头标注只用于离线监督与诊断。若识别变化让机器人改了动作，触球后的球路仍可能不同。
 
 在仓库根目录设置 `RUN` 指向冻结的 Planner 目录，`LOW` 指向实际配套的三技能目录，`CAL` 指向配套标定。复核用户报告的组合时使用 20,000 轮高层、35,000 轮底层，并确认 `SHOUMEN_EGO_TIMING` 与原训练一致。默认底层目录名称中的 30,000 不代表该组合。
 

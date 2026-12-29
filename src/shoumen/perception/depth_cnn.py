@@ -9,10 +9,21 @@ from shoumen.perception.ego_depth import DepthBallDetector, EGO
 ENCODER_PROTOCOL = "axial-depth-heatmap-v1"
 POOL32_PROTOCOL = "axial-depth-min32-heatmap-v2"
 CNN_PROTOCOL = "relative-grip-cnn-v4"
+WALKER_SUPERVISION = "head-occlusion-v1"
 CHANNELS = 16
 STRIDE = 4
 GRID = (48, 72)
 SMALL = (32, 32)
+
+
+def walker_metadata(*sources):
+    """Only mark fresh walking data and verified derivatives with the current training recipe."""
+    from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH
+
+    fields = dict(walker_supervision=WALKER_SUPERVISION, goal_width_m=GOAL_WIDTH, goal_height_m=GOAL_HEIGHT)
+    if any(source.get(k) != v for source in sources for k, v in fields.items()):
+        raise ValueError("Recollect --walking-people data for the current goal and head/occlusion supervision")
+    return fields
 
 
 def prepool_depth(depth):

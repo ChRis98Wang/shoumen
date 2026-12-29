@@ -29,7 +29,8 @@ def exercise(work):
     from scripts.prepare_ego_predictor_50hz import publish, stages
     from scripts.train_depth_cnn import fit as fit_cnn, load
     from shoumen.ego_clock import EGO_TIMING, PREDICTOR_TIMING, CAMERA_HZ
-    from shoumen.perception.depth_cnn import DepthCNN
+    from shoumen.perception.depth_cnn import DepthCNN, walker_metadata
+    from shoumen.perception.ego_tof import PROFILE_SEED, RAMP_CONTROLS
     from shoumen.perception.relative_memory import front_toes
     from shoumen.perception.relative_track import RelativeTrack
     from test_ego_depth import render_sphere
@@ -60,6 +61,8 @@ def exercise(work):
     def reset(*_):
         if walking:
             assert people.walking and people.mix_with_clear
+            assert camera.steps.eq(RAMP_CONTROLS).all()
+            assert camera.profile_rng.initial_seed() == PROFILE_SEED ^ args.seed
 
     camera = SimpleNamespace(buffer=SimpleNamespace(sampled_delay_s=delay), people=people,
                              enable_people=lambda *a: None, reset=reset, generator=torch.Generator(),
@@ -72,9 +75,19 @@ def exercise(work):
         return optical, received
 
     camera.optical_detection = capture
-    with patch("shoumen.perception.ego_camera.EgoDepthCamera", return_value=camera):
+    if walking:
+        camera.steps, camera.profile_rng = torch.zeros(2), torch.Generator()
+        people.layout = torch.ones(2, 2, 6)
+        people.head_centers = lambda: torch.tensor([2., 0., 0., .1]).expand(2, 2, 4)
+        people.occluded[0] = True
+        people.occluded[1, 94, 144] = True
+    camera_class = "ego_tof.FmnCamera" if walking else "ego_camera.EgoDepthCamera"
+    with patch("shoumen.perception." + camera_class, return_value=camera):
         collect(env, args)
     data = torch.load(args.output, weights_only=True)
+    if walking:
+        assert data["head_optical"][:, 0, :, 2].eq(2.).all() and not data["head_optical"][:, 1].any()
+        assert data["goal_width_m"] == 1.8 and data["goal_height_m"] == 1.2
     t = 31 if PREDICTOR_TIMING == "fast" else 13
     assert data["depth"].shape[:2] == (t, 2) and data["no_ball"].tolist() == [True, False]
     assert data["forecast_steps"] == (17, 18, 20)
@@ -98,6 +111,11 @@ def exercise(work):
     digest = data["calibration_sha256"]
     payload = dict(protocol=cnn.protocol, model=cnn.state_dict(), calibration_sha256=digest,
                    threshold=.5, people=True, walking_people=walking, ego_timing=PREDICTOR_TIMING)
+    if walking:
+        payload.update(walker_metadata(data))
+        torch.save(dict(payload, goal_height_m=.90), detector)
+        with pytest.raises(ValueError, match="current goal"):
+            encode(args.output, detector, mount, encoded, device="cpu", walking_people=True)
     # Both fast profiles share forecast offsets but have different capture intervals.
     other = "fast" if PREDICTOR_TIMING == "fast10" else "fast10"
     for wrong in (dict(payload, people=False), dict(payload, ego_timing=other),
@@ -116,20 +134,31 @@ def exercise(work):
     fit_dir = work / "fit"
     fit_dir.mkdir()
     checks = {}
+    occluded = ds["walker_occluded"].flatten() if walking else None
+    if walking:
+        assert not occluded[:t-2].any() and occluded[t-2:].any()
+        assert "head_optical" not in ds and "cap_occluded" not in ds
     for name in ("base", "fused"):
         _, checks[name] = fit(name, (x, y - prior, valid), torch.arange(len(x)).repeat(4, 1),
-                              41, fit_dir, digest, ds["detector"], walking_people=walking)
+                              41, fit_dir, digest, ds["detector"], walking_people=walking, occluded=occluded)
 
     near = dict(valid=1, total=1, fused=dict(median_cm=1., p90_cm=2.))
     groups = dict(people_no_ball=dict(absent=1, false_alarm=0), people_shot=dict(visible=1, localized5=1))
+    normal = dict(near=near)
+    if walking:
+        groups["people_no_ball"].update(near_head=0, head_visible=1)
+        groups["people_partial_shot"] = dict(visible=1, localized5=1)
+        normal["near_occluded"] = dict(valid=1, total=1)
     metadata = dict(people=True, walking_people=walking, ego_timing=PREDICTOR_TIMING,
                     detector_sha256=sha256(detector.read_bytes()).hexdigest())
+    if walking:
+        metadata.update(walker_metadata(ds))
     (work / "network").mkdir()
     seeds = (9311, 9312)
     (work / "network/report.json").write_text(json.dumps(dict(
         **metadata, threshold=.5, tests={s: [{"0.5": dict(by_scene=groups)}] for s in seeds})))
     (fit_dir / "result.json").write_text(json.dumps(dict(
-        **metadata, checks=checks, heldout={s: dict(normal=dict(near=near)) for s in seeds})))
+        **metadata, checks=checks, heldout={s: dict(normal=normal) for s in seeds})))
     with pytest.raises(ValueError, match="people"):
         publish(work, work / "assets")
     with pytest.raises(ValueError, match="people"):
@@ -137,6 +166,8 @@ def exercise(work):
     publish(work, work / "assets", people=not walking, walking_people=walking)
     track = RelativeTrack(2, "cpu", work / "assets/predictor.pt")
     assert track.people_trained and track.walking_people_trained is walking
+    if walking:
+        assert track.walker_metadata == walker_metadata()
     # Include an exact deadline, one pending frame longer, and a dropped exposure.
     raw = torch.randn(t, 2, 49)
     seen = torch.ones(t, 2, dtype=torch.bool)
