@@ -12,6 +12,7 @@ from shoumen.lab_runtime import configure_headless, is_lab31, open_ego_scene, ru
 from shoumen.learning.planner import SKILLS, make_policy
 from shoumen.learning.goal_curve import CURVE_PROFILE
 from shoumen.soccer.shooting import GOAL_HEIGHT, GOAL_WIDTH
+from shoumen.sim import tracker_dr
 from shoumen.learning.policy import PpoConfig
 from shoumen.learning.shot_reward import catch_identity
 from shoumen.perception import ego_camera
@@ -163,6 +164,14 @@ def fingerprint(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
+def _pitch_dr(source_identity=None):
+    """Match the payload without changing pitch contacts or the ball's trajectory."""
+    if source_identity is not None:
+        # Replay, warm start and full PPO resume keep the source experiment.
+        return source_identity.get("tracker_dr", tracker_dr.request("deploy"))
+    return tracker_dr.request(tracker_dr.DEPLOY_3KG if CURVE_PROFILE == "goal180" else "deploy")
+
+
 def preflight(args, *, skills=None):
     """Strict, CPU-only load before creating a run or starting Kit."""
     torch.set_num_threads(1)
@@ -261,6 +270,9 @@ def preflight(args, *, skills=None):
             ):
                 raise ValueError("Inconsistent Planner counters")
             report.update(adam_states=len(opt.state), generator_bytes=ck["generator_state"].numel())
+    args.tracker_dr = _pitch_dr(ck["identity"] if args.source else None)
+    report["tracker_dr"] = args.tracker_dr
+    report["payload_kg"] = tracker_dr.resolve(True, args.tracker_dr).get("payload_kg")
     if args.mode == "train":
         from shoumen.learning.keeper_interception import interception_identity
         from shoumen.learning.goal_aim import aim_identity
@@ -315,6 +327,7 @@ def _environment_cfg(args):
     cfg = parse_env_cfg(runner.planner_task("relative-depth"), device="cuda:0", num_envs=args.num_envs)
     cfg.seed, cfg.vision_mode, cfg.planner_reward = args.seed, "relative-depth", "catch_v2"
     cfg.randomize, cfg.allow_legacy_skills = True, False
+    cfg.tracker_dr = args.tracker_dr
     cfg.require_depth_cnn = cfg.require_depth_32 = True
     cfg.predictor_path = str(args.predictor)
     cfg.low_level_dir, cfg.calibration = str(args.low_level_dir), str(args.calibration)

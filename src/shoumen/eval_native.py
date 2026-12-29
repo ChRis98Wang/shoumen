@@ -89,9 +89,11 @@ def _initial(env, spec):
         # transport bit on core stays false, even for a full 20 ms delay.
         config.update(action_delay_ticks=_numpy(body._action_delay_ticks)[keep],
                       motor_strength=_numpy(body._motor_strength)[keep], pd_bias_rad=_numpy(body._pd_bias)[keep],
-                      payload_kg=_numpy(body._payload_kg)[keep], rolling_friction=_numpy(body._rolling)[keep])
+                      rolling_friction=_numpy(body._rolling)[keep])
     elif getattr(core, "_action_delay", None) is not None:
         config["action_delay"] = _numpy(core._action_delay)[keep]
+    if getattr(body, "_payload_kg", None) is not None:
+        config["payload_kg"] = _numpy(body._payload_kg)[keep]
     if getattr(core, "_sensor_bias", None) is not None:
         config["sensor_bias"] = _numpy(core._sensor_bias)[keep]
     if core.randomize:

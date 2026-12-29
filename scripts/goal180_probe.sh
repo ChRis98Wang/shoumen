@@ -43,7 +43,7 @@ echo "Output: $out"
 "$kit" -B scripts/check_goal_coverage.py
 bash scripts/train_50hz.sh --check
 "$kit" -u scripts/eval.py --checkpoint-dir "$low" --num-envs 192 --trials-per-side 128 \
-    --seed 482901 --dr-preset deploy-wide --landing-report --out-dir "$out/eval"
+    --seed 482901 --dr-preset deploy-wide-3kg --landing-report --out-dir "$out/eval"
 bash scripts/train_50hz.sh --resume-from "$low" --skill all --soft-landing --headless \
-    --num-envs 192 --horizon 40 --total-updates 35002 --output "$out/low"
+    --dr-preset deploy-wide-3kg --num-envs 192 --horizon 40 --total-updates 35002 --output "$out/low"
 echo "Review $out/eval/summary.md and $out/low before a longer run."

@@ -1,10 +1,11 @@
-"""Native Newton Tracker DR. No ball, vision, planner or hardware settings."""
+"""Native Newton Tracker DR. Does not sample ball or vision parameters."""
 from hashlib import sha256
 from pathlib import Path
 import json
 import os
 import tempfile
 
+from shoumen.learning.goal_curve import CURVE_PROFILE
 from shoumen.sim import randomization as limits
 from shoumen.timing import (
     CONTROL_HZ, EPISODE_STEPS, PHYSICS_HZ, PHYSICS_STEPS_PER_CONTROL, SETTLING_TICKS, WAIT_MIN_STEPS, WAIT_MAX_STEPS,
@@ -19,9 +20,11 @@ GROUPS = {
 }
 DOMAINS = tuple(name for group in GROUPS.values() for name in group)
 DEPLOY_DOMAINS = DOMAINS + ("action_delay", "bias")
-DEFAULT_PRESET = "deploy-wide"
+WIDE_3KG = "deploy-wide-3kg"
+DEPLOY_3KG = "deploy-3kg"
+DEFAULT_PRESET = WIDE_3KG if CURVE_PROFILE == "goal180" else "deploy-wide"
 WIDE_DOMAINS = DEPLOY_DOMAINS + ("rolling_friction", "payload", "motor_strength", "pd_bias")
-PRESETS = ("baseline", "deploy", DEFAULT_PRESET, *GROUPS)
+PRESETS = ("baseline", "deploy", "deploy-wide", WIDE_3KG, DEPLOY_3KG, *GROUPS)
 FRICTION_PROBES = {"deploy-wide-slick": 0.2, "deploy-wide-grip": 1.0}
 EDGES = ("contact-low", "contact-high", "deploy-low", "deploy-high", "deploy-wide-low", "deploy-wide-high")
 EVAL_PRESETS = PRESETS + EDGES + tuple(FRICTION_PROBES)
@@ -30,6 +33,8 @@ EVAL_PRESETS = PRESETS + EDGES + tuple(FRICTION_PROBES)
 def _domains(name):
     if name.startswith("deploy-wide"):
         return WIDE_DOMAINS
+    if name == DEPLOY_3KG:
+        return DEPLOY_DOMAINS + ("payload",)
     if name in ("deploy", "deploy-low", "deploy-high"):
         return DEPLOY_DOMAINS
     return GROUPS.get(name, DOMAINS)
@@ -71,11 +76,15 @@ def resolve(randomize, spec=None, *, no_pulse=False):
         raise ValueError("Invalid Tracker DR configuration")
     spec = spec or {}
     name = spec.get("preset", "baseline") if randomize else "nominal"
-    enabled = set(_domains(name)) if randomize else set()
+    domains = _domains(name) if randomize else ()
+    enabled = set(domains)
     enabled.difference_update(spec.get("disable", ()))
     if no_pulse:
         enabled.remove("pulse")
     plan = dict(preset=name, enabled=sorted(enabled), edge=int(name.endswith("-high")) if name in EDGES else None)
+    # Draw even when disabled to keep all other domains paired with the control.
+    if "payload" in domains:
+        plan["payload_kg"] = list(limits.PAYLOAD_3KG if name in (WIDE_3KG, DEPLOY_3KG) else limits.WIDE_PAYLOAD_KG)
     if name in FRICTION_PROBES:
         plan["fixed_friction"] = FRICTION_PROBES[name]
     return plan
@@ -135,10 +144,11 @@ def describe(plan, versions, scope):
                              baseline=bounds, sampling=clock)
 
     contact = {"friction": mu, "restitution": bounce}
+    if "payload_kg" in plan:
+        field("payload", "BASELINK additive mass after link scaling", "kg", 0., "uniform", plan["payload_kg"])
     if wide:
         contact["rolling_friction"] = limits.WIDE_ROLLING_FRICTION
         scope = f"XPBD rigid robot–ground pair ({scope})"
-        field("payload", "BASELINK additive mass after link scaling", "kg", 0., "uniform", limits.WIDE_PAYLOAD_KG)
         field("motor_strength", "12 leg PD efforts before URDF clamp", "scale", 1.,
               "independent uniform per joint", limits.WIDE_MOTOR_STRENGTH)
         field("pd_bias", "12 leg PD position offsets after command delay", "rad", 0.,
@@ -200,11 +210,13 @@ def readback(env):
                       ground_parameter_mu=body._mu[:n].tolist(), ground_parameter_restitution=body._restitution[:n].tolist(),
                       mass_kg=data.body_mass.torch[:n].tolist(),
                       inertia=data.body_inertia.torch[:n].tolist(), com_m=data.body_com_pos_b.torch[:n].tolist())
+        if "payload_kg" in body.dr:
+            result["payload_kg"] = body._payload_kg[:n].tolist()
         if body.dr["preset"].startswith("deploy-wide"):
             result.pop("action_delay")  # legacy boolean would incorrectly imply zero delay
             result.update(action_delay_ticks=action_delay_ticks(core, body)[:n].tolist(),
                           motor_strength=body._motor_strength[:n].tolist(), pd_bias_rad=body._pd_bias[:n].tolist(),
-                          payload_kg=body._payload_kg[:n].tolist(), rolling_friction=body._material_rolling[idx].tolist(),
+                          rolling_friction=body._material_rolling[idx].tolist(),
                           ground_parameter_rolling=body._rolling[:n].tolist())
             shared = body._shared_ground_rows
             if shared.numel():
@@ -246,11 +258,12 @@ def record(out, env, *, role, spec, seeds, checkpoint, asset, no_pulse=False, ge
                      if versions["newton"] == "1.6.1" else "unverified",
                      shared_ground="robot shapes plus material offsets, friction >=0, restitution clipped to [0,1]"),
         extensions=dict(ball="not configured", vision="not configured"))
+    if "payload_kg" in plan:
+        doc["seeds_and_reset"]["rng"] += ", payload and wide physics=seed XOR 0xA54FF53A"
     if plan["preset"].startswith("deploy-wide"):
         ticks = limits.WIDE_ACTION_DELAY_TICKS if "action_delay" in plan["enabled"] else (0,)
         doc["clock"].update(action_delay_ticks=ticks, action_delay_s=[t / PHYSICS_HZ for t in ticks],
                             action_delay_frames=[t / PHYSICS_STEPS_PER_CONTROL for t in ticks])
-        doc["seeds_and_reset"]["rng"] += ", wide physics=seed XOR 0xA54FF53A"
         doc["contact"]["shared_ground"] = (
             "enabled ground coefficients fixed to minima, robot = 2 * target - ground"
             if body._shared_ground_rows.numel() else "not used"

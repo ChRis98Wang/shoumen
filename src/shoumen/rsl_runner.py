@@ -641,7 +641,7 @@ def _keeper_transfer(source, output, skills, checkpoints, imitation, reward, *, 
         if not native or path.parent != source or parent["updates"] != manifest["updates"]:
             raise ValueError(f"Expected one frozen native PPO generation at {source}")
         if curve:
-            verify_imitation_identity(parent, imitation, path)
+            verify_runtime_imitation_identity(parent, imitation, path)
             verify_reward_identity(parent, legacy_curve_reward(), path)
         else:
             verify_deploy_parent(parent, imitation, reward, path)
@@ -859,9 +859,12 @@ def _train_locked(skills, output, source, *, resume_from, total_updates, steps_p
     else:
         if importing and prior.get("keeper_transfer"):
             raise ValueError("The Keeper transfer source changed before the first local checkpoint")
+        # _read_source already required each frozen skill to match its manifest.
+        # Only the import boundary may cross the reviewed DR-only revision.
+        verify = verify_runtime_imitation_identity if importing else verify_imitation_identity
         for checkpoint in checkpoints:
             if checkpoint is not None:
-                verify_imitation_identity(checkpoint[1], imitation, checkpoint[0])
+                verify(checkpoint[1], imitation, checkpoint[0])
 
     migration = None
     if profile in MIGRATION_PARENTS:

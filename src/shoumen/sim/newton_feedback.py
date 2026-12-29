@@ -18,7 +18,7 @@ from shoumen.sim.randomization import (
     COM_BOUND_M, FORCE_BOUND_N, GAIN_SCALE, GROUND_FRICTION, GROUND_RESTITUTION, INERTIAL_SCALE,
     PULSE_DURATION_S, TORQUE_BOUND_NM, WIDE_ACTION_DELAY_TICKS, WIDE_COM, WIDE_FORCE,
     WIDE_FRICTION_SPLIT, WIDE_GROUND_FRICTION, WIDE_LOW_PROBABILITY, WIDE_MASS_INERTIA,
-    WIDE_MOTOR_STRENGTH, WIDE_PAYLOAD_KG, WIDE_PD_BIAS, WIDE_RESTITUTION, WIDE_ROLLING_FRICTION,
+    WIDE_MOTOR_STRENGTH, WIDE_PD_BIAS, WIDE_RESTITUTION, WIDE_ROLLING_FRICTION,
 )
 
 _WIDE_SEED_XOR = 0xA54FF53A
@@ -189,8 +189,8 @@ class T1NewtonBody:
         self._pulse = self.stance.new_zeros((self.num_envs, 6))
         self._staged_pulse = torch.zeros_like(self._pulse)
         self._staged_pulse_wp = wp.from_torch(self._staged_pulse, dtype=wp.spatial_vector)
-        if self._wide:
-            self._configure_wide(env.cfg.seed)
+        if "payload_kg" in self.dr:
+            self._configure_payload(env.cfg.seed)
         self._configure_buffers()
         self.manager.register_state_force_callback(self._apply_wrenches)
         self.manager.register_post_step_callback(self._sync_joint_coordinates)
@@ -218,12 +218,14 @@ class T1NewtonBody:
     def _wide(self):
         return self.dr["preset"].startswith("deploy-wide")
 
-    def _configure_wide(self, seed):
+    def _configure_payload(self, seed):
         # Keep the pre-reset settling trajectory nominal. The reset only
         # changes completed lanes, including their filtered command history.
         self._wide_rng = torch.Generator(device=self.device).manual_seed(seed ^ _WIDE_SEED_XOR)
         self._base_link = self._body_names.index("BASELINK")
         self._payload_kg = self.stance.new_zeros(self.num_envs)
+        if not self._wide:
+            return
         self._motor_strength = torch.ones_like(self._gain[:, 0])
         self._pd_bias = torch.zeros_like(self._motor_strength)
         self._delay_choices = self._tick.new_tensor(WIDE_ACTION_DELAY_TICKS)
@@ -367,11 +369,9 @@ class T1NewtonBody:
         """Draw all additions, even for disabled domains, on a separate stream."""
         n = len(ids)
         enabled = self.dr["enabled"]
-        payload = self._uniform(WIDE_PAYLOAD_KG, (n,), generator=self._wide_rng)
         strength = self._uniform(WIDE_MOTOR_STRENGTH, (n, len(LEG_JOINTS)), generator=self._wide_rng)
         bias = self._uniform((-WIDE_PD_BIAS, WIDE_PD_BIAS), strength.shape, generator=self._wide_rng)
         delay = torch.randint(len(WIDE_ACTION_DELAY_TICKS), (n,), generator=self._wide_rng, device=self.device)
-        self._payload_kg[ids] = payload if "payload" in enabled else 0.
         self._motor_strength[ids] = strength if "motor_strength" in enabled else 1.
         self._pd_bias[ids] = bias if "pd_bias" in enabled else 0.
         self._action_delay_ticks[ids] = self._delay_choices[delay] if "action_delay" in enabled else 0
@@ -437,11 +437,16 @@ class T1NewtonBody:
             self._gain[ids] = 1
         if "pulse" not in enabled:
             self._pulse[ids] = 0
-        if self._wide:
-            self._randomize_wide(ids)
+        if "payload_kg" in self.dr:
+            # The first draw on the independent stream remains the payload.
+            # Keep the existing pitch contact and sensor RNG streams intact.
+            payload = self._uniform(self.dr["payload_kg"], (rows,), generator=self._wide_rng)
+            self._payload_kg[ids] = payload if "payload" in enabled else 0.
             if "mass_inertia" not in enabled:
                 mass = self._nominal_mass[ids]
             mass[:, self._base_link] += self._payload_kg[ids]
+        if self._wide:
+            self._randomize_wide(ids)
         if "mass_inertia" in enabled or "payload" in enabled:
             self.robot.set_masses_index(masses=mass, env_ids=ids)
         if "mass_inertia" in enabled:
@@ -473,7 +478,7 @@ class T1NewtonBody:
         """Reset selected official articulation lanes, with independent domain samples."""
         if seed is not None:
             self._rng.manual_seed(seed)
-            if self._wide:
+            if "payload_kg" in self.dr:
                 self._wide_rng.manual_seed(seed ^ _WIDE_SEED_XOR)
         ids = self._all_ids if env_ids is None else torch.as_tensor(env_ids, device=self.device)
         ids = ids.nonzero(as_tuple=True)[0] if ids.dtype == torch.bool else ids.long()

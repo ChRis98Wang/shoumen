@@ -9,7 +9,7 @@ import torch
 from shoumen.assets.t1_body import HIP_KNEE_KD, HIP_KNEE_KP, WHEEL_DAMPING_KD
 from shoumen.sim import randomization as bounds
 from shoumen.sim.newton_feedback import T1NewtonBody
-from shoumen.sim.tracker_dr import request, resolve
+from shoumen.sim.tracker_dr import describe, request, resolve
 from shoumen.timing import PHYSICS_HZ
 
 
@@ -46,7 +46,8 @@ def _body(n=4, *, shared=False, preset="deploy-wide", disabled=()):
         shape_material_restitution=torch.full((len(worlds),), .2),
         shape_material_mu_rolling=torch.full((len(worlds),), .01),
     )
-    b._configure_wide(17)
+    if "payload_kg" in b.dr:
+        b._configure_payload(17)
     with patch("shoumen.sim.newton_feedback.wp.to_torch", side_effect=lambda x: x):
         b._configure_materials(np.arange(len(worlds)) < len(floors), np.array([*range(n), -1]))
     return b
@@ -68,6 +69,41 @@ def test_xpbd_contact_pair_endpoints(shared, preset, edge):
         torch.testing.assert_close(mean, torch.full_like(robot, limits[edge]))
         assert material[-1] == nominal
     assert b._material_restitution.max() <= 1
+
+
+@pytest.mark.parametrize("preset,parent", [("deploy-wide-3kg", "deploy-wide"), ("deploy-3kg", "deploy")])
+@pytest.mark.parametrize("shared", [True, False])
+def test_payload_only_changes_base_mass(preset, parent, shared):
+    loaded, disabled, old = (_body(1024, shared=shared, preset=p, disabled=d) for p, d in (
+        (preset, ()), (preset, ("payload",)), (parent, ())))
+    versions = dict(leg_kp_nm_per_rad=40., leg_kd_nm_s_per_rad=.5)
+    desc = describe(loaded.dr, versions, "test")
+    assert desc["payload"]["baseline"] == [0., 3.] and desc["payload"]["enabled"]
+    assert not describe(disabled.dr, versions, "test")["payload"]["enabled"]
+    for b in (loaded, disabled, old):
+        b.reset(seed=47)
+    payload = loaded._payload_kg.clone()
+    assert 0 <= payload.min() < .03 and 2.97 < payload.max() <= 3
+    assert abs(payload.mean() - 1.5) < .1 and not disabled._payload_kg.any()
+    for other in (disabled, old):
+        # Preserve the entire unrelated physics stream, including ball-ground materials.
+        for key in ("_material_mu", "_material_restitution", "_gain", "_pulse", "_pulse_start"):
+            assert torch.equal(getattr(loaded, key), getattr(other, key))
+        assert torch.equal(loaded._rng.get_state(), other._rng.get_state())
+        masses = other.robot.set_masses_index.call_args.kwargs["masses"].clone()
+        if parent == "deploy-wide":
+            masses[:, 1] -= other._payload_kg
+            for key in ("_motor_strength", "_action_delay_ticks", "_material_rolling", "_pd_bias"):
+                assert torch.equal(getattr(loaded, key), getattr(other, key))
+        masses[:, 1] += payload
+        torch.testing.assert_close(loaded.robot.set_masses_index.call_args.kwargs["masses"], masses)
+        for setter, key in (("set_coms_index", "coms"), ("set_inertias_index", "inertias")):
+            assert torch.equal(getattr(loaded.robot, setter).call_args.kwargs[key],
+                               getattr(other.robot, setter).call_args.kwargs[key])
+    loaded.reset([0])
+    assert payload[0] != loaded._payload_kg[0] and torch.equal(payload[1:], loaded._payload_kg[1:])
+    loaded.reset(seed=47)
+    assert torch.equal(payload, loaded._payload_kg)
 
 
 def test_wide_distribution_and_payload_on_base_link_only():

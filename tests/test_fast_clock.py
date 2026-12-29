@@ -26,7 +26,8 @@ def check(root):
     from scripts.ego_planner import parse_args
     from shoumen.ego_clock import CAMERA_HZ, EGO_TIMING, PLANNER_HZ, CONTROLS_PER_STEP, PREDICTOR_TIMING
     from shoumen.ego_budget import speed_budget
-    from shoumen.ego_training import PROFILE
+    from shoumen.ego_training import PROFILE, _pitch_dr
+    from shoumen.sim import tracker_dr
     from shoumen.learning.keeper_timing import KeeperTiming, timing_identity
     from shoumen.learning.shot_reward import CATCH, catch_identity
     from shoumen.perception.ego_fusion import FORECAST_STEPS
@@ -101,7 +102,10 @@ def check(root):
         check_jump_deadline(RelativeTrack(2, "cpu", env.cfg.predictor_path), delay)
 
     # Real PPO, optimizer, checkpoint and camera RNG on two stubbed CPU lanes.
-    env.cfg.tracker_dr = {"preset": "deploy", "disable": []}
+    env.cfg.tracker_dr = _pitch_dr()
+    assert tracker_dr.DEFAULT_PRESET == ("deploy-wide-3kg" if reactive else "deploy-wide")
+    assert env.cfg.tracker_dr == tracker_dr.request("deploy-3kg" if reactive else "deploy")
+    assert _pitch_dr({"tracker_dr": tracker_dr.request("deploy")}) == tracker_dr.request("deploy")
     cam = env._camera
     cam.dot_profile = FmnCamera.dot_profile
     cam.steps = torch.zeros(2)
@@ -126,6 +130,7 @@ def check(root):
         train(env, app, args, cli)
         ck = _load_checkpoint(out / "latest.pt")
         identity = ck["identity"]
+        assert _pitch_dr(identity) == identity["tracker_dr"] == env.cfg.tracker_dr
         if reactive:
             assert identity["save_reward"]["mode"] == "combined"
             assert identity["goal_aim"]["name"] == "goal180-aim-v1" and "goal_aim" in ck["last_metric"]
